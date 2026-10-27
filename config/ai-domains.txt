@@ -1,0 +1,17 @@
+# 单一数据源：服务端 Xray 路由 + 客户端 OpenClash 的 AI 域名列表（后缀匹配，含子域）。
+# 服务端: AI 域名 UDP 丢弃（逼客户端回落 TCP），TCP 走 WARP（fail-closed）。
+openai.com
+chatgpt.com
+oaistatic.com
+oaiusercontent.com
+sora.com
+gemini.google.com
+aistudio.google.com
+generativelanguage.googleapis.com
+bard.google.com
+notebooklm.google.com
+ai.google.dev
+anthropic.com
+claude.ai
+claude.com
+claudeusercontent.com

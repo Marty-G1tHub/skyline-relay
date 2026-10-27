@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# 生成客户端配置：OpenClash(Mihomo) yaml + NetProxy(sing-box) 节点 json + hysteria2 分享链接。
+# 在服务器上直接跑会自动读 /root/edge/state.env 与 secrets；在别处跑则用参数/环境变量提供。
+#   ./gen-clients.sh --out ./clients
+#   ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password XXXX --out ./clients
+#   ./gen-clients.sh --publish /var/lib/edge-sub --quiet        # 供订阅端点使用（deploy-edge.sh 自动调用）
+#   ./gen-clients.sh --provider DigitalVirt --up-mbps 300 --down-mbps 300   # 节点名加前缀 + 多出 DigitalVirt.yaml/.json/-hy2.txt 交付副本
+#   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；任一为 0 = 都不写，客户端用 BBR（线路不限速/不知道带宽时用）
+# 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=lib/common.sh
+. ./lib/common.sh
+
+OUT="./out/clients"; PUBLISH=""; QUIET=0; VALIDATE=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) OUT="$2"; shift 2;;
+    --publish) PUBLISH="$2"; shift 2;;
+    --quiet) QUIET=1; shift;;
+    --no-validate) VALIDATE=0; shift;;
+    --server-ip) SERVER_IP="$2"; shift 2;;
+    --domain) DOMAIN="$2"; shift 2;;
+    --hy2-port) HY2_PORT="$2"; shift 2;;
+    --hy2-password) HY2_PASSWORD="$2"; shift 2;;
+    --node-name) NODE_NAME="$2"; shift 2;;
+    --up-mbps) UP_MBPS="$2"; shift 2;;
+    --down-mbps) DOWN_MBPS="$2"; shift 2;;
+    --provider) PROVIDER_NAME="$2"; shift 2;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0;;
+    *) die "未知参数 $1";;
+  esac
+done
+load_state
+[ -n "${HY2_PASSWORD:-}" ] || die "缺少 HY2 密码：在服务器上运行（读取 $SECRETS_FILE），或传 --hy2-password"
+[ -n "${SERVER_IP:-}" ] || die "缺少服务器 IP：传 --server-ip"
+resolve_params
+[[ "$UP_MBPS" =~ ^[0-9]+$ && "$DOWN_MBPS" =~ ^[0-9]+$ ]] || die "UP_MBPS/DOWN_MBPS 必须是非负整数（0 = 不写，客户端用 BBR）"
+[[ -z "${PROVIDER_NAME:-}" || "$PROVIDER_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "PROVIDER_NAME 只允许字母数字 . _ -"
+# 带宽：UP/DOWN 任一为 0 → 两个都不写（hysteria2 客户端未声明带宽时用 BBR，而不是 Brutal 定速）
+if [ "$UP_MBPS" -gt 0 ] && [ "$DOWN_MBPS" -gt 0 ]; then
+  CLASH_UP="up: \"${UP_MBPS} Mbps\""; CLASH_DOWN="down: \"${DOWN_MBPS} Mbps\""
+  SB_UP="\"up_mbps\": ${UP_MBPS},"; SB_DOWN="\"down_mbps\": ${DOWN_MBPS},"
+else CLASH_UP=""; CLASH_DOWN=""; SB_UP=""; SB_DOWN=""; fi
+# 节点名前缀（PROVIDER_NAME 非空时）：<Provider>-<节点名>，多台服务器的节点一眼可分
+[ -z "${PROVIDER_NAME:-}" ] || NODE_NAME="${PROVIDER_NAME}-${NODE_NAME}"
+
+# 客户端“直连”域名规则：sslip.io 域名统一用 sslip.io 后缀（与历史交付一致），否则用证书域名本身
+case "$DOMAIN" in *.sslip.io) SNI_DIRECT_RULE="sslip.io";; *) SNI_DIRECT_RULE="$DOMAIN";; esac
+# AI 域名 UDP(QUIC) REJECT 规则（服务端同样会丢弃，这里是客户端兜底，让浏览器回落 TCP）
+or_part=$(domains_list config/ai-domains.txt | awk '{printf "%s(DOMAIN-SUFFIX,%s)", (NR>1?",":""), $0}')
+AI_CLASH_RULE="AND,((NETWORK,UDP),(OR,(${or_part}))),REJECT"
+HY2_AUTHORITY="${HY2_PASSWORD}@${SERVER_IP}"
+# 附加节点（不影响原节点/原订阅）：端口跳跃 HY2、REALITY(TCP ${REALITY_PORT:-443})
+HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}VLESS-REALITY-EDGE"
+CLASH_EXTRA_PROXIES=""; CLASH_EXTRA_NAMES=""; EXTRA_LINKS=""
+if [ -n "${HOP_RANGE:-}" ]; then
+  CLASH_EXTRA_PROXIES+="  - name: ${HOP_NAME}
+    type: hysteria2
+    server: ${SERVER_IP}
+    port: ${HY2_PORT}
+    ports: ${HOP_RANGE}
+    hop-interval: 30
+    password: \"${HY2_PASSWORD}\"
+    sni: ${DOMAIN}
+    alpn:
+      - h3
+    skip-cert-verify: false
+${CLASH_UP:+    ${CLASH_UP}
+}${CLASH_DOWN:+    ${CLASH_DOWN}
+}"
+  CLASH_EXTRA_NAMES+="      - ${HOP_NAME}"$'\n'
+  EXTRA_LINKS+="hysteria2://${HY2_AUTHORITY}:${HY2_PORT}/?sni=${DOMAIN}&alpn=h3&insecure=0&mport=${HOP_RANGE}#${HOP_NAME}"$'\n'
+fi
+if [ "${REALITY_ENABLE:-0}" = 1 ]; then
+  [ -n "${REALITY_UUID:-}" ] && [ -n "${REALITY_PUBLIC_KEY:-}" ] && [ -n "${REALITY_SHORT_ID:-}" ] || die "REALITY 已启用但缺少 REALITY_UUID/REALITY_PUBLIC_KEY/REALITY_SHORT_ID"
+  CLASH_EXTRA_PROXIES+="  - name: ${REALITY_NAME}
+    type: vless
+    server: ${SERVER_IP}
+    port: ${REALITY_PORT:-443}
+    uuid: ${REALITY_UUID}
+    network: tcp
+    udp: true
+    tls: true
+    flow: xtls-rprx-vision
+    servername: ${REALITY_DEST}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${REALITY_PUBLIC_KEY}
+      short-id: ${REALITY_SHORT_ID}
+"
+  CLASH_EXTRA_NAMES+="      - ${REALITY_NAME}"$'\n'
+  EXTRA_LINKS+="vless://${REALITY_UUID}@${SERVER_IP}:${REALITY_PORT:-443}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_DEST}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${REALITY_NAME}"$'\n'
+fi
+CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_EXTRA_NAMES%$'\n'}"
+export HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES
+
+dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
+umask 077
+render_tpl templates/clients/openclash.yaml.tpl   > "$dest/openclash.yaml"
+render_tpl templates/clients/singbox-node.json.tpl > "$dest/singbox.json"
+{ render_tpl templates/clients/hy2-link.txt.tpl; printf '%s' "$EXTRA_LINKS"; } > "$dest/hy2.txt"
+base64 -w0 < "$dest/hy2.txt" > "$dest/hy2.b64"; echo >> "$dest/hy2.b64"
+
+jq -e . "$dest/singbox.json" >/dev/null || die "singbox.json 不是合法 JSON"
+if [ -n "${HOP_RANGE:-}" ] || [ "${REALITY_ENABLE:-0}" = 1 ]; then
+  jq --arg hop "${HOP_RANGE:-}" --arg hopname "$HOP_NAME" --arg rname "$REALITY_NAME" \
+     --arg uuid "${REALITY_UUID:-}" --arg pbk "${REALITY_PUBLIC_KEY:-}" --arg sid "${REALITY_SHORT_ID:-}" \
+     --arg dest "${REALITY_DEST:-}" --arg ip "$SERVER_IP" --argjson rport "${REALITY_PORT:-443}" --argjson re "${REALITY_ENABLE:-0}" '
+    (.outbounds[0]) as $b
+    | .outbounds += (if $hop != "" then [$b | .tag = $hopname | .server_ports = [($hop | sub("-";":"))] | .hop_interval = "30s"] else [] end)
+    | .outbounds += (if $re == 1 then [{type:"vless",tag:$rname,server:$ip,server_port:$rport,uuid:$uuid,flow:"xtls-rprx-vision",
+        tls:{enabled:true,server_name:$dest,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pbk,short_id:$sid}}}] else [] end)' \
+     "$dest/singbox.json" > "$dest/singbox.json.new" && mv "$dest/singbox.json.new" "$dest/singbox.json"
+fi
+SB=""; for c in "${SINGBOX_BIN:-}" sing-box /home/box/bin/sing-box; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { SB="$c"; break; }; done
+if [ "$VALIDATE" = 1 ] && [ -n "$SB" ]; then
+  # sing-box check 需要完整配置：把节点套进最小 config 再校验
+  td=$(mktemp -d); jq '{log:{level:"error"},outbounds:(.outbounds + [{type:"direct",tag:"direct"}]),route:{final:"direct"}}' "$dest/singbox.json" > "$td/c.json"
+  if "$SB" check -c "$td/c.json" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "sing-box check 校验通过"; else cat "$td/log" >&2; rm -rf "$td"; die "sing-box check 校验失败"; fi
+  rm -rf "$td"
+fi
+if [ "$VALIDATE" = 1 ]; then
+  MIH=""; for c in "${MIHOMO_BIN:-}" mihomo /home/box/bin/mihomo; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { MIH="$c"; break; }; done
+  if [ -n "$MIH" ]; then
+    td=$(mktemp -d); cp "$dest/openclash.yaml" "$td/config.yaml"
+    if "$MIH" -t -d "$td" -f "$td/config.yaml" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "mihomo -t 校验通过"; else cat "$td/log" >&2; rm -rf "$td"; die "mihomo -t 校验失败"; fi
+    rm -rf "$td"
+  else [ $QUIET = 1 ] || warn "未找到 mihomo，跳过 yaml 校验"; fi
+fi
+# 交付副本：文件名直接标明服务商（--publish 订阅端点目录不加，端点只认固定文件名）
+if [ -n "${PROVIDER_NAME:-}" ] && [ -z "$PUBLISH" ]; then
+  cp "$dest/openclash.yaml" "$dest/${PROVIDER_NAME}.yaml"
+  cp "$dest/singbox.json"   "$dest/${PROVIDER_NAME}.json"
+  cp "$dest/hy2.txt"        "$dest/${PROVIDER_NAME}-hy2.txt"
+  chmod 600 "$dest/${PROVIDER_NAME}.yaml" "$dest/${PROVIDER_NAME}.json" "$dest/${PROVIDER_NAME}-hy2.txt"
+fi
+chmod 600 "$dest"/openclash.yaml "$dest"/singbox.json "$dest"/hy2.txt "$dest"/hy2.b64
+if [ $QUIET = 0 ]; then
+  log "已生成到 $dest/ :"
+  log "  openclash.yaml  → OpenClash「配置文件」上传 / 订阅"
+  log "  singbox.json    → NetProxy 节点（sub add 订阅 或 手动导入）"
+  log "  hy2.txt / hy2.b64 → hysteria2:// 分享链接（明文 / base64）"
+  [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || log "  ${PROVIDER_NAME}.yaml / ${PROVIDER_NAME}.json / ${PROVIDER_NAME}-hy2.txt → 同内容的交付副本（文件名标明服务商）"
+  log "含密码！勿提交 Git、勿发公共场合。"
+fi

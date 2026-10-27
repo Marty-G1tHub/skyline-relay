@@ -1,0 +1,5 @@
+# 启用固定 SOCKS5 上游后，这些域名 (tcp+udp) 固定走它，fail-closed。
+anthropic.com
+claude.ai
+claude.com
+claudeusercontent.com

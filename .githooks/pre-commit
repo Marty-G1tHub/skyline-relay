@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 提交前强制脱敏扫描（工作树 + .scan-extra 字面量）。发现疑似敏感内容即拒绝提交。安装：scripts/install-hooks.sh
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+[ -r .scan-extra ] || echo "pre-commit: 提示：没有 .scan-extra（真实服务器 IP/域名清单），字面量检查被跳过" >&2
+scripts/scan-secrets.sh --tree-only </dev/null || { echo "pre-commit: 脱敏扫描未通过，已拒绝提交" >&2; exit 1; }

@@ -1,0 +1,12 @@
+# skyline-relay: UDP/QUIC 缓冲与队列（quic-go/Hysteria 推荐 >= 7.5MB；高带宽长肥管道下默认 208KB 会丢包降速）
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.rmem_default=1048576
+net.core.wmem_default=1048576
+net.core.netdev_max_backlog=16384
+net.core.somaxconn=4096
+net.ipv4.udp_rmem_min=16384
+net.ipv4.udp_wmem_min=16384
+net.netfilter.nf_conntrack_max=131072
+net.netfilter.nf_conntrack_udp_timeout=60
+net.netfilter.nf_conntrack_udp_timeout_stream=120

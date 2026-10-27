@@ -1,0 +1,15 @@
+# 任何运行产物 / 秘密都不进仓库
+out/
+ai-ips.txt
+*.secret
+secrets
+secrets.*
+state.env
+.env
+.env.*
+*.pem
+*.key
+*.bak
+*.orig
+.scan-extra
+rootfs/

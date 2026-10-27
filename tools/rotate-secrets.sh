@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# 轮换全部客户端凭据，让旧订阅/旧客户端配置立刻失效（端口、SNI/dest、证书、SSH、WARP 都不变）：
+#   HY2 密码（Xray）、REALITY UUID + x25519 密钥对 + shortId（sing-box）、订阅 token（若启用了订阅）。
+#   tools/rotate-secrets.sh                 备份 → 生成新凭据 → 幂等部署(含 verify、重新生成客户端文件) → 失败自动回滚
+#   tools/rotate-secrets.sh --prune         同上，成功后删除其它旧备份（只留本次这一个回滚点；旧备份里也含旧凭据）
+#   tools/rotate-secrets.sh --rollback DIR  把某次轮换前的备份（/root/edge-backup-*）整体还原并重启服务
+# 备份目录 /root/edge-backup-<时间>（700）：secrets、state.env、xray/sing-box 配置、clients。里面是“旧凭据”，确认新的没问题后可手动删除。
+# 轮换后：客户端必须重新导入 /root/edge/clients/ 里新生成的文件；旧凭据在服务端不再被接受。
+set -euo pipefail
+# shellcheck source=lib/common.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/common.sh"
+[ "$(id -u)" -eq 0 ] || die "需要 root"
+BACKUP_ROOT="${BACKUP_ROOT:-/root}"
+XRAY_CFG=/usr/local/etc/xray/config.json
+SB_CFG=/etc/sing-box-reality/config.json
+
+restart_services() {
+  systemctl restart xray || true
+  if [ -f "$SB_CFG" ]; then systemctl restart sb-reality || true; fi
+  sleep 2
+}
+
+restore_from() { # $1=备份目录
+  local B="$1"
+  [ -s "$B/manifest" ] || die "不是有效的轮换备份: $B"
+  install -m 600 "$B/secrets" "$SECRETS_FILE"
+  install -m 600 "$B/state.env" "$STATE_FILE"
+  if [ -f "$B/sub.env" ]; then install -m 600 "$B/sub.env" "$EDGE_DIR/sub.env"; fi
+  if [ -f "$B/xray-config.json" ]; then install -m 640 -o root -g xray "$B/xray-config.json" "$XRAY_CFG"; fi
+  if [ -f "$B/sb-config.json" ]; then install -D -m 600 "$B/sb-config.json" "$SB_CFG"; fi
+  if [ -d "$B/clients" ]; then rm -rf "$EDGE_DIR/clients"; cp -a "$B/clients" "$EDGE_DIR/clients"; fi
+  restart_services
+}
+
+PRUNE=0; ROLLBACK=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prune) PRUNE=1; shift;;
+    --rollback) ROLLBACK="${2:-}"; [ -n "$ROLLBACK" ] || die "--rollback 需要备份目录"; shift 2;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0;;
+    *) die "未知参数 $1";;
+  esac
+done
+
+if [ -n "$ROLLBACK" ]; then
+  step "还原 $ROLLBACK"
+  restore_from "$ROLLBACK"
+  "$KIT_DIR/verify-edge.sh" --local | tail -1
+  log "已还原到该备份对应的凭据与配置"; exit 0
+fi
+
+[ -r "$STATE_FILE" ] && [ -r "$SECRETS_FILE" ] || die "没有 $STATE_FILE / $SECRETS_FILE：不是用本工具包部署的机器"
+need_cmd openssl; need_cmd jq
+load_state
+
+# ---- 1. 备份 ----
+BK="$BACKUP_ROOT/edge-backup-$(date +%Y%m%d-%H%M%S)"
+step "1/4 备份当前凭据与配置 → $BK"
+(umask 077; mkdir -p "$BK")
+cp -p "$SECRETS_FILE" "$BK/secrets"; cp -p "$STATE_FILE" "$BK/state.env"
+if [ -f "$EDGE_DIR/sub.env" ]; then cp -p "$EDGE_DIR/sub.env" "$BK/sub.env"; fi
+if [ -f "$XRAY_CFG" ]; then cp -p "$XRAY_CFG" "$BK/xray-config.json"; fi
+if [ -f "$SB_CFG" ]; then cp -p "$SB_CFG" "$BK/sb-config.json"; fi
+if [ -d "$EDGE_DIR/clients" ]; then cp -a "$EDGE_DIR/clients" "$BK/clients"; fi
+echo "rotate-secrets $(date -u +%FT%TZ)" > "$BK/manifest"
+chmod -R go-rwx "$BK"
+ls -1 "$EDGE_DIR/backup" 2>/dev/null | sort > "$BK/.deploy-backups-before" || true
+
+# ---- 2. 生成新凭据（旧值全部丢弃）----
+step "2/4 生成新凭据"
+old_hy2="$HY2_PASSWORD"; old_uuid="${REALITY_UUID:-}"
+HY2_PASSWORD=$(rand_hex 20)
+if [ "${REALITY_ENABLE:-0}" = 1 ] || [ -n "$old_uuid" ]; then
+  unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID
+  reality_keygen
+  [ "$REALITY_UUID" != "$old_uuid" ] || die "REALITY UUID 没有变化"
+fi
+if [ "${WITH_SUB:-0}" = 1 ]; then SUB_TOKEN=$(rand_token); fi
+[ "$HY2_PASSWORD" != "$old_hy2" ] || die "HY2 密码没有变化"
+save_state
+log "  HY2 密码 / REALITY UUID / x25519 密钥对 / shortId${SUB_TOKEN:+ / 订阅 token} 已重新生成（不显示）"
+
+# ---- 3. 部署（幂等：只会改 xray/sing-box 配置与客户端文件；内含 verify）----
+step "3/4 部署并验证"
+if ! "$KIT_DIR/deploy-edge.sh"; then
+  warn "部署/验证失败 → 自动回滚到 $BK"
+  restore_from "$BK"
+  "$KIT_DIR/verify-edge.sh" --local | tail -1 || true
+  die "轮换失败，已回滚（旧凭据继续有效）"
+fi
+
+# ---- 4. 收尾：本次部署产生的回滚备份已被 $BK 覆盖，删掉（它们含旧凭据）----
+step "4/4 清理"
+while read -r d; do
+  if [ -n "$d" ] && ! grep -qxF "$d" "$BK/.deploy-backups-before"; then rm -rf "${EDGE_DIR:?}/backup/$d"; fi
+done < <(ls -1 "$EDGE_DIR/backup" 2>/dev/null || true)
+rm -f "$BK/.deploy-backups-before"
+if [ "$PRUNE" = 1 ]; then
+  for d in "$BACKUP_ROOT"/edge-backup-*; do
+    if [ -d "$d" ] && [ "$d" != "$BK" ]; then rm -rf "$d"; log "  已删除旧备份 $d"; fi
+  done
+  rm -rf "${EDGE_DIR:?}/backup"/* 2>/dev/null || true
+fi
+log "完成。新客户端文件: $EDGE_DIR/clients/ ；回滚点: $BK （还原: tools/rotate-secrets.sh --rollback $BK）"

@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# 本地（无需 VPS）测试：shellcheck、模板渲染矩阵、xray -test、nft -c、mihomo -t、订阅端点冒烟、脱敏扫描。
+# 需要: bash jq openssl python3 curl；可选: shellcheck xray nft(需 sudo) mihomo。缺的工具会 SKIP 并说明。
+set -uo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."  || exit 1
+P=0; F=0; S=0
+ok(){ P=$((P+1)); echo "  PASS  $*"; }; bad(){ F=$((F+1)); echo "  FAIL  $*"; }; skip(){ S=$((S+1)); echo "  SKIP  $*"; }
+export PATH="$PATH:/usr/sbin:/sbin:/home/box/bin"
+T=$(mktemp -d); trap 'rm -rf "$T"; [ -n "${SPID:-}" ] && kill "$SPID" 2>/dev/null' EXIT
+SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && sudo -n true 2>/dev/null && SUDO="sudo -n"
+
+echo "== shellcheck"
+if command -v shellcheck >/dev/null; then
+  if shellcheck -x -S warning deploy-edge.sh gen-clients.sh verify-edge.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
+  # 渲染出来的服务器端脚本也检查
+  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh edge-cert-check.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
+else skip "shellcheck 未安装"; fi
+
+echo "== 渲染矩阵 (deploy-edge.sh --dry-run: 含 xray -test 与 nft -c)"
+i=0
+while IFS='|' read -r name args; do
+  i=$((i+1))
+  # 一键默认值=全栈(REALITY+跳跃+备用端口)；矩阵里没显式指定这些选项的行，加 --no-* 以保持“只测该选项”的语义
+  case " $args " in *" --with-reality "*|*" --with-subscription "*) ;; *) args="$args --no-reality";; esac
+  case " $args " in *" --hop-range "*) ;; *) args="$args --no-hop";; esac
+  case " $args " in *" --fallback-port "*) ;; *) args="$args --no-fallback";; esac
+  # shellcheck disable=SC2086
+  if ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --render-dir "$T/r$i" $args >"$T/o$i" 2>&1; then ok "dry-run: $name"; else bad "dry-run: $name"; tail -8 "$T/o$i"; fi
+done <<'M'
+默认|--ssh-port 40022
+指定域名+HY2端口|--ssh-port 40022 --domain edge.example.com --hy2-port 8443
+备用端口|--ssh-port 40022 --fallback-port 24443
+静态SOCKS|--ssh-port 40022 --static-socks 198.51.100.7:1080:user:pass
+订阅端点|--ssh-port 40022 --with-subscription
+关闭22后|--ssh-port 40022 --close-ssh22
+全部选项(不含REALITY)|--ssh-port 40022 --fallback-port 24443 --static-socks 198.51.100.7:1080 --with-subscription --close-ssh22 --hop-range 25000-29999 --masq string --access-log on
+端口跳跃|--ssh-port 40022 --hop-range 25000-29999
+REALITY|--ssh-port 40022 --with-reality --reality-dest addons.mozilla.org
+跳跃+REALITY+备用+socks|--ssh-port 40022 --hop-range 25000-29999 --with-reality --fallback-port 24443 --static-socks 198.51.100.7:1080 --close-ssh22
+伪装string|--ssh-port 40022 --masq string
+伪装none+访问日志on|--ssh-port 40022 --masq none --access-log on
+M
+if command -v nft >/dev/null && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
+  for d in "$T"/r[0-9]*; do $SUDO nft -c -f "$d/etc/nftables.conf" >/dev/null 2>&1 && ok "nft -c $(basename "$d")" || bad "nft -c $(basename "$d")"; done
+else skip "nft -c（需要 root/sudo 与 nft）"; fi
+grep -q 'dport 22 ' "$T/r1/etc/nftables.conf" && ok "默认(过渡): nftables 同时放行 22" || bad "过渡态应放行 22"
+grep -q 'dport 22 ' "$T/r6/etc/nftables.conf" && bad "--close-ssh22: 不应放行 22" || ok "--close-ssh22: nftables 不含 22"
+grep -q '^Port 22$' "$T/r6/etc/ssh/sshd_config.d/10-edge-port.conf" && bad "--close-ssh22: sshd drop-in 仍含 Port 22" || ok "--close-ssh22: sshd drop-in 不含 Port 22"
+jq -e '[.inbounds[].tag]==["hy2-xr","hy2-xr-tmp"]' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 两个入站 tag 都进了所有路由规则" && \
+  jq -e '[.routing.rules[].inboundTag]|all(.==["hy2-xr","hy2-xr-tmp"])' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 路由规则 inboundTag 完整" || bad "备用端口渲染"
+jq -e '.routing.rules|map(select(.outboundTag=="static-socks"))|length==1' "$T/r4/usr/local/etc/xray/config.json" >/dev/null && ok "静态SOCKS: 规则 + 出站齐全, 无 fallback" || bad "静态SOCKS 渲染"
+# ---- 新功能断言（矩阵序号: 7=全部选项 8=跳跃 9=REALITY 10=跳跃+REALITY+备用+socks 11=string 12=none+日志on 13=AI-IP）----
+X() { echo "$T/r$1/usr/local/etc/xray/config.json"; }
+jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade|.type=="proxy" and .rewriteHost==true' "$(X 1)" >/dev/null && ok "默认: masquerade=proxy(HTTP/3 站点反代)" || bad "默认 masquerade"
+jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$(X 3)" >/dev/null && ok "备用端口: 两个 HY2 入站都有 masquerade" || bad "备用端口 masquerade 缺失"
+jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade.type=="string"' "$(X 11)" >/dev/null && ok "--masq string" || bad "--masq string"
+jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade==null' "$(X 12)" >/dev/null && ok "--masq none: 无 masquerade" || bad "--masq none"
+jq -e '.log.access=="none"' "$(X 1)" >/dev/null && ok "默认: 访问日志关闭" || bad "默认访问日志应关闭"
+jq -e '.log.access=="/var/log/xray/access.log"' "$(X 12)" >/dev/null && ok "--access-log on 生效" || bad "--access-log on"
+grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/r8/etc/nftables.conf" && ok "跳跃: nft redirect 25000-29999→443" || bad "跳跃 nft 规则缺失"
+grep -q 'redirect' "$T/r1/etc/nftables.conf" && bad "默认不应有 redirect" || ok "默认: 无端口跳跃规则"
+grep -q 'delete table inet edge_nat' "$T/r1/etc/nftables.conf" && ok "nft 每次先 delete edge_nat（幂等/可关闭跳跃）" || bad "缺少 delete table inet edge_nat"
+# REALITY 由 sing-box 提供（Xray 26.10.21 的 REALITY 服务端会拒绝 sing-box 1.14.4 客户端；不要改回 xray@reality）
+SB9="$T/r9/etc/sing-box-reality/config.json"; SB10="$T/r10/etc/sing-box-reality/config.json"
+[ -f "$SB9" ] && ok "REALITY: sing-box config.json 已渲染" || bad "REALITY: 缺 sing-box config.json"
+[ -f "$T/r9/etc/systemd/system/sb-reality.service" ] && ok "REALITY: sb-reality.service 已渲染" || bad "REALITY: 缺 sb-reality.service"
+[ -f "$T/r9/usr/local/etc/xray/reality.json" ] || [ -f "$T/r9/etc/systemd/system/xray@.service" ] && bad "REALITY: 不应再渲染 xray reality.json / xray@.service" || ok "REALITY: 无旧 xray reality.json / xray@.service"
+[ -f "$T/r1/etc/sing-box-reality/config.json" ] && bad "默认不应渲染 REALITY 配置" || ok "默认: 无 REALITY"
+jq -e '.inbounds|length==1 and .[0].type=="vless" and .[0].tag=="reality-in" and .[0].listen=="::" and .[0].listen_port==443 and .[0].users[0].flow=="xtls-rprx-vision" and .[0].tls.reality.enabled==true and .[0].tls.reality.handshake.server_port==443' "$SB9" >/dev/null && ok "REALITY: sing-box vless+reality+vision@443" || bad "REALITY 入站结构"
+jq -e '.route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and .route.rules[1].action=="reject" and .route.final=="direct" and ([.outbounds[].tag]==["direct","warp-official"])' "$SB9" >/dev/null && ok "REALITY: sniff / 私网 reject / final=direct / warp-official 出站" || bad "REALITY 路由骨架"
+diff <(jq -r '.route.rules[]|select(.outbound=="warp-official")|.domain_suffix[]' "$SB9") <(grep -vE '^\s*(#|$)' config/ai-domains.txt | sed 's/^domain://;s/[[:space:]].*//') >/dev/null && ok "REALITY: AI 域名清单 = config/ai-domains.txt" || bad "REALITY AI 域名清单不一致"
+jq -e '[.route.rules[]|select(.action=="reject" and .network=="udp")]|length==1' "$SB9" >/dev/null && ok "REALITY: AI 域名 UDP reject" || bad "REALITY UDP reject"
+jq -e '([.route.rules[]|select(.outbound=="static-socks")]|length==1) and (([.outbounds[].tag]|index("static-socks"))!=null)' "$SB10" >/dev/null && ok "REALITY: 继承 static-socks 规则与出站" || bad "REALITY static-socks"
+if command -v sing-box >/dev/null; then for n in 9 10; do sing-box check -c "$T/r$n/etc/sing-box-reality/config.json" >"$T/sbc$n" 2>&1 && ok "sing-box check: REALITY 矩阵 $n" || { bad "sing-box check: REALITY 矩阵 $n"; head -5 "$T/sbc$n"; }; done; else skip "sing-box 未安装"; fi
+grep -q 'xray@reality' templates/renew-cert.sh.tpl && grep -q 'for u in sb-reality xray@reality edge-sub' templates/renew-cert.sh.tpl && ok "renew-cert 模板重启 sb-reality" || bad "renew-cert 模板未包含 sb-reality"
+grep -q '^ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box-reality/config.json$' "$T/r9/etc/systemd/system/sb-reality.service" && grep -q '^User=xray$' "$T/r9/etc/systemd/system/sb-reality.service" && ok "sb-reality.service: ExecStart/User 正确" || bad "sb-reality.service 内容"
+grep -q '^SINGBOX_TGZ_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^SINGBOX_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && ok "versions.env: sing-box 版本+sha256 已钉死" || bad "versions.env 缺 sing-box 钉死"
+jq -e '[.inbounds[].port]|index(443)!=null and (map(select(.==443))|length==1)' "$(X 10)" >/dev/null && ok "HY2 配置不含 TCP 443 REALITY 入站" || bad "HY2 配置含 REALITY"
+jq -e '[.inbounds[].port]|sort==[443,24443]' "$(X 10)" >/dev/null && ok "组合: HY2 主入站+备用入站不变" || bad "组合 HY2 入站变化"
+[ -f "$T/r7/etc/systemd/system/edge-sub.service" ] && [ ! -f "$T/r7/etc/sing-box-reality/config.json" ] && ok "订阅端点与 REALITY 不同时渲染" || bad "订阅/REALITY 互斥渲染"
+# REALITY+订阅必须被拒绝
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --with-subscription --render-dir "$T/x" >/dev/null 2>&1 && bad "REALITY+订阅应被拒绝" || ok "REALITY 与订阅端点互斥(拒绝)"
+# 跳跃段与已用端口冲突必须被拒绝
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --hop-range 20000-30000 --fallback-port 24443 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 24443 应被拒绝" || ok "跳跃段覆盖已用端口被拒绝"
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 27000 --hop-range 25000-29999 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 SSH 端口应被拒绝" || ok "跳跃段覆盖 SSH 端口被拒绝"
+# AI IP 兜底
+printf '198.51.100.1/32\n2001:db8::1/128\n' > "$T/aiips.txt"
+AI_IPS_FILE="$T/aiips.txt" ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --ai-ip-rules --render-dir "$T/ai" >/dev/null 2>&1
+jq -e '[.routing.rules[]|select(has("ip") and .outboundTag!="block" or (has("ip") and .network=="udp"))]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: UDP→block + TCP→warp 规则生成" || bad "AI IP 规则"
+jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: 域名规则仍在、顺序在后" || bad "AI IP 规则结构"
+# sshd 加固 / sysctl / 自动更新
+grep -q '^AllowTcpForwarding no' "$T/r1/etc/ssh/sshd_config.d/20-edge-hardening.conf" && grep -q '^MaxAuthTries 3' "$T/r1/etc/ssh/sshd_config.d/20-edge-hardening.conf" && ok "sshd 加固 drop-in" || bad "sshd 加固 drop-in"
+# --key-only：渲染、默认不渲染、安全闸、持久化
+[ ! -e "$T/r1/etc/ssh/sshd_config.d/05-key-only.conf" ] && ok "默认不渲染 05-key-only.conf（不动密码登录）" || bad "默认不应渲染 05-key-only.conf"
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --key-only --render-dir "$T/ko" >/dev/null 2>&1
+KO="$T/ko/etc/ssh/sshd_config.d/05-key-only.conf"
+[ -f "$KO" ] && grep -qx 'PasswordAuthentication no' "$KO" && grep -qx 'KbdInteractiveAuthentication no' "$KO" && grep -qx 'PermitRootLogin prohibit-password' "$KO" && ok "--key-only 渲染 05-key-only.conf" || bad "--key-only 渲染"
+grep -qE 'key-only|KEY_ONLY' lib/common.sh && grep -qE '^STATE_VARS=.* KEY_ONLY( |")' lib/common.sh && ok "KEY_ONLY 在 STATE_VARS（state.env 持久化）" || bad "KEY_ONLY 未持久化"
+( . lib/common.sh
+  AUTH_KEYS="$T/ak"; : > "$AUTH_KEYS"; keyonly_guard && exit 1
+  printf '# only a comment\n\n' > "$AUTH_KEYS"; keyonly_guard && exit 2
+  echo 'ssh-ed25519 short x' > "$AUTH_KEYS"; keyonly_guard && exit 3
+  ssh-keygen -q -t ed25519 -N '' -f "$T/gk" && cp "$T/gk.pub" "$AUTH_KEYS"; keyonly_guard || exit 4
+  AUTH_KEYS="$T/nonexistent"; keyonly_guard && exit 5
+  exit 0 ) && ok "--key-only 安全闸: 空/注释/无效/缺失 authorized_keys 拒绝，有效公钥放行" || bad "--key-only 安全闸 (exit $?)"
+grep -q 'systemd-run' deploy-edge.sh && grep -q 'KEYONLY_UNIT.timer' deploy-edge.sh && grep -q 'keyonly_fail' deploy-edge.sh && ok "--key-only: 自动回滚定时器 + 失败回滚路径存在" || bad "--key-only 回滚路径缺失"
+# rotate-secrets：密钥再生逻辑（每次不同、长度合法）与脚本结构
+( . lib/common.sh
+  unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID; reality_keygen; a="$REALITY_UUID$REALITY_PRIVATE_KEY$REALITY_SHORT_ID"
+  unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID; reality_keygen; b="$REALITY_UUID$REALITY_PRIVATE_KEY$REALITY_SHORT_ID"
+  [ "$a" != "$b" ] && [ ${#REALITY_PRIVATE_KEY} -eq 43 ] && [ ${#REALITY_PUBLIC_KEY} -eq 43 ] && [ ${#REALITY_SHORT_ID} -eq 16 ] ) && ok "rotate-secrets: 新 UUID/x25519/shortId 每次不同且格式合法" || bad "rotate-secrets 密钥再生"
+grep -q 'unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID' tools/rotate-secrets.sh && grep -q 'restore_from "\$BK"' tools/rotate-secrets.sh && grep -q -- '--rollback' tools/rotate-secrets.sh && ok "rotate-secrets: 备份+失败回滚+--rollback 存在" || bad "rotate-secrets 结构"
+grep -q 'rmem_max=16777216' "$T/r1/etc/sysctl.d/99-edge-net.conf" && ok "sysctl UDP 缓冲文件" || bad "sysctl 文件"
+grep -q 'cloudflare-warp' "$T/r1/etc/apt/apt.conf.d/52edge-unattended" && grep -q 'Automatic-Reboot "false"' "$T/r1/etc/apt/apt.conf.d/52edge-unattended" && ok "unattended-upgrades: 仅安全+不重启+排除 warp" || bad "unattended-upgrades 配置"
+# 额外放行端口 (--extra-tcp-ports / --extra-udp-ports)：渲染、持久化变量、非法值拒绝
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --extra-tcp-ports 9527,8080 --extra-udp-ports 9527 --render-dir "$T/xp" >/dev/null 2>&1
+XN="$T/xp/etc/nftables.conf"
+grep -q 'tcp dport 9527 ct state new accept' "$XN" && grep -q 'tcp dport 8080 ct state new accept' "$XN" && grep -q 'udp dport 9527 accept' "$XN" && ok "额外端口: nft 渲染 TCP 9527,8080 + UDP 9527" || bad "额外端口 nft 渲染"
+grep -q 'tcp dport 9527' "$T/r1/etc/nftables.conf" && bad "默认不应有额外端口规则" || ok "默认: 无额外端口规则"
+grep -qE '^STATE_VARS=.* EXTRA_TCP_PORTS EXTRA_UDP_PORTS( |")' lib/common.sh && ok "EXTRA_*_PORTS 在 STATE_VARS（重跑保持）" || bad "EXTRA_*_PORTS 未持久化"
+for bad_args in "--extra-tcp-ports abc" "--extra-udp-ports 70000" "--extra-tcp-ports 40022" "--hop-range 25000-29999 --extra-udp-ports 26000"; do
+  # shellcheck disable=SC2086
+  ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "额外端口校验拒绝: $bad_args"
+done
+# REALITY 换端口 (--reality-port)：sing-box 监听新端口、回源仍 443、nft 额外放行新端口且 443/tcp 保留；非法值拒绝
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --extra-tcp-ports 9527 --render-dir "$T/rp" >"$T/orp" 2>&1 && ok "dry-run: --reality-port 8443" || { bad "dry-run: --reality-port 8443"; tail -5 "$T/orp"; }
+jq -e '.inbounds[0].listen_port==8443 and .inbounds[0].tls.reality.handshake.server_port==443' "$T/rp/etc/sing-box-reality/config.json" >/dev/null && ok "REALITY 端口: sing-box 监听 8443，回源目标仍 :443" || bad "REALITY 端口: sing-box 配置"
+grep -q 'tcp dport 8443 ct state new accept comment "reality (REALITY_PORT)"' "$T/rp/etc/nftables.conf" && grep -q 'tcp dport 443 accept' "$T/rp/etc/nftables.conf" && ok "REALITY 端口: nft 放行 TCP 8443，443/tcp 保留(证书)" || bad "REALITY 端口: nft"
+grep -q 'REALITY_PORT' "$T/r9/etc/nftables.conf" && bad "默认 REALITY(443) 不应有额外 REALITY_PORT 规则" || ok "默认 REALITY 443: 无额外 nft 规则"
+grep -qE '^STATE_VARS=.* REALITY_PORT( |")' lib/common.sh && ok "REALITY_PORT 在 STATE_VARS（重跑保持）" || bad "REALITY_PORT 未持久化"
+if command -v nft >/dev/null && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then $SUDO nft -c -f "$T/rp/etc/nftables.conf" >/dev/null 2>&1 && ok "nft -c: --reality-port 渲染" || bad "nft -c: --reality-port 渲染"; fi
+for bad_args in "--reality-port abc" "--reality-port 40022" "--reality-port 40000" "--reality-port 9527 --extra-tcp-ports 9527" "--reality-port 443 --with-subscription"; do
+  # shellcheck disable=SC2086
+  ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "REALITY 端口校验拒绝: $bad_args"
+done
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/edge-sub.service" ] && [ -f "$T/rps/etc/sing-box-reality/config.json" ] && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
+# ---- 一键默认(全栈)：./deploy-edge.sh --ssh-port N 不带任何其它开关 ----
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/full" >"$T/ofull" 2>&1 && ok "dry-run: 一键默认(全栈)" || { bad "dry-run: 一键默认(全栈)"; tail -8 "$T/ofull"; }
+FX="$T/full/usr/local/etc/xray/config.json"; FS="$T/full/etc/sing-box-reality/config.json"
+jq -e '[.inbounds[].port]|sort==[443,24443]' "$FX" >/dev/null && ok "一键默认: HY2 UDP 443 + 24443" || bad "一键默认: HY2 端口"
+jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$FX" >/dev/null && ok "一键默认: masquerade=proxy" || bad "一键默认: masquerade"
+grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/full/etc/nftables.conf" && ok "一键默认: 端口跳跃 25000-29999→443" || bad "一键默认: 端口跳跃"
+[ -f "$FS" ] && jq -e '.inbounds[0].listen_port==443 and .inbounds[0].tls.server_name=="addons.mozilla.org" and (.inbounds[0].users[0].uuid|length==36) and (.inbounds[0].tls.reality.private_key|length>=40) and (.inbounds[0].tls.reality.short_id[0]|length==16)' "$FS" >/dev/null && ok "一键默认: REALITY 自动生成 uuid/密钥/shortId, 伪装 addons.mozilla.org, TCP 443" || bad "一键默认: REALITY"
+[ -f "$T/full/etc/systemd/system/sb-reality.service" ] && [ ! -f "$T/full/etc/systemd/system/edge-sub.service" ] && ok "一键默认: sb-reality 有、订阅端点无" || bad "一键默认: 服务组合"
+jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==1' "$FX" >/dev/null && jq -e '[.route.rules[]|select(.outbound=="warp-official")]|length==1' "$FS" >/dev/null && ok "一键默认: Xray 与 sing-box 都有 AI→WARP 规则" || bad "一键默认: AI 路由"
+command -v sing-box >/dev/null && { sing-box check -c "$FS" >/dev/null 2>&1 && ok "一键默认: sing-box check" || bad "一键默认: sing-box check"; }
+# 只给 --with-subscription：REALITY 自动关闭而不是报冲突
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && [ ! -f "$T/fsub/etc/sing-box-reality/config.json" ] && [ -f "$T/fsub/etc/systemd/system/edge-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
+# 显式 --no-* 生效
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --render-dir "$T/fno" >/dev/null 2>&1 && [ ! -f "$T/fno/etc/sing-box-reality/config.json" ] && ! grep -q redirect "$T/fno/etc/nftables.conf" && jq -e '[.inbounds[].port]==[443]' "$T/fno/usr/local/etc/xray/config.json" >/dev/null && ok "--no-reality/--no-hop/--no-fallback 生效" || bad "--no-* 开关"
+# 随机 SSH 端口不落在跳跃段
+okr=1; for _ in $(seq 1 30); do p=$(HOP_RANGE=25000-29999 bash -c '. ./lib/common.sh; pick_random_ssh_port' 2>/dev/null); [ "${p:-0}" -ge 25000 ] && [ "${p:-0}" -le 29999 ] && okr=0; done; [ $okr = 1 ] && ok "随机 SSH 端口避开跳跃段" || bad "随机 SSH 端口落进跳跃段"
+# ---- --google-via-warp：Google 全家（config/google-domains.txt）在 Xray 与 sing-box 都 UDP 丢弃 + TCP→WARP；默认关闭时渲染不变 ----
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
+GX="$T/gw/usr/local/etc/xray/config.json"; GS="$T/gw/etc/sing-box-reality/config.json"
+GL() { grep -vE '^\s*(#|$)' config/google-domains.txt | sed 's/[[:space:]]*#.*$//; s/[[:space:]]//g'; }
+[ "$(GL | sort | uniq -d | wc -l)" = 0 ] && ok "google-domains.txt 无重复" || bad "google-domains.txt 有重复"
+GL | grep -qxE 'google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|gvt1\.com|youtube\.com|android\.com|gmail\.com|google\.com\.hk' && [ "$(GL | grep -cxE 'google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|gvt1\.com|youtube\.com|android\.com|gmail\.com|google\.com\.hk')" = 9 ] && ok "google-domains.txt 含核心域名(google.com/googleapis/gstatic/gvt1/youtube/android/gmail/google.com.hk…)" || bad "google-domains.txt 缺核心域名"
+jq -e --argjson g "$(GL | jq -R '"domain:"+.' | jq -s .)" '([.routing.rules[]|select(.network=="udp" and .outboundTag=="block" and .domain==$g)]|length==1) and ([.routing.rules[]|select(.network=="tcp" and .outboundTag=="warp-official" and .domain==$g)]|length==1) and ([.routing.rules[]|select(has("inboundTag"))|.inboundTag]|all(.==["hy2-xr","hy2-xr-tmp"]))' "$GX" >/dev/null && ok "--google-via-warp: Xray Google UDP→block + TCP→warp（两个 HY2 入站）" || bad "--google-via-warp: Xray 规则"
+jq -e --argjson g "$(GL | jq -R . | jq -s .)" '([.route.rules[]|select(.action=="reject" and .network=="udp" and .domain_suffix==$g)]|length==1) and ([.route.rules[]|select(.outbound=="warp-official" and .domain_suffix==$g)]|length==1) and .route.final=="direct"' "$GS" >/dev/null && ok "--google-via-warp: sing-box REALITY Google UDP reject + TCP→warp，final=direct" || bad "--google-via-warp: sing-box 规则"
+jq -e '[.outbounds[].tag]==["direct","warp-official","block"] and ((.routing.balancers // [])|length==0)' "$GX" >/dev/null && ok "--google-via-warp: 无新增出站/balancer（fail-closed）" || bad "--google-via-warp: 出站变化"
+command -v sing-box >/dev/null && { sing-box check -c "$GS" >/dev/null 2>&1 && ok "--google-via-warp: sing-box check" || bad "--google-via-warp: sing-box check"; }
+grep -qE '^STATE_VARS=.* GOOGLE_VIA_WARP( |")' lib/common.sh && ok "GOOGLE_VIA_WARP 在 STATE_VARS（重跑保持）" || bad "GOOGLE_VIA_WARP 未持久化"
+! jq -e '[.routing.rules[]|select(has("domain"))|.domain[]]|index("domain:googleapis.com")' "$FX" >/dev/null && ! jq -e '[.route.rules[]|select(has("domain_suffix"))|.domain_suffix[]]|index("googleapis.com")' "$FS" >/dev/null && ok "默认(未开 --google-via-warp): 无 Google 规则" || bad "默认不应有 Google 规则"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/gw0" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
+diff -r "$T/gw0" "$T/gw1" >/dev/null && ok "--no-google-via-warp = 默认渲染（逐字节一致）" || bad "--no-google-via-warp 渲染与默认不同"
+GOOGLE_VIA_WARP=2 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
+# 幂等：同参数渲染两次必须字节一致（HY2 密码固定）
+for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
+diff -r "$T/idem1" "$T/idem2" >/dev/null && ok "渲染幂等（同参数两次输出一致）" || bad "渲染不幂等"
+# 模板里不应出现未替换占位符
+grep -rl '@@[A-Z_]*@@' "$T"/r*/ 2>/dev/null | grep -q . && bad "渲染结果仍含 @@占位符@@" || ok "无残留占位符"
+
+echo "== gen-clients + mihomo -t"
+HY2_PASSWORD=TESTPASSWORD123 EDGE_DIR="$T/nostate" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl" >"$T/gc" 2>&1 && ok "gen-clients 运行" || { bad "gen-clients"; cat "$T/gc"; }
+grep -q 'mihomo -t 校验通过' "$T/gc" && ok "mihomo -t 校验通过" || skip "mihomo 未安装/未校验"
+jq -e '.outbounds[0].type=="hysteria2"' "$T/cl/singbox.json" >/dev/null && ok "singbox.json: outbounds[0].type=hysteria2" || bad "singbox.json 结构"
+grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:443/' "$T/cl/hy2.txt" && ok "hy2 链接格式" || bad "hy2 链接格式"
+[ "$(base64 -d "$T/cl/hy2.b64")" = "$(cat "$T/cl/hy2.txt")" ] && ok "hy2.b64 解码一致" || bad "hy2.b64"
+grep -q 'name: PROXY' "$T/cl/openclash.yaml" && grep -q 'MATCH,PROXY' "$T/cl/openclash.yaml" && ok "yaml: 组名 PROXY + MATCH,PROXY" || bad "yaml 组名/兜底规则"
+grep -q 'REJECT' "$T/cl/openclash.yaml" && ok "yaml: AI UDP REJECT 规则存在" || bad "yaml 缺 AI UDP REJECT"
+# 客户端 REJECT 域名必须与服务端 AI 清单一致
+n_yaml=$(grep 'REJECT' "$T/cl/openclash.yaml" | grep -o 'DOMAIN-SUFFIX,[^)]*' | wc -l); n_list=$(grep -cvE '^\s*(#|$)' config/ai-domains.txt)
+[ "$n_yaml" = "$n_list" ] && ok "yaml REJECT 域名数($n_yaml) = ai-domains.txt($n_list)" || bad "yaml REJECT 域名数 $n_yaml != $n_list"
+
+echo "== gen-clients: 跳跃 + REALITY 附加节点"
+# shellcheck disable=SC2034
+( export EDGE_DIR="$T/k"; . lib/common.sh; REALITY_ENABLE=1; reality_keygen; HOP_RANGE=25000-29999; HY2_PASSWORD=TESTPASSWORD123
+  mkdir -p "$T/k"; save_state ) 2>"$T/kg" || { bad "reality_keygen"; cat "$T/kg"; }
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl2" >"$T/gc2" 2>&1 && ok "gen-clients(HOP+REALITY) 运行" || { bad "gen-clients(HOP+REALITY)"; cat "$T/gc2"; }
+grep -q 'sing-box check 校验通过' "$T/gc2" && ok "sing-box check 校验通过(含 hop+reality 节点)" || skip "sing-box 未安装/未校验"
+jq -e '[.outbounds[].tag]|length==3' "$T/cl2/singbox.json" >/dev/null && jq -e '.outbounds[1].server_ports==["25000:29999"] and .outbounds[2].tls.reality.enabled==true' "$T/cl2/singbox.json" >/dev/null && ok "singbox.json: 主节点 + HOP + REALITY" || bad "singbox.json 附加节点"
+grep -q 'ports: 25000-29999' "$T/cl2/openclash.yaml" && grep -q 'reality-opts' "$T/cl2/openclash.yaml" && ok "openclash.yaml: HOP + REALITY 节点" || bad "openclash.yaml 附加节点"
+[ "$(grep -c '^hysteria2://' "$T/cl2/hy2.txt")" = 2 ] && grep -q 'mport=25000-29999' "$T/cl2/hy2.txt" && grep -q '^vless://.*security=reality' "$T/cl2/hy2.txt" && ok "分享链接: HY2 + HOP(mport) + vless-reality" || bad "分享链接附加节点"
+# 原节点在附加后仍然保持不变（与无附加时逐字节一致的那一行）
+head -1 "$T/cl2/hy2.txt" | cmp -s - <(head -1 "$T/cl/hy2.txt" | sed 's/TESTPASSWORD123/TESTPASSWORD123/') && ok "原 HY2 链接第一行不变" || bad "原 HY2 链接被改动"
+REALITY_PORT=8443 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl5" >"$T/gc5" 2>&1 && ok "gen-clients(REALITY_PORT=8443) 运行" || { bad "gen-clients(REALITY_PORT=8443)"; cat "$T/gc5"; }
+jq -e '[.outbounds[]|select(.type=="vless")|.server_port]==[8443]' "$T/cl5/singbox.json" >/dev/null && grep -A3 'type: vless' "$T/cl5/openclash.yaml" | grep -q 'port: 8443' && grep -q '^vless://[^@]*@203.0.113.10:8443?' "$T/cl5/hy2.txt" && ok "客户端: REALITY 节点端口 8443（json/yaml/链接）" || bad "客户端 REALITY 端口"
+echo "== gen-clients: 带宽 / --provider"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --up-mbps 300 --down-mbps 300 --out "$T/cl3" >"$T/gc3" 2>&1 && ok "gen-clients(--provider, 300/300) 运行" || { bad "gen-clients(--provider)"; cat "$T/gc3"; }
+[ "$(grep -c '^    up: "300 Mbps"' "$T/cl3/openclash.yaml")" = 2 ] && jq -e '[.outbounds[]|select(.type=="hysteria2")|.up_mbps==300 and .down_mbps==300]|all' "$T/cl3/singbox.json" >/dev/null && ok "带宽 300/300 写入 yaml 与 json（含 HOP 节点）" || bad "带宽未写入"
+[ -f "$T/cl3/TestProv.yaml" ] && [ -f "$T/cl3/TestProv.json" ] && [ -f "$T/cl3/TestProv-hy2.txt" ] && cmp -s "$T/cl3/TestProv.yaml" "$T/cl3/openclash.yaml" && [ "$(stat -c %a "$T/cl3/TestProv.yaml")" = 600 ] && ok "交付副本 <Provider>.yaml/.json/-hy2.txt（600）" || bad "交付副本缺失/权限"
+jq -e 'all(.outbounds[]; .tag|startswith("TestProv-"))' "$T/cl3/singbox.json" >/dev/null && grep -q '#TestProv-VLESS-REALITY-EDGE' "$T/cl3/hy2.txt" && ok "节点名带 Provider 前缀" || bad "节点名前缀"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --up-mbps 0 --down-mbps 0 --out "$T/cl4" >"$T/gc4" 2>&1 && ok "gen-clients(带宽 0 = BBR) 运行" || { bad "gen-clients(带宽0)"; cat "$T/gc4"; }
+! grep -qE '^\s+(up|down):' "$T/cl4/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl4/singbox.json" >/dev/null && [ ! -e "$T/cl4/TestProv.yaml" ] && ok "带宽 0：yaml/json 不写 up/down（客户端 BBR），无 provider 时不产副本" || bad "带宽 0 处理"
+echo "== reality 密钥与 xray 一致"
+if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
+  XB=$(command -v xray || echo /workspace/tools/xray)
+  ( . lib/common.sh; REALITY_ENABLE=1; reality_keygen; got=$("$XB" x25519 -i "$REALITY_PRIVATE_KEY" | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]'); [ "$got" = "$REALITY_PUBLIC_KEY" ] ) && ok "openssl 生成的 x25519 公私钥与 xray 推导一致" || bad "x25519 公私钥不一致"
+else skip "xray 未安装"; fi
+
+echo "== 订阅端点冒烟 (本机高位端口 + 自签证书)"
+if command -v python3 >/dev/null; then
+  mkdir -p "$T/sub"; cp "$T/cl/"* "$T/sub/"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=localhost" -keyout "$T/k.pem" -out "$T/c.pem" 2>/dev/null
+  TOK=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=\n'); PORT=$(shuf -i 40000-49999 -n1)
+  EDGE_SUB_TOKEN="$TOK" python3 templates/edge-sub-server.py --root "$T/sub" --cert "$T/c.pem" --key "$T/k.pem" --port "$PORT" --bind 127.0.0.1 >"$T/sub.log" 2>&1 & SPID=$!
+  sleep 1.5
+  U="https://127.0.0.1:$PORT"
+  c() { curl -ks -o "$T/body" -w '%{http_code}' --max-time 5 "$@"; }
+  [ "$(c "$U/$TOK/openclash.yaml")" = 200 ] && cmp -s "$T/body" "$T/sub/openclash.yaml" && ok "token 正确: openclash.yaml 200 且内容一致" || bad "openclash.yaml 获取"
+  [ "$(c "$U/$TOK/singbox.json")" = 200 ] && jq -e .outbounds "$T/body" >/dev/null && ok "singbox.json 200" || bad "singbox.json 获取"
+  [ "$(c "$U/${TOK}x/openclash.yaml")" = 404 ] && ok "错误 token → 404" || bad "错误 token 应 404"
+  [ "$(c "$U/")" = 404 ] && ok "根路径 → 404" || bad "根路径应 404"
+  [ "$(c "$U/$TOK/../../etc/passwd")" = 404 ] && ok "路径穿越 → 404" || bad "路径穿越应 404"
+  [ "$(c "$U/$TOK/secrets")" = 404 ] && ok "非白名单文件 → 404" || bad "非白名单文件应 404"
+  [ "$(c -X POST "$U/$TOK/openclash.yaml")" = 404 ] && ok "POST → 404" || bad "POST 应 404"
+  [ -s "$T/sub.log" ] && { bad "服务端日志不应有内容(避免 token 落盘)"; head -3 "$T/sub.log"; } || ok "服务端不写访问日志"
+  kill "$SPID" 2>/dev/null; SPID=""
+else skip "python3 缺失"; fi
+
+echo "== 脱敏扫描(仅工作树)"
+scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }
+
+echo "== 脱敏扫描器回归（隔离的临时仓库；防止 hit/FAIL 丢在管道子 shell 里导致泄露放行）"
+if command -v git >/dev/null; then
+  R="$T/scanrepo"; mkdir -p "$R/scripts"; cp scripts/scan-secrets.sh "$R/scripts/"
+  ( cd "$R" && git init -q && git config user.name t && git config user.email t@example.invalid && printf '.scan-extra\n' >.gitignore \
+    && echo "示例 203.0.113.10" >ok.txt && git add -A && git commit -qm init ) >/dev/null 2>&1
+  SS() { "$R/scripts/scan-secrets.sh" "$@" >"$T/ss" 2>&1; echo $?; }
+  IPA="45.67.89.$((5*2))"; IPB="45.67.89.$((5*2+1))"   # 运行时拼出非白名单测试 IP，避免本文件自身触发扫描
+  [ "$(SS --tree-only)" = 0 ] && ok "扫描器: 干净工作树 → 0" || { bad "扫描器: 干净工作树应为 0"; cat "$T/ss"; }
+  echo "leak $IPA" >"$R/leak.txt"
+  [ "$(SS --tree-only)" = 1 ] && ok "扫描器: 未跟踪文件含非白名单 IP → 1" || bad "扫描器: 工作树 IP 泄露未被判失败"
+  rm -f "$R/leak.txt"; printf 'zz-secret-literal.example\n' >"$R/.scan-extra"; echo "host zz-secret-literal.example" >"$R/leak2.txt"
+  [ "$(SS --tree-only)" = 1 ] && ok "扫描器: .scan-extra 字面量 → 1" || bad "扫描器: .scan-extra 字面量未被判失败"
+  grep -q 'zz-secret-literal' "$T/ss" && bad "扫描器输出泄露了 .scan-extra 字面量" || ok "扫描器: 字面量在输出中已隐藏"
+  rm -f "$R/leak2.txt"
+  [ "$(SS --tree-only)" = 0 ] && ok "扫描器: 删除泄露文件后 → 0" || { bad "扫描器: 清理后应为 0"; cat "$T/ss"; }
+  [ "$(SS)" = 0 ] && ok "扫描器: 干净历史 → 0" || { bad "扫描器: 干净历史应为 0"; cat "$T/ss"; }
+  ( cd "$R" && echo "x $IPA" >h.txt && git add h.txt && git commit -qm h && git rm -q h.txt && git commit -qm rm ) >/dev/null 2>&1
+  [ "$(SS)" = 1 ] && ok "扫描器: 历史中的 IP（文件已删）→ 1" || bad "扫描器: 历史 IP 泄露未被判失败"
+  [ "$(SS --range HEAD~1..HEAD)" = 1 ] && ok "扫描器: --range 覆盖删除该行的提交 → 1" || bad "扫描器: --range 未发现"
+  [ "$(SS --tree-only)" = 0 ] && ok "扫描器: --tree-only 不看历史 → 0" || bad "扫描器: --tree-only 不应看历史"
+  ( cd "$R" && git commit -q --allow-empty -m "note zz-secret-literal.example" ) >/dev/null 2>&1
+  [ "$(SS --range HEAD~1..HEAD)" = 1 ] && ok "扫描器: 提交信息含 .scan-extra 字面量 → 1" || bad "扫描器: 提交信息未被扫描"
+  ( cd "$R" && git commit -q --allow-empty -m "note $IPB" ) >/dev/null 2>&1
+  [ "$(SS --range HEAD~1..HEAD)" = 1 ] && ok "扫描器: 提交信息含 IP → 1" || bad "扫描器: 提交信息 IP 未被扫描"
+  ( cd "$R" && git checkout -q -b s && echo k >a.pem && git add -f a.pem && git commit -qm k && git rm -q a.pem && git commit -qm d ) >/dev/null 2>&1
+  [ "$(SS --range HEAD~2..HEAD)" = 1 ] && ok "扫描器: 历史中的敏感文件名 → 1" || bad "扫描器: 历史敏感文件名未判失败"
+else skip "git 缺失"; fi
+
+echo "== 结果: PASS=$P FAIL=$F SKIP=$S"
+[ $F -eq 0 ]

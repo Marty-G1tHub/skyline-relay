@@ -75,7 +75,12 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 | `--tcp-tune` / `--no-tcp-tune` | 可选，默认关：通用 TCP sysctl，单独文件 `/etc/sysctl.d/99-edge-tcp.conf`；关闭时删文件并恢复启用前的值（`TCP_TUNE`） |
 | `--rithmic-pin` / `--no-rithmic-pin` | 可选，默认关，**只给 Rithmic/ATAS 用户**：`config/direct-pin-*.txt` 在服务端钉死 direct（排在 WARP 前），并另出电脑优化版订阅 `openclash-rithmic.yaml`（`RITHMIC_PIN`）。见 AGENTS.md「可选调优」 |
 | `--provider NAME` | 服务商名：客户端节点名加前缀，额外产出 `NAME.yaml` / `NAME.json` / `NAME-hy2.txt` 交付副本（记入 state.env） |
-| `--up-mbps N` / `--down-mbps N` | 客户端 HY2 声明带宽（默认 100/300）；任一为 0 = 不写、客户端用 BBR（不限速线路用 0），记入 state.env |
+| `--up-mbps N` / `--down-mbps N` | 客户端 HY2 声明带宽（**默认 0/0** = 不写 up/down、客户端用 BBR，推荐）；>0 = Brutal 定速（只在确知线路带宽且要抢带宽时用），记入 state.env |
+| `--hop-interval S\|A-B` | 端口跳跃间隔（默认 `30` 固定秒）；`20-60` = 每次随机 20~60 秒（**客户端需 mihomo ≥ v1.19.24、sing-box ≥ 1.14.0**，旧客户端会报错），记入 state.env（`HOP_INTERVAL`） |
+| `--fq-flow-limit N` / `--no-fq-flow-limit` | 可选，默认关（0）：开机后把网卡 fq qdisc 每流队列从 100 包调到 N（推荐 1000），消除 HY2 单流突发的本机丢包（`flows_plimit` / UDP `SndbufErrors`）。systemd oneshot `edge-fq-tune`，不重启代理（`FQ_FLOW_LIMIT`） |
+| `--reality-dest-backup HOST` | 只记录 REALITY 备用伪装目标（`REALITY_DEST_BACKUP`），不切换；检查/切换用 `tools/switch-reality-dest.sh` |
+| `--salamander-port N` / `--salamander-enable` / `--salamander-disable` / `--no-salamander` | 可选，默认无：HY2+Salamander 混淆**冷备**（独立服务 `xray-salamander`，独立 UDP 端口，推荐 20443）。只给端口 = 准备但不启用（服务 disabled、nft 不放行）；启用/停用用 `tools/salamander.sh --enable/--disable` |
+| `--route-monitor` / `--no-route-monitor` / `--monitor-targets A[,B]` / `--monitor-calendar CAL` | 可选，默认关：每晚（默认 21:00 北京时间）nexttrace + ping 回程监测，日志 `/root/edge/monitor`，保留 30 天（`MONITOR_KEEP_DAYS`）。目标用稳定的运营商 DNS/骨干 IP，不要用家宽 IP |
 | `--masq proxy\|string\|none` / `--masq-url` | HY2 伪装（默认 proxy→`https://www.wikipedia.org`） |
 | `--with-subscription` | 在 TCP 443 开订阅端点（与 REALITY 互斥；用它时 REALITY 默认关） |
 | `--no-auto-updates` / `--no-ssh-hardening` | 不启用 unattended-upgrades / 不写 sshd 加固 drop-in（转发关闭等；默认**不动密码登录**，要关用 `--key-only`） |
@@ -134,6 +139,7 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 - `tools/rotate-secrets.sh`：轮换 HY2 密码、REALITY UUID/x25519/shortId（订阅 token），备份→部署→verify→失败自动回滚；`--prune` 只留本次备份，`--rollback DIR` 还原。
 - `tools/rollback.sh --list`；`tools/rollback.sh <时间>` 把配置文件放回并重载服务（不卸载软件）。
 - 可选调优（`--stream-tune` / `--tcp-tune` / `--rithmic-pin`）一键关闭：`tools/apply-stream-tune.sh --disable`（恢复默认 Xray/sing-box 配置、删 `99-edge-tcp.conf` 并恢复 sysctl）。
+- fq / 冷备 / 监测 / REALITY 备用各自一键关：`tools/apply-fq-tune.sh --disable`（恢复 100）、`tools/salamander.sh --disable`、`tools/route-monitor.sh --disable`、`tools/switch-reality-dest.sh --apply <原目标> --yes`。详见 [docs/tuning.md](docs/tuning.md)。
 - Xray 配置自动回滚：`xray -test` 不通过不会替换线上配置；启动失败自动还原上一个配置。
 - SSH：22 默认并存直到你确认；如被锁在外面，用云厂商 VNC/控制台，改 `/etc/ssh/sshd_config.d/10-edge-port.conf`。
 
@@ -143,10 +149,10 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 deploy-edge.sh  gen-clients.sh  verify-edge.sh        # 三个入口（deploy 一键，自动调用后两者）
 config/   versions.env(钉死版本+校验和)  ai-domains.txt  google-domains.txt  static-socks-domains.txt  direct-pin-{domains,cidrs}.txt（仅 --rithmic-pin）
 templates/ 全部服务器文件与客户端文件模板（无秘密）
-lib/common.sh   tools/{set-static-socks,drop-fallback,rollback,rotate-secrets,apply-stream-tune}.sh
+lib/common.sh   tools/{set-static-socks,drop-fallback,rollback,rotate-secrets,apply-stream-tune,apply-fq-tune,salamander,route-monitor,switch-reality-dest}.sh
 scripts/  test-local.sh test-container.sh test-live-diff.sh scan-secrets.sh install-hooks.sh pin-acme.sh
 .githooks/  pre-commit pre-push（scan-secrets 强制；scripts/install-hooks.sh 启用）
-docs/     live-vs-kit.md（与线上差异）  test-evidence.md（测过什么）
+docs/     live-vs-kit.md（与线上差异）  test-evidence.md（测过什么）  tuning.md（fq / BBR / 跳跃间隔 / REALITY 备用 / 冷备 / 回程监测）
 ```
 
 ## 已知限制

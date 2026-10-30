@@ -95,6 +95,16 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
   if [ -z "${RITHMIC_PIN:-}" ]; then jq -e '[.routing.rules[]|select(.outboundTag=="direct")|(.domain // [])[]]|index("domain:rithmic.com")' "$C" >/dev/null 2>&1 && RITHMIC_PIN=1 || RITHMIC_PIN=0; fi
   if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-edge-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
   [ -d /etc/apt/apt.conf.d ] && { [ -e /etc/apt/apt.conf.d/52edge-unattended ] && AUTO_UPDATES=1 || AUTO_UPDATES=0; }
+  if [ -z "${FQ_FLOW_LIMIT:-}" ] && [ -r /usr/local/sbin/edge-fq-tune.sh ]; then FQ_FLOW_LIMIT=$(sed -nE 's/^LIMIT=([0-9]+).*/\1/p' /usr/local/sbin/edge-fq-tune.sh | head -1); fi
+  SJ=/usr/local/etc/xray/salamander.json
+  if [ -z "${SALAMANDER_PORT:-}" ] && [ -r "$SJ" ]; then
+    SALAMANDER_PORT=$(jq -r '.inbounds[0].port' "$SJ"); SALAMANDER_PASSWORD=$(jq -r '.inbounds[0].streamSettings.finalmask.udp[0].settings.password' "$SJ")
+    systemctl is-enabled --quiet xray-salamander 2>/dev/null && SALAMANDER_ENABLE=1 || SALAMANDER_ENABLE=0
+  fi
+  if [ -z "${ROUTE_MONITOR:-}" ] && [ -r /usr/local/sbin/edge-route-monitor.sh ]; then
+    ROUTE_MONITOR=1; MONITOR_TARGETS=$(sed -nE 's/^TARGETS="([^"]*)".*/\1/p' /usr/local/sbin/edge-route-monitor.sh | tr ' ' ','); MONITOR_KEEP_DAYS=$(sed -nE 's/^KEEP=([0-9]+).*/\1/p' /usr/local/sbin/edge-route-monitor.sh)
+    MONITOR_CALENDAR=$(sed -nE 's/^OnCalendar=(.*)/\1/p' /etc/systemd/system/edge-route-monitor.timer 2>/dev/null)
+  fi
 fi
 resolve_params
 # SSH 是否仍在过渡（同时放行 22）：看线上 nftables 里有没有 22
@@ -352,6 +362,52 @@ if [ -x /usr/local/bin/sing-box ] && [ -n "${HY2_PASSWORD:-}" ]; then
   rm -rf "$HT"
 else wrn "跳过 HY2 端到端（缺 /usr/local/bin/sing-box 或 HY2 密码；默认部署会装 sing-box，--no-reality 时不装）"; fi
 
+# ---------- F3. 调优 / 冷备 / 监测（tuning-research 2026-10）----------
+echo "-- fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"
+if [ "${FQ_FLOW_LIMIT:-0}" != 0 ]; then
+  chk "systemd: edge-fq-tune enabled（开机后重设 fq flow_limit=$FQ_FLOW_LIMIT）" systemctl is-enabled --quiet edge-fq-tune
+  if fqs=$(/usr/local/sbin/edge-fq-tune.sh status 2>&1); then ok "fq flow_limit 全部 = $FQ_FLOW_LIMIT（$(tail -1 <<<"$fqs")）"; else bad "fq flow_limit 未生效: $(tr '\n' ' ' <<<"$fqs" | cut -c1-200)"; fi
+else
+  [ -e /etc/systemd/system/edge-fq-tune.service ] && wrn "FQ_FLOW_LIMIT=0 但 edge-fq-tune.service 仍存在（tools/apply-fq-tune.sh --disable）" || ok "FQ_FLOW_LIMIT=0（未调 fq，内核默认 flow_limit）"
+fi
+if [ -n "${SALAMANDER_PORT:-}" ]; then
+  if [ "${SALAMANDER_ENABLE:-0}" = 1 ]; then
+    chk "Salamander 冷备: xray-salamander active" systemctl is-active --quiet xray-salamander
+    chk "Salamander 冷备: 监听 UDP $SALAMANDER_PORT" bash -c "ss -Hlun 'sport = :$SALAMANDER_PORT' | grep -q ."
+    chk "Salamander 冷备: nft 放行 UDP $SALAMANDER_PORT" bash -c "nft list table inet edge | grep -q 'udp dport $SALAMANDER_PORT accept'"
+    if [ -x /usr/local/bin/sing-box ] && [ -n "${SALAMANDER_PASSWORD:-}" ]; then
+      HT=$(mktemp -d); chmod 700 "$HT"; rp=$(shuf -i 40000-49999 -n1)
+      jq -n --arg pw "$HY2_PASSWORD" --arg op "$SALAMANDER_PASSWORD" --arg d "$DOMAIN" --argjson hp "$SALAMANDER_PORT" --argjson p "$rp" --argjson ins "$([ $SKIP_CERT = 1 ] && echo true || echo false)" '
+        {log:{level:"error"},inbounds:[{type:"socks",listen:"127.0.0.1",listen_port:$p}],
+         outbounds:[{type:"hysteria2",tag:"proxy",server:"127.0.0.1",server_port:$hp,password:$pw,obfs:{type:"salamander",password:$op},tls:{enabled:true,server_name:$d,insecure:$ins}}]}' > "$HT/s.json"
+      /usr/local/bin/sing-box run -c "$HT/s.json" >"$HT/s.log" 2>&1 & cp_=$!
+      sleep 2
+      code=$(curl -sS -o /dev/null --max-time 15 --socks5-hostname "127.0.0.1:$rp" -w '%{http_code}' https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+      [ "$code" = 200 ] && ok "Salamander 冷备端到端: sing-box obfs 客户端可用（HTTP 200）" || bad "Salamander 冷备端到端失败（HTTP '${code:-无}'）"
+      kill "$cp_" 2>/dev/null; wait "$cp_" 2>/dev/null; rm -rf "$HT"
+    fi
+  else
+    ! systemctl is-active --quiet xray-salamander && ok "Salamander 冷备: 未运行（SALAMANDER_ENABLE=0，冷备）" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但 xray-salamander 在运行"
+    ! systemctl is-enabled --quiet xray-salamander 2>/dev/null && ok "Salamander 冷备: 未设开机自启" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但已 enable"
+    ! ss -Hlun "sport = :$SALAMANDER_PORT" | grep -q . && ok "Salamander 冷备: UDP $SALAMANDER_PORT 无监听" || bad "Salamander 冷备: UDP $SALAMANDER_PORT 有进程监听"
+    ! nft list table inet edge 2>/dev/null | grep -q "dport $SALAMANDER_PORT " && ok "Salamander 冷备: nft 未放行 UDP $SALAMANDER_PORT" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但 nft 放行了 $SALAMANDER_PORT"
+  fi
+  [ -n "${SALAMANDER_PASSWORD:-}" ] && ok "Salamander 冷备: 混淆密码已在 secrets" || bad "Salamander 冷备: 缺 SALAMANDER_PASSWORD"
+fi
+if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
+  chk "systemd: edge-route-monitor.timer active" systemctl is-active --quiet edge-route-monitor.timer
+  chk "systemd: edge-route-monitor.timer enabled" systemctl is-enabled --quiet edge-route-monitor.timer
+  [ "$(sha256sum /usr/local/bin/nexttrace 2>/dev/null | cut -d' ' -f1)" = "$NEXTTRACE_BIN_SHA256_AMD64" ] && ok "nexttrace $NEXTTRACE_VERSION sha256 匹配（官方 release 钉死）" || bad "nexttrace 缺失或 sha256 不匹配"
+  [ "$(stat -c %a "$EDGE_DIR/monitor" 2>/dev/null)" = 700 ] && ok "监测日志目录 $EDGE_DIR/monitor (700)" || bad "监测日志目录 $EDGE_DIR/monitor 缺失或权限不是 700"
+  nx=$(systemctl show edge-route-monitor.timer -p NextElapseUSecRealtime --value 2>/dev/null); [ -n "$nx" ] && ok "回程监测下次运行: $nx" || wrn "回程监测 timer 无下次运行时间"
+else
+  [ -e /etc/systemd/system/edge-route-monitor.timer ] && wrn "ROUTE_MONITOR=0 但 edge-route-monitor.timer 仍存在"
+fi
+if [ -n "${REALITY_DEST_BACKUP:-}" ]; then
+  r=$(curl -sS -o /dev/null --max-time 10 --tlsv1.3 --http2 -w '%{http_version} %{ssl_verify_result}' "https://$REALITY_DEST_BACKUP/" 2>/dev/null || true)
+  [ "$r" = "2 0" ] && ok "REALITY 备用目标 $REALITY_DEST_BACKUP: TLS1.3 + h2 可用（未启用；tools/switch-reality-dest.sh --check 做完整检查）" || wrn "REALITY 备用目标 $REALITY_DEST_BACKUP 当前不满足 TLS1.3+h2（'$r'），换一个备用"
+fi
+
 # ---------- 陈旧备份副本 ----------
 stale=$(find /root /usr/local/etc/xray -maxdepth 1 -type f \( -name '*.bak' -o -name '*.orig' -o -name '*.old' -o -name '*.debug' \) 2>/dev/null | tr '\n' ' ')
 [ -z "$stale" ] && ok "无遗留 .bak/.orig 凭据副本" || wrn "存在陈旧副本: $stale（tools/cleanup-stale.sh 查看/销毁）"
@@ -361,7 +417,7 @@ echo "-- 文件漂移 (线上文件 vs 工具包渲染结果)"
 EXP=$(mktemp -d); trap 'rm -rf "$EXP"' EXIT
 export WITH_SUB; [ -f /etc/systemd/system/edge-sub.service ] && WITH_SUB=1
 render_all "$EXP" >/dev/null 2>&1 || { bad "渲染期望配置失败"; }
-mask() { sed -E "s#${HY2_PASSWORD:-__none__}#<HY2_PASSWORD>#g; s#\"pass\": \"[^\"]*\"#\"pass\": \"<masked>\"#g; s#\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"#\"\1\": \"<masked>\"#g; s#^([[:space:]]*[-+ ]?[[:space:]]*)\"[0-9a-f]{16}\",?\$#\1\"<masked>\"#; s#(${REALITY_PRIVATE_KEY:-__none__}|${REALITY_UUID:-__none__}|${REALITY_SHORT_ID:-__none__})#<masked>#g"; }
+mask() { sed -E "s#${HY2_PASSWORD:-__none__}#<HY2_PASSWORD>#g; s#${SALAMANDER_PASSWORD:-__none__}#<SALAMANDER_PASSWORD>#g; s#\"pass\": \"[^\"]*\"#\"pass\": \"<masked>\"#g; s#\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"#\"\1\": \"<masked>\"#g; s#^([[:space:]]*[-+ ]?[[:space:]]*)\"[0-9a-f]{16}\",?\$#\1\"<masked>\"#; s#(${REALITY_PRIVATE_KEY:-__none__}|${REALITY_UUID:-__none__}|${REALITY_SHORT_ID:-__none__})#<masked>#g"; }
 while IFS= read -r -d '' f; do
   rel=${f#"$EXP"}
   case "$rel" in /root/edge/*) live="$EDGE_DIR/${rel#/root/edge/}"; [ -e "$live" ] || live="/root/edge-${rel#/root/edge/}";; *) live="$rel";; esac

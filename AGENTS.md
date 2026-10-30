@@ -172,6 +172,22 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - 兼容：旧版 state.env 只有 `STREAM_TUNE=1`（当时一并包含钉死与 sysctl）时，自动视为三项全开，已部署机器行为不变；旧版写在 `99-edge-net.conf` 里的 TCP 行在下次 deploy / apply 时移到 `99-edge-tcp.conf`（或随 `--disable` 删除）。
 - 校验：`verify-edge.sh` 分别断言三项（state 缺失时从线上配置推断）。完整的 Rithmic 线路测试、清单来源与通用 VPS 版本见独立项目 RithmExpress。
 
+### 可选调优 2：fq flow_limit / HY2 带宽(BBR) / 跳跃间隔 / REALITY 备用目标 / Salamander 冷备 / 回程监测
+- 全部独立开关，默认值都是"安全、不改变线上行为"；不开时服务器渲染与基线逐字节一致（`scripts/test-local.sh` 断言）。细节、取舍与实测见 [docs/tuning.md](docs/tuning.md)。
+  | 开关（state.env） | 默认 | 作用 | 已部署机器单独开关（VPS 上 root；先备份到 `/root/edge-backup-<项>-<时间>`，失败自动回滚） |
+  |---|---|---|---|
+  | `--fq-flow-limit N`（`FQ_FLOW_LIMIT`） | 0 = 不动（内核 100） | systemd oneshot `edge-fq-tune` 把默认路由网卡上的 fq 每流队列调到 N（推荐 1000）；mq 根若是内核默认 `0:` 句柄会先改成 `1:`（计数器随之清零）。不重启代理 | `tools/apply-fq-tune.sh --check` / `--apply 1000` / `--disable`（恢复 100） |
+  | `--up-mbps/--down-mbps`（`UP_MBPS/DOWN_MBPS`） | **0/0** = 客户端不写 up/down → BBR | >0 = 客户端 Brutal 定速。服务端不强制 Brutal（Xray hysteria 入站不设 up/down），所以由客户端决定 | 改 state.env 后 `gen-clients.sh` 重新生成客户端 |
+  | `--hop-interval`（`HOP_INTERVAL`） | `30` | `20-60` = 随机区间；**mihomo ≥ v1.19.24、sing-box ≥ 1.14.0** 才认，旧客户端报错。只影响客户端文件 | 改 state.env 后重新生成客户端 |
+  | `--reality-dest-backup HOST`（`REALITY_DEST_BACKUP`） | 空 | 只记录备用伪装目标，不切换 | `tools/switch-reality-dest.sh --check [HOST]` / `--record HOST` / `--apply [HOST] --yes`（重启 sb-reality，REALITY 断几秒；原目标变备用；之后必须重新生成客户端） |
+  | `--salamander-port N`（`SALAMANDER_PORT`）+ `SALAMANDER_ENABLE` | 空 / 0 | HY2+Salamander 混淆冷备：独立服务 `xray-salamander`、独立配置 `salamander.json`（路由/出站与主 xray 相同）。只给端口 = 准备：服务 disabled、端口无监听、nft 不放行。主 xray 完全不动 | `tools/salamander.sh --status` / `--prepare [--port 20443]` / **`--enable`** / `--disable` |
+  | `--route-monitor --monitor-targets A[,B]`（`ROUTE_MONITOR`、`MONITOR_TARGETS`、`MONITOR_CALENDAR`、`MONITOR_KEEP_DAYS`） | 关 | 每晚（默认 `*-*-* 21:00:00 Asia/Shanghai`）nexttrace（sha256 钉死）路由 + MTR 报告 + ping 60 次 + fq/UDP 计数快照；Nice 10 + idle IO；日志 `/root/edge/monitor/<北京日期>.log`（600）+ `summary.tsv`，保留 30 天 | `tools/route-monitor.sh --status` / `--enable --targets A[,B]` / `--run-now` / `--disable` |
+- 规则：
+  - 监测目标用用户所在城市运营商的**稳定** DNS/骨干 IP（ICMP 要能回）；**不要用用户家宽 IP**；目标只写进 VPS 的 state.env，不进仓库、不进报告。
+  - 冷备默认保持关闭，只有主节点被 QoS/封锁时由用户决定启用；启用后云面板防火墙也要放行该 UDP 端口。客户端冷备文件 `*-hy2-salamander.yaml/.json/.txt` 节点名带 `STANDBY`，`--publish`（订阅端点）不会发布它。
+  - 不要未经用户同意切换线上 REALITY 目标；切换必须重新下发客户端。
+  - `verify-edge.sh` 有一节"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"按 state 断言以上各项（冷备关闭时断言无监听、无 nft 规则、未自启）。
+
 ### 仅密钥登录（`--key-only`）
 
 - 写 `/etc/ssh/sshd_config.d/05-key-only.conf`（`05-` 排在其它 drop-in 前面，sshd 先到先得）：`PasswordAuthentication no`、`KbdInteractiveAuthentication no`、`PermitRootLogin prohibit-password`。

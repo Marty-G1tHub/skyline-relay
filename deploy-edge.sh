@@ -60,7 +60,17 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
                           用临时密钥开一条全新会话验证成功、并确认密码登录被拒后才取消定时器；任一步失败立即回滚
   --no-key-only           恢复密码登录（删除 05-key-only.conf，记入 state.env）
   --provider NAME         服务商名（如 MyVPS）：客户端节点名加前缀，并额外产出 NAME.yaml / NAME.json / NAME-hy2.txt 交付副本（记入 state.env）
-  --up-mbps N / --down-mbps N  客户端 HY2 声明带宽（默认 100/300；任一为 0 = 不写，客户端用 BBR，适合不限速线路；记入 state.env）
+  --up-mbps N / --down-mbps N  客户端 HY2 声明带宽（默认 0/0 = 不写，客户端走 BBR，推荐；>0 = Brutal 固定速率，只适合确知瓶颈带宽的线路；记入 state.env）
+  --hop-interval S        客户端端口跳跃间隔：30（默认，固定秒数）或 20-60（随机区间，需 mihomo>=1.19.24 / sing-box>=1.14.0；旧客户端会报错）。HOP_INTERVAL
+  --fq-flow-limit N       开机后把网卡 fq qdisc 的 flow_limit 调到 N（推荐 1000；内核默认 100，HY2 单流突发易被 fq 丢包）。FQ_FLOW_LIMIT；单独开关用 tools/apply-fq-tune.sh
+  --no-fq-flow-limit      关闭（停用 edge-fq-tune 并恢复 100）
+  --reality-dest-backup HOST  记录 REALITY 备用伪装目标（不切换；tools/switch-reality-dest.sh --apply 一键切换）。REALITY_DEST_BACKUP
+  --salamander-port N     准备 HY2+Salamander 冷备（独立服务 xray-salamander + 独立 UDP 端口；默认不启用、端口不开）。SALAMANDER_PORT
+  --salamander-enable / --salamander-disable  冷备启用（服务运行 + nft 放行）/ 停用。SALAMANDER_ENABLE；单独开关用 tools/salamander.sh
+  --no-salamander         移除冷备（停服务、删配置；SALAMANDER_PORT 清空）
+  --route-monitor         每晚回程监测（nexttrace 官方版 sha256 钉死 + ping；/root/edge/monitor，保留 30 天）。ROUTE_MONITOR；需要 --monitor-targets
+  --monitor-targets L     监测目标，逗号分隔（稳定的运营商骨干/DNS IP，不要用家宽 IP）
+  --monitor-calendar C    systemd OnCalendar（默认 "*-*-* 21:00:00 Asia/Shanghai"）   --no-route-monitor  关闭
   --cert-alert-days N     证书剩余天数低于 N 时 edge-cert-check 告警（默认 14）
   --skip-cert             不申请 Let's Encrypt，改用自签名证书（容器/测试/无公网场景）
   --skip-warp             不安装 WARP（AI TCP 规则仍指向 127.0.0.1:40000 → fail-closed，AI 站点将不可达）
@@ -114,6 +124,18 @@ while [ $# -gt 0 ]; do
     --no-ssh-hardening) SSH_HARDEN=0; shift;;
     --provider) PROVIDER_NAME="$2"; export PROVIDER_NAME; shift 2;;
     --up-mbps) UP_MBPS="$2"; shift 2;;
+    --hop-interval) HOP_INTERVAL="$2"; shift 2;;
+    --fq-flow-limit) FQ_FLOW_LIMIT="$2"; shift 2;;
+    --no-fq-flow-limit) FQ_FLOW_LIMIT=0; shift;;
+    --reality-dest-backup) REALITY_DEST_BACKUP="$2"; shift 2;;
+    --salamander-port) SALAMANDER_PORT="$2"; shift 2;;
+    --salamander-enable) SALAMANDER_ENABLE=1; shift;;
+    --salamander-disable) SALAMANDER_ENABLE=0; shift;;
+    --no-salamander) SALAMANDER_PORT=""; SALAMANDER_ENABLE=0; shift;;
+    --route-monitor) ROUTE_MONITOR=1; shift;;
+    --no-route-monitor) ROUTE_MONITOR=0; shift;;
+    --monitor-targets) MONITOR_TARGETS="$2"; shift 2;;
+    --monitor-calendar) MONITOR_CALENDAR="$2"; shift 2;;
     --down-mbps) DOWN_MBPS="$2"; shift 2;;
     --key-only) KEY_ONLY=1; shift;;
     --no-key-only) KEY_ONLY=0; KEY_ONLY_OFF=1; shift;;
@@ -170,6 +192,7 @@ case "$SSH_PORT" in 22) die "SSH_PORT 不能是 22";; "$HY2_PORT") die "SSH_PORT
 if [ -z "${HY2_PASSWORD:-}" ]; then HY2_PASSWORD=$(rand_hex 20); log "已生成 HY2 密码（保存在 $SECRETS_FILE）"; fi
 if [ "${WITH_SUB:-0}" = 1 ] && [ -z "${SUB_TOKEN:-}" ]; then SUB_TOKEN=$(rand_token); fi
 if [ "$REALITY_ENABLE" = 1 ]; then reality_keygen; log "REALITY 参数已就绪（私钥在 $SECRETS_FILE）"; fi
+if [ -n "$SALAMANDER_PORT" ] && [ -z "${SALAMANDER_PASSWORD:-}" ]; then SALAMANDER_PASSWORD=$(rand_hex 20); log "已生成 Salamander 混淆密码（保存在 $SECRETS_FILE）"; fi
 [ "$SKIP_WARP" = 1 ] && warn "--skip-warp: AI 流量将 fail-closed（不可达），直到安装 WARP"
 [ "$SKIP_WARP" = 1 ] && [ "$GOOGLE_VIA_WARP" = 1 ] && warn "--skip-warp + --google-via-warp: Google 全家也将 fail-closed（不可达），直到安装 WARP"
 [ "$GOOGLE_VIA_WARP" = 1 ] && log "Google 全家域名走 WARP（TCP，fail-closed；UDP/QUIC 丢弃）：config/google-domains.txt"
@@ -198,6 +221,11 @@ if [ "$DRY_RUN" = 1 ]; then
     sed -e "s#/etc/xray/certs#$_td/certs#g" -e "s#/var/log/xray#$_td/log#g" "$RENDER_DIR/usr/local/etc/xray/config.json" > "$_td/c.json"
     xray run -test -config "$_td/c.json" >"$_td/out" 2>&1 || { cat "$_td/out" >&2; rm -rf "$_td"; die "xray -test (config.json) 失败"; }
     log "  xray -test OK (config.json)"
+    if [ -f "$RENDER_DIR/usr/local/etc/xray/salamander.json" ]; then
+      sed -e "s#/etc/xray/certs#$_td/certs#g" -e "s#/var/log/xray#$_td/log#g" "$RENDER_DIR/usr/local/etc/xray/salamander.json" > "$_td/s.json"
+      xray run -test -config "$_td/s.json" >"$_td/out" 2>&1 || { cat "$_td/out" >&2; rm -rf "$_td"; die "xray -test (salamander.json) 失败"; }
+      log "  xray -test OK (salamander.json)"
+    fi
     rm -rf "$_td"
   else warn "  未安装 xray，跳过 xray -test"; fi
   if [ -f "$RENDER_DIR/etc/sing-box-reality/config.json" ]; then
@@ -262,6 +290,10 @@ install_file "$R/etc/sysctl.d/99-edge-net.conf" /etc/sysctl.d/99-edge-net.conf 6
 sysctl -p /etc/sysctl.d/99-edge-net.conf >/dev/null 2>&1 || warn "  部分网络 sysctl 未能立即生效（容器内常见；真机应全部生效）"
 if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-edge-tcp.conf"; log "  TCP_TUNE=1: 99-edge-tcp.conf 已应用"
 else tcp_tune_remove; fi
+if [ "$FQ_FLOW_LIMIT" != 0 ]; then
+  for f in usr/local/sbin/edge-fq-tune.sh etc/systemd/system/edge-fq-tune.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
+  fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: edge-fq-tune 已启用（$(/usr/local/sbin/edge-fq-tune.sh status | tail -1)）"
+else fq_tune_remove; fi
 
 # ---------- 3. Xray ----------
 step "3/10 Xray $XRAY_VERSION"
@@ -530,6 +562,43 @@ if [ "$XRAY_CHANGED" = 1 ] || ! systemctl is-active --quiet xray; then
   fi
 fi
 log "  xray 运行中"
+
+# HY2 + Salamander 冷备（独立服务 xray-salamander；SALAMANDER_ENABLE=0 时只装配置/单元，不启动，nft 也不放行）
+if [ -n "$SALAMANDER_PORT" ]; then
+  T=$(mktemp --suffix=.json); cp "$R/usr/local/etc/xray/salamander.json" "$T"
+  xray run -test -config "$T" >/dev/null 2>&1 || { xray run -test -config "$T" || true; rm -f "$T"; die "xray -test (salamander.json) 失败"; }
+  chown -R xray:xray /var/log/xray
+  if install_file "$T" /usr/local/etc/xray/salamander.json 640 root:xray; then SA_CHANGED=1; else SA_CHANGED=0; fi
+  rm -f "$T"
+  if install_file "$R/etc/systemd/system/xray-salamander.service" /etc/systemd/system/xray-salamander.service 644; then systemctl daemon-reload; SA_CHANGED=1; fi
+  if [ "$SALAMANDER_ENABLE" = 1 ]; then
+    systemctl enable xray-salamander >/dev/null 2>&1
+    if [ "$SA_CHANGED" = 1 ] || ! systemctl is-active --quiet xray-salamander; then systemctl restart xray-salamander; sleep 2; fi
+    systemctl is-active --quiet xray-salamander || { journalctl -u xray-salamander -n 20 --no-pager >&2; die "xray-salamander 启动失败（主 HY2 不受影响）"; }
+    log "  Salamander 冷备已启用: UDP $SALAMANDER_PORT"
+  else
+    systemctl disable --now xray-salamander >/dev/null 2>&1 || true
+    log "  Salamander 冷备已准备（未启用；启用: $EDGE_DIR/kit/tools/salamander.sh --enable）"
+  fi
+elif [ -e /etc/systemd/system/xray-salamander.service ]; then
+  systemctl disable --now xray-salamander >/dev/null 2>&1 || true
+  for f in usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; rm -f "/$f"; }; done
+  systemctl daemon-reload; log "  已移除 Salamander 冷备（SALAMANDER_PORT 为空）"; CHANGED=1
+fi
+
+# 每晚回程监测（ROUTE_MONITOR）
+if [ "$ROUTE_MONITOR" = 1 ]; then
+  nexttrace_install
+  install_file "$R/usr/local/sbin/edge-route-monitor.sh" /usr/local/sbin/edge-route-monitor.sh 700 || true
+  for u in edge-route-monitor.service edge-route-monitor.timer; do install_file "$R/etc/systemd/system/$u" "/etc/systemd/system/$u" 644 || true; done
+  install -d -m 700 "$EDGE_DIR/monitor"
+  systemctl daemon-reload; systemctl enable --now edge-route-monitor.timer >/dev/null 2>&1
+  log "  回程监测已启用（$MONITOR_CALENDAR；日志 $EDGE_DIR/monitor，保留 $MONITOR_KEEP_DAYS 天）"
+elif [ -e /etc/systemd/system/edge-route-monitor.timer ]; then
+  systemctl disable --now edge-route-monitor.timer >/dev/null 2>&1 || true
+  for f in usr/local/sbin/edge-route-monitor.sh etc/systemd/system/edge-route-monitor.service etc/systemd/system/edge-route-monitor.timer; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; rm -f "/$f"; }; done
+  systemctl daemon-reload; log "  已关闭回程监测（日志保留在 $EDGE_DIR/monitor）"; CHANGED=1
+fi
 
 # 访问日志关闭(隐私)：清掉已有访问日志（覆写后删除轮转副本）
 if [ "$ACCESS_LOG" = off ]; then

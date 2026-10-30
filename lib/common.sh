@@ -21,8 +21,8 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE"
-SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID"
+STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS"
+SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD"
 
 load_state() {
   local v saved=""
@@ -87,7 +87,7 @@ pick_random_ssh_port() {
 
 # ---------- 模板渲染 ----------
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
-TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES"
+TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT"
 render_tpl() { # template-file ; reads variables from environment
   local f="$1" c v val
   [ -r "$f" ] || die "模板不存在: $f"
@@ -196,6 +196,19 @@ render_xray_config() { # -> stdout ; 需要 HY2_PASSWORD HY2_PORT DOMAIN [FALLBA
   | xray_apply_static_socks
 }
 
+# HY2 + Salamander 冷备（SALAMANDER_PORT）：独立的单入站 Xray 配置（跑在独立服务 xray-salamander 上），
+# 路由/出站与主配置完全相同；入站 tag 改为 hy2-salamander、端口改为 SALAMANDER_PORT、加 finalmask.udp salamander；
+# 只保留主入站（不复制 FALLBACK 入站）；日志写独立文件。需要 SALAMANDER_PASSWORD。
+render_salamander_config() { # -> stdout
+  [ -n "${SALAMANDER_PORT:-}" ] && [ -n "${SALAMANDER_PASSWORD:-}" ] || die "render_salamander_config 需要 SALAMANDER_PORT 与 SALAMANDER_PASSWORD"
+  FALLBACK_PORT="" render_xray_config | jq --argjson p "$SALAMANDER_PORT" --arg pw "$SALAMANDER_PASSWORD" '
+      .inbounds = [.inbounds[0] | .tag = "hy2-salamander" | .port = $p
+                   | .streamSettings.finalmask = {udp: [{type: "salamander", settings: {password: $pw}}]}]
+      | .routing.rules |= map(if has("inboundTag") then .inboundTag = ["hy2-salamander"] else . end)
+      | .log.error = "/var/log/xray/salamander-error.log"
+      | (if .log.access != "none" then .log.access = "/var/log/xray/salamander-access.log" else . end)'
+}
+
 # 把 static-socks 出站 + 规则插入（stdin -> stdout）。无 STATIC_SOCKS_HOST 则原样输出。
 xray_apply_static_socks() {
   if [ -z "${STATIC_SOCKS_HOST:-}" ]; then cat; return 0; fi
@@ -293,6 +306,10 @@ render_nftables() {
   for ep in $(echo "${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do
     extra+="${extra:+$'\n'}    udp dport $ep accept comment \"extra udp (EXTRA_UDP_PORTS)\""
   done
+  # HY2+Salamander 冷备：只有 SALAMANDER_ENABLE=1 才放行（默认关闭 = 端口不开）
+  if [ -n "${SALAMANDER_PORT:-}" ] && [ "${SALAMANDER_ENABLE:-0}" = 1 ]; then
+    extra+="${extra:+$'\n'}    udp dport $SALAMANDER_PORT accept comment \"hy2 salamander standby (SALAMANDER_ENABLE)\""
+  fi
   local hop=""
   if [ -n "${HOP_RANGE:-}" ]; then
     local lo=${HOP_RANGE%-*} hi=${HOP_RANGE#*-}
@@ -329,6 +346,21 @@ render_all() {
   render_tpl "$TPL_DIR/sysctl-99-bbr.conf.tpl" > "$out/etc/sysctl.d/99-bbr.conf"
   render_tpl "$TPL_DIR/sysctl-99-edge-net.conf.tpl" > "$out/etc/sysctl.d/99-edge-net.conf"
   if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-edge-tcp.conf.tpl" > "$out/etc/sysctl.d/99-edge-tcp.conf"; fi
+  if [ "${FQ_FLOW_LIMIT:-0}" != 0 ]; then
+    render_tpl "$TPL_DIR/edge-fq-tune.sh.tpl"      > "$out/usr/local/sbin/edge-fq-tune.sh"
+    render_tpl "$TPL_DIR/edge-fq-tune.service.tpl" > "$out/etc/systemd/system/edge-fq-tune.service"
+    chmod 700 "$out/usr/local/sbin/edge-fq-tune.sh"
+  fi
+  if [ -n "${SALAMANDER_PORT:-}" ]; then   # 配置与服务单元总是装上；SALAMANDER_ENABLE 只决定服务是否启用 + nft 是否放行
+    render_salamander_config                          > "$out/usr/local/etc/xray/salamander.json"
+    render_tpl "$TPL_DIR/xray-salamander.service.tpl" > "$out/etc/systemd/system/xray-salamander.service"
+  fi
+  if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
+    MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" render_tpl "$TPL_DIR/edge-route-monitor.sh.tpl" > "$out/usr/local/sbin/edge-route-monitor.sh"
+    render_tpl "$TPL_DIR/edge-route-monitor.service.tpl" > "$out/etc/systemd/system/edge-route-monitor.service"
+    render_tpl "$TPL_DIR/edge-route-monitor.timer.tpl"   > "$out/etc/systemd/system/edge-route-monitor.timer"
+    chmod 700 "$out/usr/local/sbin/edge-route-monitor.sh"
+  fi
   mkdir -p "$out/etc/modules-load.d"; render_tpl "$TPL_DIR/modules-load-edge.conf.tpl" > "$out/etc/modules-load.d/edge-conntrack.conf"
   render_tpl "$TPL_DIR/sshd-20-edge-hardening.conf.tpl" > "$out/etc/ssh/sshd_config.d/20-edge-hardening.conf"
   if [ "${KEY_ONLY:-0}" = 1 ]; then render_tpl "$TPL_DIR/sshd-05-key-only.conf.tpl" > "$out/etc/ssh/sshd_config.d/05-key-only.conf"; fi
@@ -362,8 +394,8 @@ render_all() {
 resolve_params() { # 在 load_state 之后调用
   : "${HY2_PORT:=443}"
   : "${NODE_NAME:=HY2-EDGE-WARP}"
-  : "${UP_MBPS:=100}"
-  : "${DOWN_MBPS:=300}"
+  : "${UP_MBPS:=0}"                 # 0 = 客户端不写 up/down → HY2 走 BBR（推荐）；>0 = Brutal 固定速率
+  : "${DOWN_MBPS:=0}"
   : "${WITH_SUB:=0}"
   : "${SSH_CLOSED:=0}"
   : "${MASQ_MODE:=proxy}"
@@ -380,6 +412,15 @@ resolve_params() { # 在 load_state 之后调用
   : "${GOOGLE_VIA_WARP:=0}"         # 1 = Google 全家域名(config/google-domains.txt)也走 WARP（TCP，fail-closed）+ UDP 丢弃
   : "${AUTO_UPDATES:=1}"
   : "${CERT_ALERT_DAYS:=14}"
+  : "${FQ_FLOW_LIMIT:=0}"           # >0 = 开机后把网卡 fq qdisc 的 flow_limit 调到该值（推荐 1000）；0 = 不动（内核默认 100）
+  : "${HOP_INTERVAL:=30}"           # 端口跳跃间隔(秒)："30" 固定；"20-60" 随机区间（需 mihomo>=1.19.24 / sing-box>=1.14.0）
+  : "${REALITY_DEST_BACKUP:=}"      # REALITY 备用伪装目标（只记录；tools/switch-reality-dest.sh 一键切换）
+  : "${SALAMANDER_PORT:=}"          # HY2+Salamander 冷备 UDP 端口；空 = 不准备
+  : "${SALAMANDER_ENABLE:=0}"       # 1 = 冷备启用（服务运行 + nft 放行）；0 = 只准备不启用
+  : "${ROUTE_MONITOR:=0}"           # 1 = 每晚 nexttrace + ping 回程监测（需要 MONITOR_TARGETS）
+  : "${MONITOR_TARGETS:=}"          # 逗号分隔的监测目标（稳定的运营商骨干/DNS IP；不要用家宽 IP）
+  : "${MONITOR_CALENDAR:=*-*-* 21:00:00 Asia/Shanghai}"
+  : "${MONITOR_KEEP_DAYS:=30}"
   if [ -z "${SERVER_IP:-}" ]; then SERVER_IP=$(detect_server_ip) || die "无法自动探测公网 IP，请用 --server-ip 指定"; fi
   : "${DOMAIN:=${SERVER_IP//./-}.sslip.io}"
   : "${ACME_EMAIL:=admin@$DOMAIN}"
@@ -428,6 +469,37 @@ resolve_params() { # 在 load_state 之后调用
   fi
   [[ "$REALITY_DEST" =~ ^[A-Za-z0-9.-]+$ ]] || die "REALITY_DEST 必须是域名(不含端口)"
   [[ "$CERT_ALERT_DAYS" =~ ^[0-9]+$ ]] || die "CERT_ALERT_DAYS 非法"
+  [[ "$UP_MBPS" =~ ^[0-9]+$ ]] && [[ "$DOWN_MBPS" =~ ^[0-9]+$ ]] || die "UP_MBPS/DOWN_MBPS 必须是非负整数（0 = BBR）"
+  [[ "$FQ_FLOW_LIMIT" =~ ^[0-9]+$ ]] || die "FQ_FLOW_LIMIT 非法: $FQ_FLOW_LIMIT（0 = 关闭，或 100..100000）"
+  if [ "$FQ_FLOW_LIMIT" != 0 ]; then [ "$FQ_FLOW_LIMIT" -ge 100 ] && [ "$FQ_FLOW_LIMIT" -le 100000 ] || die "FQ_FLOW_LIMIT 应在 100..100000（推荐 1000）"; fi
+  if [[ "$HOP_INTERVAL" =~ ^[0-9]+$ ]]; then
+    [ "$HOP_INTERVAL" -ge 5 ] && [ "$HOP_INTERVAL" -le 3600 ] || die "HOP_INTERVAL 应在 5..3600 秒"
+  elif [[ "$HOP_INTERVAL" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+    [ "${BASH_REMATCH[1]}" -ge 5 ] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[2]}" -le 3600 ] || die "HOP_INTERVAL 区间非法: $HOP_INTERVAL（如 20-60，下限>=5，上限<=3600）"
+  else die "HOP_INTERVAL 格式应为 30 或 20-60"; fi
+  if [ -n "$REALITY_DEST_BACKUP" ]; then
+    [[ "$REALITY_DEST_BACKUP" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "REALITY_DEST_BACKUP 必须是域名(不含端口)"
+    [ "$REALITY_DEST_BACKUP" != "$REALITY_DEST" ] || die "REALITY_DEST_BACKUP 不能与 REALITY_DEST 相同"
+  fi
+  case "$SALAMANDER_ENABLE" in 0|1) ;; *) die "SALAMANDER_ENABLE 只能 0|1";; esac
+  if [ -n "$SALAMANDER_PORT" ]; then
+    is_valid_port "$SALAMANDER_PORT" || die "SALAMANDER_PORT 非法: $SALAMANDER_PORT"
+    for xp in "$HY2_PORT" "${FALLBACK_PORT:-}" "${SSH_PORT:-}" 22 "$WARP_SOCKS_PORT" $(echo "${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do
+      [ -n "$xp" ] && [ "$xp" = "$SALAMANDER_PORT" ] && die "SALAMANDER_PORT $SALAMANDER_PORT 与已用端口冲突"
+    done
+    if [ -n "$HOP_RANGE" ] && [ "$SALAMANDER_PORT" -ge "${HOP_RANGE%-*}" ] && [ "$SALAMANDER_PORT" -le "${HOP_RANGE#*-}" ]; then die "SALAMANDER_PORT 落在端口跳跃段 $HOP_RANGE 内"; fi
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ] && [ "${EDGE_DRY:-0}" != 1 ]; then
+      read -r elo ehi < /proc/sys/net/ipv4/ip_local_port_range
+      [ "$SALAMANDER_PORT" -ge "$elo" ] && [ "$SALAMANDER_PORT" -le "$ehi" ] && die "SALAMANDER_PORT 落在临时端口范围 $elo-$ehi 内"
+    fi
+  elif [ "$SALAMANDER_ENABLE" = 1 ]; then die "SALAMANDER_ENABLE=1 需要 SALAMANDER_PORT（--salamander-port）"; fi
+  case "$ROUTE_MONITOR" in 0|1) ;; *) die "ROUTE_MONITOR 只能 0|1";; esac
+  [[ "$MONITOR_KEEP_DAYS" =~ ^[0-9]+$ ]] && [ "$MONITOR_KEEP_DAYS" -ge 1 ] && [ "$MONITOR_KEEP_DAYS" -le 365 ] || die "MONITOR_KEEP_DAYS 应在 1..365"
+  [[ "$MONITOR_CALENDAR" =~ ^[A-Za-z0-9*:,./_+\ -]+$ ]] || die "MONITOR_CALENDAR 含非法字符"
+  if [ -n "$MONITOR_TARGETS" ]; then
+    [[ "$MONITOR_TARGETS" =~ ^[A-Za-z0-9.:-]+(,[A-Za-z0-9.:-]+){0,3}$ ]] || die "MONITOR_TARGETS 格式：逗号分隔的 IP/主机名，最多 4 个"
+  fi
+  if [ "$ROUTE_MONITOR" = 1 ] && [ -z "$MONITOR_TARGETS" ]; then die "ROUTE_MONITOR=1 需要 MONITOR_TARGETS（--monitor-targets；稳定的运营商骨干/DNS IP，不要用家宽 IP）"; fi
   if [ -n "${STATIC_SOCKS_HOST:-}" ]; then is_valid_port "${STATIC_SOCKS_PORT:-x}" || die "STATIC_SOCKS_PORT 缺失/非法"; fi
 }
 
@@ -457,4 +529,32 @@ tcp_tune_remove() { # 删除 99-edge-tcp.conf 并恢复启用前的值（没有�
   rm -f "$orig"
   # 其它 sysctl.d 文件里若有同名键（例如旧版 99-edge-net.conf），以文件为准重新加载
   sysctl --system >/dev/null 2>&1 || true
+}
+
+# ---------- 可选 fq flow_limit（FQ_FLOW_LIMIT） ----------
+# 安装/移除 edge-fq-tune（oneshot，开机 network-online 之后跑一次；ExecStop 恢复内核默认 100）
+fq_tune_install() { # $1 = 渲染树根
+  install -m 700 "$1/usr/local/sbin/edge-fq-tune.sh" /usr/local/sbin/edge-fq-tune.sh
+  install -m 644 "$1/etc/systemd/system/edge-fq-tune.service" /etc/systemd/system/edge-fq-tune.service
+  systemctl daemon-reload
+  systemctl enable edge-fq-tune.service >/dev/null 2>&1
+  systemctl restart edge-fq-tune.service || { warn "  edge-fq-tune 应用失败（容器/虚拟网卡无 fq 时常见）"; return 1; }
+}
+fq_tune_remove() {
+  if [ -e /etc/systemd/system/edge-fq-tune.service ]; then
+    systemctl disable --now edge-fq-tune.service >/dev/null 2>&1 || true   # ExecStop = reset → flow_limit 100
+    rm -f /etc/systemd/system/edge-fq-tune.service /usr/local/sbin/edge-fq-tune.sh
+    systemctl daemon-reload
+  fi
+}
+
+# ---------- 每晚回程监测（ROUTE_MONITOR）：nexttrace 官方 release，sha256 钉死 ----------
+nexttrace_install() {
+  local want="${NEXTTRACE_BIN_SHA256_AMD64:-}" url="${NEXTTRACE_URL_AMD64:-}" t
+  [ -n "$want" ] && [ -n "$url" ] || die "config/versions.env 缺 NEXTTRACE_* 钉死"
+  [ "$(uname -m)" = x86_64 ] || die "nexttrace 钉死只有 amd64"
+  if [ -x /usr/local/bin/nexttrace ] && [ "$(sha256sum /usr/local/bin/nexttrace | cut -d' ' -f1)" = "$want" ]; then return 0; fi
+  t=$(mktemp); curl -fsSL --retry 3 -o "$t" "$url" || { rm -f "$t"; die "下载 nexttrace 失败"; }
+  [ "$(sha256sum "$t" | cut -d' ' -f1)" = "$want" ] || { rm -f "$t"; die "nexttrace sha256 不匹配（未安装）"; }
+  install -m 755 "$t" /usr/local/bin/nexttrace; rm -f "$t"
 }

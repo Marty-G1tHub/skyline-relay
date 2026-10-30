@@ -1,4 +1,5 @@
 # OpenClash / Mihomo (Clash Meta) 配置 —— skyline-relay 生成
+@@CLASH_HEADER_NOTE@@
 # 节点: Hysteria2 -> @@SERVER_IP@@:@@HY2_PORT@@ (证书: Let's Encrypt, 域名 @@DOMAIN@@)
 # 服务端负责 AI 分流 (OpenAI/Gemini/Claude -> WARP)，客户端只需: 国内直连 / 其余走代理。
 mixed-port: 7890
@@ -47,6 +48,8 @@ proxies:
     alpn:
       - h3
     skip-cert-verify: false
+    @@CLASH_OBFS@@
+    @@CLASH_OBFS_PW@@
     @@CLASH_UP@@
     @@CLASH_DOWN@@
 @@CLASH_EXTRA_PROXIES@@

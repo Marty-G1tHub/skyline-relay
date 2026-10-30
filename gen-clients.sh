@@ -6,7 +6,9 @@
 #   ./gen-clients.sh --publish /var/lib/edge-sub --quiet        # 供订阅端点使用（deploy-edge.sh 自动调用）
 #   ./gen-clients.sh --provider MyVPS --up-mbps 300 --down-mbps 300   # 节点名加前缀 + 多出 MyVPS.yaml/.json/-hy2.txt 交付副本
 #   RITHMIC_PIN=1（state.env）时另出电脑行情优化版 openclash-rithmic.yaml（+ MyVPS-Rithmic.yaml）；普通版与手机 json 不含 Rithmic 规则
-#   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；任一为 0 = 都不写，客户端用 BBR（线路不限速/不知道带宽时用）
+#   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；默认 0/0 = 都不写，客户端用 BBR（推荐）；>0 = Brutal 定速
+#   跳跃间隔：--hop-interval 30（默认）| 20-60（随机区间；mihomo>=1.19.24、sing-box>=1.14.0 才支持，旧客户端会报错）
+#   SALAMANDER_PORT 非空时另出冷备 openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt（+ <Provider>-hy2-salamander.*）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -27,8 +29,9 @@ while [ $# -gt 0 ]; do
     --node-name) NODE_NAME="$2"; shift 2;;
     --up-mbps) UP_MBPS="$2"; shift 2;;
     --down-mbps) DOWN_MBPS="$2"; shift 2;;
+    --hop-interval) HOP_INTERVAL="$2"; shift 2;;
     --provider) PROVIDER_NAME="$2"; shift 2;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
@@ -53,6 +56,10 @@ or_part=$(domains_list config/ai-domains.txt | awk '{printf "%s(DOMAIN-SUFFIX,%s
 AI_CLASH_RULE="AND,((NETWORK,UDP),(OR,(${or_part}))),REJECT"
 HY2_AUTHORITY="${HY2_PASSWORD}@${SERVER_IP}"
 # 附加节点（不影响原节点/原订阅）：端口跳跃 HY2、REALITY(TCP ${REALITY_PORT:-443})
+# 跳跃间隔：固定 "30" → mihomo hop-interval: 30 / sing-box hop_interval "30s"（与旧版逐字节一致）；
+#           区间 "20-60" → mihomo hop-interval: "20-60" / sing-box hop_interval "20s" + hop_interval_max "60s"
+if [[ "$HOP_INTERVAL" == *-* ]]; then CLASH_HOP_INTERVAL="\"${HOP_INTERVAL}\""; SB_HOP_MIN="${HOP_INTERVAL%-*}s"; SB_HOP_MAX="${HOP_INTERVAL#*-}s"
+else CLASH_HOP_INTERVAL="$HOP_INTERVAL"; SB_HOP_MIN="${HOP_INTERVAL}s"; SB_HOP_MAX=""; fi
 HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}VLESS-REALITY-EDGE"
 CLASH_EXTRA_PROXIES=""; CLASH_EXTRA_NAMES=""; EXTRA_LINKS=""
 if [ -n "${HOP_RANGE:-}" ]; then
@@ -61,7 +68,7 @@ if [ -n "${HOP_RANGE:-}" ]; then
     server: ${SERVER_IP}
     port: ${HY2_PORT}
     ports: ${HOP_RANGE}
-    hop-interval: 30
+    hop-interval: ${CLASH_HOP_INTERVAL}
     password: \"${HY2_PASSWORD}\"
     sni: ${DOMAIN}
     alpn:
@@ -106,6 +113,7 @@ if [ "${RITHMIC_PIN:-0}" = 1 ]; then
   while read -r c; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - IP-CIDR,${c},PROXY,no-resolve"; done < <(domains_list config/direct-pin-cidrs.txt)
 fi
 CLASH_RITHMIC_RULES=""
+CLASH_OBFS=""; CLASH_OBFS_PW=""; CLASH_HEADER_NOTE=""; export CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE
 export HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
@@ -121,26 +129,44 @@ base64 -w0 < "$dest/hy2.txt" > "$dest/hy2.b64"; echo >> "$dest/hy2.b64"
 
 jq -e . "$dest/singbox.json" >/dev/null || die "singbox.json 不是合法 JSON"
 if [ -n "${HOP_RANGE:-}" ] || [ "${REALITY_ENABLE:-0}" = 1 ]; then
-  jq --arg hop "${HOP_RANGE:-}" --arg hopname "$HOP_NAME" --arg rname "$REALITY_NAME" \
+  jq --arg hop "${HOP_RANGE:-}" --arg hopname "$HOP_NAME" --arg rname "$REALITY_NAME" --arg himin "$SB_HOP_MIN" --arg himax "$SB_HOP_MAX" \
      --arg uuid "${REALITY_UUID:-}" --arg pbk "${REALITY_PUBLIC_KEY:-}" --arg sid "${REALITY_SHORT_ID:-}" \
      --arg dest "${REALITY_DEST:-}" --arg ip "$SERVER_IP" --argjson rport "${REALITY_PORT:-443}" --argjson re "${REALITY_ENABLE:-0}" '
     (.outbounds[0]) as $b
-    | .outbounds += (if $hop != "" then [$b | .tag = $hopname | .server_ports = [($hop | sub("-";":"))] | .hop_interval = "30s"] else [] end)
+    | .outbounds += (if $hop != "" then [$b | .tag = $hopname | .server_ports = [($hop | sub("-";":"))] | .hop_interval = $himin | (if $himax != "" then .hop_interval_max = $himax else . end)] else [] end)
     | .outbounds += (if $re == 1 then [{type:"vless",tag:$rname,server:$ip,server_port:$rport,uuid:$uuid,flow:"xtls-rprx-vision",
         tls:{enabled:true,server_name:$dest,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pbk,short_id:$sid}}}] else [] end)' \
      "$dest/singbox.json" > "$dest/singbox.json.new" && mv "$dest/singbox.json.new" "$dest/singbox.json"
 fi
+# HY2 + Salamander 冷备节点（只在本地交付目录生成；订阅端点 --publish 不发布）。服务端默认不启用：
+# 先在 VPS 上 tools/salamander.sh --enable，再导入这些文件。单节点、不带跳跃（跳跃段只重定向到主 HY2 端口）。
+SAL_FILES="openclash-salamander.yaml singbox-salamander.json hy2-salamander.txt"
+for f in $SAL_FILES; do rm -f "$dest/$f"; done
+if [ -n "${SALAMANDER_PORT:-}" ] && [ -n "${SALAMANDER_PASSWORD:-}" ] && [ -z "$PUBLISH" ]; then
+  SAL_NAME="${NODE_NAME}-SALAMANDER-STANDBY"
+  sal_note="# 【冷备 STANDBY】HY2 + Salamander 混淆节点（UDP ${SALAMANDER_PORT}）。服务端默认关闭：主节点被 QoS/封锁时，
+# 先在 VPS 上运行 /root/edge/kit/tools/salamander.sh --enable 打开，再导入本文件；不用时 --disable 关掉。"
+  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" CLASH_EXTRA_PROXIES="" CLASH_EXTRA_NAMES="" CLASH_RITHMIC_RULES="" \
+    CLASH_OBFS="obfs: salamander" CLASH_OBFS_PW="obfs-password: \"${SALAMANDER_PASSWORD}\"" CLASH_HEADER_NOTE="$sal_note" \
+    render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-salamander.yaml"
+  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" render_tpl templates/clients/singbox-node.json.tpl \
+    | jq --arg pw "$SALAMANDER_PASSWORD" '.outbounds[0].obfs = {type:"salamander", password:$pw}' > "$dest/singbox-salamander.json"
+  printf 'hysteria2://%s:%s/?sni=%s&alpn=h3&insecure=0&obfs=salamander&obfs-password=%s#%s\n' "$HY2_AUTHORITY" "$SALAMANDER_PORT" "$DOMAIN" "$SALAMANDER_PASSWORD" "$SAL_NAME" > "$dest/hy2-salamander.txt"
+fi
 SB=""; for c in "${SINGBOX_BIN:-}" sing-box /home/box/bin/sing-box; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { SB="$c"; break; }; done
 if [ "$VALIDATE" = 1 ] && [ -n "$SB" ]; then
   # sing-box check 需要完整配置：把节点套进最小 config 再校验
-  td=$(mktemp -d); jq '{log:{level:"error"},outbounds:(.outbounds + [{type:"direct",tag:"direct"}]),route:(.route // {final:"direct"})}' "$dest/singbox.json" > "$td/c.json"
-  if "$SB" check -c "$td/c.json" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "sing-box check 校验通过"; else cat "$td/log" >&2; rm -rf "$td"; die "sing-box check 校验失败"; fi
-  rm -rf "$td"
+  for j in "$dest/singbox.json" "$dest/singbox-salamander.json"; do
+    [ -f "$j" ] || continue
+    td=$(mktemp -d); jq '{log:{level:"error"},outbounds:(.outbounds + [{type:"direct",tag:"direct"}]),route:(.route // {final:"direct"})}' "$j" > "$td/c.json"
+    if "$SB" check -c "$td/c.json" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "sing-box check 校验通过$([ "$j" = "$dest/singbox.json" ] || echo ": $(basename "$j")")"; else cat "$td/log" >&2; rm -rf "$td"; die "sing-box check 校验失败: $(basename "$j")"; fi
+    rm -rf "$td"
+  done
 fi
 if [ "$VALIDATE" = 1 ]; then
   MIH=""; for c in "${MIHOMO_BIN:-}" mihomo /home/box/bin/mihomo; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { MIH="$c"; break; }; done
   if [ -n "$MIH" ]; then
-    for y in "$dest/openclash.yaml" "$dest/openclash-rithmic.yaml"; do
+    for y in "$dest/openclash.yaml" "$dest/openclash-rithmic.yaml" "$dest/openclash-salamander.yaml"; do
       [ -f "$y" ] || continue
       td=$(mktemp -d); cp "$y" "$td/config.yaml"
       if "$MIH" -t -d "$td" -f "$td/config.yaml" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "mihomo -t 校验通过: $(basename "$y")"; else cat "$td/log" >&2; rm -rf "$td"; die "mihomo -t 校验失败: $(basename "$y")"; fi
@@ -156,9 +182,15 @@ if [ -n "${PROVIDER_NAME:-}" ] && [ -z "$PUBLISH" ]; then
   chmod 600 "$dest/${PROVIDER_NAME}.yaml" "$dest/${PROVIDER_NAME}.json" "$dest/${PROVIDER_NAME}-hy2.txt"
   rm -f "$dest/${PROVIDER_NAME}-Rithmic.yaml"
   if [ -f "$dest/openclash-rithmic.yaml" ]; then cp "$dest/openclash-rithmic.yaml" "$dest/${PROVIDER_NAME}-Rithmic.yaml"; chmod 600 "$dest/${PROVIDER_NAME}-Rithmic.yaml"; fi
+  rm -f "$dest/${PROVIDER_NAME}-hy2-salamander.yaml" "$dest/${PROVIDER_NAME}-hy2-salamander.json" "$dest/${PROVIDER_NAME}-hy2-salamander.txt"
+  if [ -f "$dest/openclash-salamander.yaml" ]; then
+    cp "$dest/openclash-salamander.yaml" "$dest/${PROVIDER_NAME}-hy2-salamander.yaml"; cp "$dest/singbox-salamander.json" "$dest/${PROVIDER_NAME}-hy2-salamander.json"; cp "$dest/hy2-salamander.txt" "$dest/${PROVIDER_NAME}-hy2-salamander.txt"
+    chmod 600 "$dest/${PROVIDER_NAME}-hy2-salamander."*
+  fi
 fi
 chmod 600 "$dest"/openclash.yaml "$dest"/singbox.json "$dest"/hy2.txt "$dest"/hy2.b64
 [ ! -f "$dest/openclash-rithmic.yaml" ] || chmod 600 "$dest/openclash-rithmic.yaml"
+for f in $SAL_FILES; do [ ! -f "$dest/$f" ] || chmod 600 "$dest/$f"; done
 if [ $QUIET = 0 ]; then
   log "已生成到 $dest/ :"
   log "  openclash.yaml  → OpenClash「配置文件」上传 / 订阅（普通版，无 Rithmic/ATAS 规则）"
@@ -167,5 +199,6 @@ if [ $QUIET = 0 ]; then
   log "  hy2.txt / hy2.b64 → hysteria2:// 分享链接（明文 / base64）"
   [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || log "  ${PROVIDER_NAME}.yaml / ${PROVIDER_NAME}.json / ${PROVIDER_NAME}-hy2.txt → 同内容的交付副本（文件名标明服务商）"
   [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || [ ! -f "$dest/openclash-rithmic.yaml" ] || log "  ${PROVIDER_NAME}-Rithmic.yaml → openclash-rithmic.yaml 的交付副本"
+  [ ! -f "$dest/openclash-salamander.yaml" ] || log "  openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt → HY2+Salamander 冷备节点（服务端默认关闭；先 tools/salamander.sh --enable）"
   log "含密码！勿提交 Git、勿发公共场合。"
 fi

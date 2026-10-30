@@ -13,7 +13,7 @@ echo "== shellcheck"
 if command -v shellcheck >/dev/null; then
   if shellcheck -x -S warning deploy-edge.sh gen-clients.sh verify-edge.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
   # 渲染出来的服务器端脚本也检查
-  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh edge-cert-check.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
+  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh edge-cert-check.sh edge-fq-tune.sh edge-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
 else skip "shellcheck 未安装"; fi
 
 echo "== 渲染矩阵 (deploy-edge.sh --dry-run: 含 xray -test 与 nft -c)"
@@ -213,6 +213,47 @@ diff -r "$T/idem1" "$T/idem2" >/dev/null && ok "渲染幂等（同参数两次�
 # 模板里不应出现未替换占位符
 grep -rl '@@[A-Z_]*@@' "$T"/r*/ 2>/dev/null | grep -q . && bad "渲染结果仍含 @@占位符@@" || ok "无残留占位符"
 
+echo "== 调优/冷备/监测选项（tuning-research 2026-10：fq / BBR / 随机跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测）"
+DR() { HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --hop-range 25000-29999 "$@"; }
+TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 xray -test salamander.json）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
+grep -q 'xray -test OK (salamander.json)' "$T/tun.o" && ok "dry-run 对 salamander.json 跑了 xray -test" || skip "xray 未安装，salamander.json 未 -test"
+for f in usr/local/sbin/edge-fq-tune.sh etc/systemd/system/edge-fq-tune.service usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service usr/local/sbin/edge-route-monitor.sh etc/systemd/system/edge-route-monitor.service etc/systemd/system/edge-route-monitor.timer; do
+  [ -f "$TA/$f" ] && ok "渲染: $f" || bad "缺少渲染: $f"
+done
+for f in edge-fq-tune.service xray-salamander.service edge-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
+grep -q '^LIMIT=1000$' "$TA/usr/local/sbin/edge-fq-tune.sh" && grep -q '^ExecStop=/usr/local/sbin/edge-fq-tune.sh reset$' "$TA/etc/systemd/system/edge-fq-tune.service" && grep -q '^After=network-online.target' "$TA/etc/systemd/system/edge-fq-tune.service" && ok "fq: LIMIT=1000、After=network-online、ExecStop 恢复 100" || bad "fq 渲染内容"
+SJ="$TA/usr/local/etc/xray/salamander.json"
+jq -e '(.inbounds|length==1) and .inbounds[0].tag=="hy2-salamander" and .inbounds[0].port==20443 and .inbounds[0].streamSettings.finalmask.udp[0].type=="salamander" and (.inbounds[0].streamSettings.finalmask.udp[0].settings.password|length==40)' "$SJ" >/dev/null && ok "salamander.json: 单入站 hy2-salamander@20443 + finalmask salamander" || bad "salamander.json 入站"
+jq -e '[.routing.rules[]|select(has("inboundTag"))|.inboundTag]|all(.==["hy2-salamander"])' "$SJ" >/dev/null && jq -e '.log.error=="/var/log/xray/salamander-error.log"' "$SJ" >/dev/null && ok "salamander.json: 路由 inboundTag 改为 hy2-salamander、独立日志" || bad "salamander.json 路由/日志"
+diff <(jq -S 'del(.inbounds,.log)|walk(if type=="object" and has("inboundTag") then del(.inboundTag) else . end)' "$SJ") <(jq -S 'del(.inbounds,.log)|walk(if type=="object" and has("inboundTag") then del(.inboundTag) else . end)' "$TA/usr/local/etc/xray/config.json") >/dev/null && ok "salamander.json: 路由/出站与主配置一致（AI→WARP 等同样生效）" || bad "salamander.json 路由/出站与主配置不一致"
+jq -e '[.inbounds[].streamSettings.finalmask // empty]|length==0' "$TA/usr/local/etc/xray/config.json" >/dev/null && ok "主 xray 配置不含 finalmask（主 HY2 不受冷备影响）" || bad "主配置被加了 finalmask"
+grep -q 'salamander.json' "$TA/etc/systemd/system/xray-salamander.service" && grep -q '^RuntimeDirectory=xray-salamander' "$TA/etc/systemd/system/xray-salamander.service" && ok "xray-salamander.service 指向独立配置" || bad "xray-salamander.service"
+grep -q 'dport 20443' "$TA/etc/nftables.conf" && bad "SALAMANDER_ENABLE=0 时 nft 不应放行 20443" || ok "冷备默认: nft 不放行 UDP 20443"
+DR --salamander-port 20443 --salamander-enable --render-dir "$T/tun2" >"$T/tun2.o" 2>&1 && grep -q 'udp dport 20443 accept' "$T/tun2/etc/nftables.conf" && ok "--salamander-enable: nft 放行 UDP 20443" || bad "--salamander-enable nft"
+diff <(grep -v 'dport 20443' "$T/tun2/etc/nftables.conf") "$TA/etc/nftables.conf" >/dev/null && ok "启用冷备只多出一条 nft 规则（SSH 等其余规则不变）" || bad "启用冷备改动了其它 nft 规则"
+grep -q '^OnCalendar=\*-\*-\* 21:00:00 Asia/Shanghai$' "$TA/etc/systemd/system/edge-route-monitor.timer" && grep -q '^TARGETS="198.51.100.1 198.51.100.2"$' "$TA/usr/local/sbin/edge-route-monitor.sh" && grep -q '^KEEP=30$' "$TA/usr/local/sbin/edge-route-monitor.sh" && ok "回程监测: 21:00 北京时间、目标、保留 30 天" || bad "回程监测渲染"
+grep -q '^Nice=10' "$TA/etc/systemd/system/edge-route-monitor.service" && grep -q 'IOSchedulingClass=idle' "$TA/etc/systemd/system/edge-route-monitor.service" && ok "回程监测: 低优先级（Nice 10 + idle IO）" || bad "回程监测优先级"
+grep -q '^NEXTTRACE_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^NEXTTRACE_URL_AMD64=https://github.com/nxtrace/NTrace-core/releases/download/v' config/versions.env && ok "versions.env: nexttrace 官方 release + sha256 钉死" || bad "versions.env 缺 nexttrace 钉死"
+while IFS='|' read -r name args; do
+  # shellcheck disable=SC2086
+  DR $args --render-dir "$T/neg" >/dev/null 2>&1 && bad "应拒绝: $name" || ok "拒绝非法参数: $name"
+done <<'N'
+fq flow_limit 50|--fq-flow-limit 50
+跳跃间隔 3 秒|--hop-interval 3
+跳跃间隔反向区间|--hop-interval 60-20
+Salamander 端口 = HY2 端口|--salamander-port 443
+Salamander 端口落在跳跃段|--salamander-port 26000
+Salamander 端口 = SSH|--salamander-port 40022
+启用冷备但没端口|--salamander-enable
+回程监测没目标|--route-monitor
+监测日历含非法字符|--route-monitor --monitor-targets 198.51.100.1 --monitor-calendar daily;reboot
+REALITY 备用 = 主目标|--reality-dest-backup addons.mozilla.org
+带宽负数|--up-mbps -1
+N
+for t in apply-fq-tune salamander switch-reality-dest route-monitor; do bash -n "tools/$t.sh" && "tools/$t.sh" --help >/dev/null 2>&1 && ok "tools/$t.sh 语法 + --help" || bad "tools/$t.sh"; done
+grep -q 'ssh_ok' tools/salamander.sh && grep -q 'nft -c -f' tools/salamander.sh && grep -q '与工具包渲染不一致' tools/salamander.sh && ok "salamander.sh: nft 漂移保护 + nft -c + SSH 规则复查 + 回滚" || bad "salamander.sh 安全检查缺失"
+grep -q -- '--yes' tools/switch-reality-dest.sh && grep -q 'X25519' tools/switch-reality-dest.sh && grep -q 'Cloudflare' tools/switch-reality-dest.sh && ok "switch-reality-dest.sh: --yes 才切换；检查 X25519/非 CF" || bad "switch-reality-dest.sh 检查缺失"
+
 echo "== gen-clients + mihomo -t"
 HY2_PASSWORD=TESTPASSWORD123 EDGE_DIR="$T/nostate" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl" >"$T/gc" 2>&1 && ok "gen-clients 运行" || { bad "gen-clients"; cat "$T/gc"; }
 grep -q 'mihomo -t 校验通过' "$T/gc" && ok "mihomo -t 校验通过" || skip "mihomo 未安装/未校验"
@@ -223,6 +264,7 @@ grep -q 'name: PROXY' "$T/cl/openclash.yaml" && grep -q 'MATCH,PROXY' "$T/cl/ope
 grep -q 'REJECT' "$T/cl/openclash.yaml" && ok "yaml: AI UDP REJECT 规则存在" || bad "yaml 缺 AI UDP REJECT"
 # 客户端 REJECT 域名必须与服务端 AI 清单一致
 n_yaml=$(grep 'REJECT' "$T/cl/openclash.yaml" | grep -o 'DOMAIN-SUFFIX,[^)]*' | wc -l); n_list=$(grep -cvE '^\s*(#|$)' config/ai-domains.txt)
+! grep -qE '^\s+(up|down):' "$T/cl/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl/singbox.json" >/dev/null && ok "默认带宽 0/0：不写 up/down（客户端 BBR）" || bad "默认带宽应为 0/0（BBR）"
 [ "$n_yaml" = "$n_list" ] && ok "yaml REJECT 域名数($n_yaml) = ai-domains.txt($n_list)" || bad "yaml REJECT 域名数 $n_yaml != $n_list"
 
 echo "== gen-clients: 跳跃 + REALITY 附加节点"
@@ -260,6 +302,23 @@ diff <(grep -vE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$|^  # Rithm
 ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/openclash.yaml" && ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/singbox.json" && jq -e 'has("route")|not' "$T/cl6/singbox.json" >/dev/null && ok "RITHMIC_PIN=1: 普通版 yaml 与手机 singbox.json 不含 Rithmic/ATAS" || bad "普通版/手机 json 含 Rithmic"
 STREAM_TUNE=1 RITHMIC_PIN=0 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc7" 2>&1 && [ ! -e "$T/cl6/openclash-rithmic.yaml" ] && [ ! -e "$T/cl6/TestProv-Rithmic.yaml" ] && ok "RITHMIC_PIN=0 重跑（即使 STREAM_TUNE=1）：不出/清掉优化版文件" || bad "RITHMIC_PIN=0 残留优化版"
 ! grep -qi 'RITHMIC' "$T/cl2/openclash.yaml" && [ ! -e "$T/cl2/openclash-rithmic.yaml" ] && jq -e 'has("route")|not' "$T/cl2/singbox.json" >/dev/null && ok "默认(RITHMIC_PIN=0)：无优化版、客户端无 Rithmic 规则（与原来一致）" || bad "默认出现 Rithmic"
+echo "== gen-clients: 随机跳跃间隔 / Salamander 冷备节点"
+grep -q '^    hop-interval: 30$' "$T/cl2/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="30s" and (.outbounds[1]|has("hop_interval_max")|not)' "$T/cl2/singbox.json" >/dev/null && ok "默认跳跃间隔 30（与旧版一致）" || bad "默认跳跃间隔"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 20-60 --out "$T/cl8" >"$T/gc8" 2>&1 && ok "gen-clients(--hop-interval 20-60) 运行（mihomo -t / sing-box check）" || { bad "gen-clients(--hop-interval 20-60)"; cat "$T/gc8"; }
+grep -q '^    hop-interval: "20-60"$' "$T/cl8/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="20s" and .outbounds[1].hop_interval_max=="60s"' "$T/cl8/singbox.json" >/dev/null && ok "随机跳跃: yaml \"20-60\" / sing-box hop_interval 20s + hop_interval_max 60s" || bad "随机跳跃间隔输出"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 2 --out "$T/cl9" >/dev/null 2>&1 && bad "应拒绝 --hop-interval 2" || ok "拒绝 --hop-interval 2"
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >"$T/gc10" 2>&1 && ok "gen-clients(SALAMANDER_PORT) 运行" || { bad "gen-clients(SALAMANDER_PORT)"; cat "$T/gc10"; }
+for f in openclash-salamander.yaml singbox-salamander.json hy2-salamander.txt TestProv-hy2-salamander.yaml TestProv-hy2-salamander.json TestProv-hy2-salamander.txt; do [ -f "$T/cl10/$f" ] && [ "$(stat -c %a "$T/cl10/$f")" = 600 ] && ok "冷备文件 $f（600）" || bad "冷备文件 $f 缺失/权限"; done
+Y10="$T/cl10/openclash-salamander.yaml"
+grep -q '^    obfs: salamander$' "$Y10" && grep -q '^    obfs-password: "TESTSALAMANDERPW"$' "$Y10" && grep -q '^    port: 20443$' "$Y10" && grep -q 'name: TestProv-HY2-LA-WARP-SALAMANDER-STANDBY\|SALAMANDER-STANDBY' "$Y10" && grep -q 'STANDBY' <(head -3 "$Y10") && ok "冷备 yaml: obfs salamander + 端口 20443 + 标 STANDBY" || bad "冷备 yaml 内容"
+[ "$(grep -c 'type: hysteria2' "$Y10")" = 1 ] && ! grep -q 'reality-opts' "$Y10" && ok "冷备 yaml: 只含冷备单节点" || bad "冷备 yaml 混入其它节点"
+grep -q 'mihomo -t 校验通过: openclash-salamander.yaml' "$T/gc10" && ok "mihomo -t 校验通过（冷备 yaml）" || skip "mihomo 未安装"
+grep -q 'sing-box check 校验通过: singbox-salamander.json' "$T/gc10" && ok "sing-box check 校验通过（冷备 json）" || skip "sing-box 未安装"
+jq -e '(.outbounds|length==1) and .outbounds[0].server_port==20443 and .outbounds[0].obfs.type=="salamander" and (.outbounds[0].tag|endswith("SALAMANDER-STANDBY"))' "$T/cl10/singbox-salamander.json" >/dev/null && ok "冷备 json: obfs salamander @20443" || bad "冷备 json"
+grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:20443/?.*obfs=salamander&obfs-password=' "$T/cl10/hy2-salamander.txt" && ok "冷备分享链接 obfs=salamander" || bad "冷备分享链接"
+! grep -q 'salamander' "$T/cl10/openclash.yaml" "$T/cl10/singbox.json" "$T/cl10/hy2.txt" && ok "主客户端文件不含冷备节点（不影响主配置）" || bad "主客户端文件混入冷备"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >/dev/null 2>&1 && [ ! -e "$T/cl10/openclash-salamander.yaml" ] && [ ! -e "$T/cl10/TestProv-hy2-salamander.yaml" ] && ok "无 SALAMANDER_PORT 重跑：清掉冷备文件" || bad "冷备文件残留"
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --publish "$T/pub" --quiet >/dev/null 2>&1 && [ ! -e "$T/pub/openclash-salamander.yaml" ] && ok "--publish 订阅端点不发布冷备节点" || bad "--publish 发布了冷备"
 echo "== reality 密钥与 xray 一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
   XB=$(command -v xray || echo /workspace/tools/xray)

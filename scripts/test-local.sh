@@ -250,6 +250,14 @@ Salamander 端口 = SSH|--salamander-port 40022
 REALITY 备用 = 主目标|--reality-dest-backup addons.mozilla.org
 带宽负数|--up-mbps -1
 N
+# fq 统计汇总：单队列网卡（根 fq、无 mq）且 flows_plimit 为 0 时 iproute2 不打印该字段，也必须显示 fq 行与 flows_plimit 0
+fqs1=$(printf '%s\n' 'qdisc fq 0: root refcnt 2 limit 10000p flow_limit 100p buckets 1024 orphan_mask 1023 quantum 3028b initial_quantum 15140b' ' Sent 1 bytes 1 pkt (dropped 0, overlimits 0 requeues 0)' '  flows 4 (inactive 4 throttled 0)' | bash -c '. ./lib/common.sh; fq_qdisc_summary')
+[ "$(grep -c . <<<"$fqs1")" = 1 ] && grep -q 'qdisc fq 0: root .*flow_limit 100p.*| flows_plimit 0$' <<<"$fqs1" && ok "fq 汇总: 根 fq、无 flows_plimit 字段 → 显示 flows_plimit 0" || { bad "fq 汇总: 根 fq"; echo "$fqs1"; }
+fqs2=$(printf '%s\n' 'qdisc mq 1: root' ' Sent 1 bytes 1 pkt' 'qdisc fq 8001: parent 1:1 limit 10000p flow_limit 1000p' '  flows 2 (inactive 2 throttled 0)' '  gc 0 highprio 0 throttled 0 flows_plimit 7' 'qdisc fq 8002: parent 1:2 limit 10000p flow_limit 1000p' | bash -c '. ./lib/common.sh; fq_qdisc_summary')
+[ "$(grep -c . <<<"$fqs2")" = 3 ] && grep -q '^   qdisc mq 1: root' <<<"$fqs2" && grep -q '8001: parent 1:1 .*| flows_plimit 7$' <<<"$fqs2" && grep -q '8002: parent 1:2 .*| flows_plimit 0$' <<<"$fqs2" && ok "fq 汇总: mq + 多个 fq 子队列（有/无 flows_plimit）" || { bad "fq 汇总: mq 子队列"; echo "$fqs2"; }
+# 单元启用状态：disabled 只显示 disabled（不能再追加“未安装”），not-found/空 显示“未安装”
+ues=$(bash -c '. ./lib/common.sh; systemctl(){ echo "$SC_OUT"; return 1; }; for SC_OUT in disabled not-found "" enabled; do unit_enabled_state x; done' | tr '\n' ' ')
+[ "$ues" = "disabled 未安装 未安装 enabled " ] && ok "unit_enabled_state: disabled / not-found / 空 / enabled" || bad "unit_enabled_state: '$ues'"
 for t in apply-fq-tune salamander switch-reality-dest route-monitor; do bash -n "tools/$t.sh" && "tools/$t.sh" --help >/dev/null 2>&1 && ok "tools/$t.sh 语法 + --help" || bad "tools/$t.sh"; done
 grep -q 'ssh_ok' tools/salamander.sh && grep -q 'nft -c -f' tools/salamander.sh && grep -q '与工具包渲染不一致' tools/salamander.sh && ok "salamander.sh: nft 漂移保护 + nft -c + SSH 规则复查 + 回滚" || bad "salamander.sh 安全检查缺失"
 grep -q -- '--yes' tools/switch-reality-dest.sh && grep -q 'X25519' tools/switch-reality-dest.sh && grep -q 'Cloudflare' tools/switch-reality-dest.sh && ok "switch-reality-dest.sh: --yes 才切换；检查 X25519/非 CF" || bad "switch-reality-dest.sh 检查缺失"

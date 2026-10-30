@@ -532,6 +532,20 @@ tcp_tune_remove() { # 删除 99-edge-tcp.conf 并恢复启用前的值（没有�
 }
 
 # ---------- 可选 fq flow_limit（FQ_FLOW_LIMIT） ----------
+# systemd 单元的启用状态，单元不存在时显示“未安装”（systemctl is-enabled 对 disabled/not-found 也返回非 0，不能用 `|| echo`）
+unit_enabled_state() {
+  local s; s=$(systemctl is-enabled "$1" 2>/dev/null) || true
+  case "$s" in ""|not-found) echo 未安装;; *) echo "$s";; esac
+}
+# 把 `tc -s qdisc show dev X` 的输出（stdin）汇总成每行一个 qdisc：fq 行附 flows_plimit（iproute2 只在非 0 时才打印该字段，
+# 所以缺失 = 0；单队列网卡是根 fq、没有 mq，也要显示），mq/noqueue/fq_codel 原样显示。
+fq_qdisc_summary() {
+  awk 'function flush(){ if (q ~ /^qdisc fq /) print "   " q " | flows_plimit " (p+0) }
+       /^qdisc/{ flush(); q=$0; p=0; if ($0 ~ /^qdisc (mq|noqueue|fq_codel) /) print "   " $0; next }
+       /flows_plimit/{ for (i=1;i<NF;i++) if ($i=="flows_plimit") p=$(i+1) }
+       END{ flush() }' \
+  | sed -E 's/ (quantum|initial_quantum|refill_delay|timer_slack|horizon|low_rate_threshold|ce_threshold)[^ ]* [^ ]*//g'
+}
 # 安装/移除 edge-fq-tune（oneshot，开机 network-online 之后跑一次；ExecStop 恢复内核默认 100）
 fq_tune_install() { # $1 = 渲染树根
   install -m 700 "$1/usr/local/sbin/edge-fq-tune.sh" /usr/local/sbin/edge-fq-tune.sh

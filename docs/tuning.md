@@ -15,6 +15,7 @@
 - 命令：`tools/apply-fq-tune.sh --check`（只读：当前 flow_limit、flows_plimit 累计、UDP SndbufErrors）/ `--apply [N]` / `--disable`。
 - 判断效果：晚高峰后看 `flows_plimit` 是否仍为 0、`SndbufErrors` 是否不再增长（回程监测日志每晚记录一次这两项快照）。
 - 默认路由网卡不是 fq（如 `noqueue`/虚拟网卡）时脚本什么都不做，只报告。
+- 单队列网卡（根直接是 `fq 0: root`，没有 mq，常见于 1 个 tx 队列的 KVM）直接替换根 fq，不需要改句柄。iproute2 只在 `flows_plimit` 非 0 时才打印该字段，`--check` 缺失时按 0 显示。
 
 ## 2. HY2 带宽：默认 BBR（`--up-mbps/--down-mbps`，默认 0/0）
 

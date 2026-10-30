@@ -25,13 +25,13 @@ done
 need_cmd tc
 show() {
   local d; d=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  echo "== 网卡 $d 的 qdisc:"; tc -s qdisc show dev "$d" | awk '/^qdisc/{q=$0} /flows_plimit/{for(i=1;i<NF;i++) if($i=="flows_plimit") print "   " q " | flows_plimit " $(i+1)} /^qdisc (mq|noqueue|fq_codel)/{print "   " $0}' | sed -E 's/ (quantum|initial_quantum|refill_delay|timer_slack|horizon|low_rate_threshold|ce_threshold)[^ ]* [^ ]*//g'
+  echo "== 网卡 $d 的 qdisc:"; tc -s qdisc show dev "$d" | fq_qdisc_summary
   awk '/^Udp:/{if(!h){split($0,k);h=1}else{split($0,v); for(i=2;i<=NF;i++) if(k[i]~/SndbufErrors|RcvbufErrors|InErrors/) printf "   Udp %s=%s\n", k[i], v[i]}}' /proc/net/snmp
 }
 load_state
 if [ "$MODE" = --check ]; then
   show
-  echo "== state.env FQ_FLOW_LIMIT=${FQ_FLOW_LIMIT:-0}；edge-fq-tune.service: $(systemctl is-enabled edge-fq-tune 2>/dev/null || echo 未安装)"
+  echo "== state.env FQ_FLOW_LIMIT=${FQ_FLOW_LIMIT:-0}；edge-fq-tune.service: $(unit_enabled_state edge-fq-tune)"
   exit 0
 fi
 [ -r "$STATE_FILE" ] || die "没有 $STATE_FILE"

@@ -31,7 +31,7 @@ SSH_TRANSITION=0; grep -q 'dport 22 ' /etc/nftables.conf 2>/dev/null && SSH_TRAN
 SJ=/usr/local/etc/xray/salamander.json; SU=/etc/systemd/system/xray-salamander.service
 if [ "$MODE" = --status ]; then
   echo "SALAMANDER_PORT=${SALAMANDER_PORT:-未设} SALAMANDER_ENABLE=${SALAMANDER_ENABLE:-0} 密码=$([ -n "${SALAMANDER_PASSWORD:-}" ] && echo 已生成 || echo 无)"
-  echo "xray-salamander: $(systemctl is-active xray-salamander 2>/dev/null || true) / $(systemctl is-enabled xray-salamander 2>/dev/null || echo 未安装)"
+  echo "xray-salamander: $(systemctl is-active xray-salamander 2>/dev/null || true) / $(unit_enabled_state xray-salamander)"
   if [ -n "${SALAMANDER_PORT:-}" ]; then
     ss -Hlun "sport = :$SALAMANDER_PORT" | grep -q . && echo "UDP $SALAMANDER_PORT: 有监听" || echo "UDP $SALAMANDER_PORT: 无监听"
     nft list table inet edge 2>/dev/null | grep -q "udp dport $SALAMANDER_PORT accept" && echo "nft: 已放行" || echo "nft: 未放行"

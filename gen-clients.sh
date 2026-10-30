@@ -9,6 +9,7 @@
 #   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；默认 0/0 = 都不写，客户端用 BBR（推荐）；>0 = Brutal 定速
 #   跳跃间隔：--hop-interval 30（默认）| 20-60（随机区间；mihomo>=1.19.24、sing-box>=1.14.0 才支持，旧客户端会报错）
 #   OpenClash yaml 默认多出 fallback 自动切换组 <Provider>-AUTO（HOP→HY2→REALITY，PROXY 首位；CLIENT_AUTO_GROUP=0 关）；REALITY_PQ_TEST=1 另加 X25519MLKEM768 测试节点
+#   CLASH_LAYOUT=plain：yaml 节点名去掉 <Provider>- 前缀、组名 AUTO（含全部节点，同 PROXY 顺序）、REALITY 名可用 CLASH_REALITY_NAME 改、PQ 节点 -PQ；json/链接不变
 #   SALAMANDER_PORT 非空时另出冷备 openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt（+ <Provider>-hy2-salamander.*）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
     --down-mbps) DOWN_MBPS="$2"; shift 2;;
     --hop-interval) HOP_INTERVAL="$2"; shift 2;;
     --provider) PROVIDER_NAME="$2"; shift 2;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
@@ -48,6 +49,7 @@ if [ "$UP_MBPS" -gt 0 ] && [ "$DOWN_MBPS" -gt 0 ]; then
   SB_UP="\"up_mbps\": ${UP_MBPS},"; SB_DOWN="\"down_mbps\": ${DOWN_MBPS},"
 else CLASH_UP=""; CLASH_DOWN=""; SB_UP=""; SB_DOWN=""; fi
 # 节点名前缀（PROVIDER_NAME 非空时）：<Provider>-<节点名>，多台服务器的节点一眼可分
+BASE_NODE_NAME="$NODE_NAME"
 [ -z "${PROVIDER_NAME:-}" ] || NODE_NAME="${PROVIDER_NAME}-${NODE_NAME}"
 
 # 客户端“直连”域名规则：sslip.io 域名统一用 sslip.io 后缀（与历史交付一致），否则用证书域名本身
@@ -62,9 +64,17 @@ HY2_AUTHORITY="${HY2_PASSWORD}@${SERVER_IP}"
 if [[ "$HOP_INTERVAL" == *-* ]]; then CLASH_HOP_INTERVAL="\"${HOP_INTERVAL}\""; SB_HOP_MIN="${HOP_INTERVAL%-*}s"; SB_HOP_MAX="${HOP_INTERVAL#*-}s"
 else CLASH_HOP_INTERVAL="$HOP_INTERVAL"; SB_HOP_MIN="${HOP_INTERVAL}s"; SB_HOP_MAX=""; fi
 HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}VLESS-REALITY-EDGE"
+# OpenClash yaml 里的节点/组名（CLASH_LAYOUT）。json 与分享链接永远用上面的 NODE_NAME/HOP_NAME/REALITY_NAME（带 <Provider>- 前缀），不受影响。
+#   classic（默认）: 与 json 同名；PQ 测试节点 <REALITY>-PQ-TEST；自动组 <Provider>-AUTO = HOP → HY2 → REALITY（PQ 不进）
+#   plain        : 去掉 <Provider>- 前缀；REALITY 节点名 CLASH_REALITY_NAME（空 = VLESS-REALITY-EDGE），PQ 节点 <该名>-PQ；自动组 AUTO = 全部节点 HOP → PQ → HY2 → REALITY（PROXY 列表顺序不变）
+if [ "$CLASH_LAYOUT" = plain ]; then
+  Y_NODE="$BASE_NODE_NAME"; Y_HOP="${BASE_NODE_NAME}-HOP"; Y_REALITY="${CLASH_REALITY_NAME:-VLESS-REALITY-EDGE}"; Y_PQ="${Y_REALITY}-PQ"; AUTO_NAME="AUTO"
+else
+  Y_NODE="$NODE_NAME"; Y_HOP="$HOP_NAME"; Y_REALITY="$REALITY_NAME"; Y_PQ="${REALITY_NAME}-PQ-TEST"; AUTO_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}AUTO"
+fi
 CLASH_EXTRA_PROXIES=""; CLASH_EXTRA_NAMES=""; EXTRA_LINKS=""
 if [ -n "${HOP_RANGE:-}" ]; then
-  CLASH_EXTRA_PROXIES+="  - name: ${HOP_NAME}
+  CLASH_EXTRA_PROXIES+="  - name: ${Y_HOP}
     type: hysteria2
     server: ${SERVER_IP}
     port: ${HY2_PORT}
@@ -78,12 +88,15 @@ if [ -n "${HOP_RANGE:-}" ]; then
 ${CLASH_UP:+    ${CLASH_UP}
 }${CLASH_DOWN:+    ${CLASH_DOWN}
 }"
-  CLASH_EXTRA_NAMES+="      - ${HOP_NAME}"$'\n'
+  CLASH_EXTRA_NAMES+="      - ${Y_HOP}"$'\n'
   EXTRA_LINKS+="hysteria2://${HY2_AUTHORITY}:${HY2_PORT}/?sni=${DOMAIN}&alpn=h3&insecure=0&mport=${HOP_RANGE}#${HOP_NAME}"$'\n'
 fi
+# REALITY_CLIENT_PQ=1：主 REALITY 节点（OpenClash yaml）也开 X25519MLKEM768（mihomo 默认会剔除 MLKEM，ClientHello 与真 Chrome 不一致）。
+# 只影响 yaml；json(sing-box 客户端无此开关) 与分享链接不变。默认 0 = 与旧版逐字节一致。
+REALITY_YAML_PQ_LINE=""; [ "${REALITY_CLIENT_PQ:-0}" = 1 ] && REALITY_YAML_PQ_LINE="      support-x25519mlkem768: true"$'\n'
 if [ "${REALITY_ENABLE:-0}" = 1 ]; then
   [ -n "${REALITY_UUID:-}" ] && [ -n "${REALITY_PUBLIC_KEY:-}" ] && [ -n "${REALITY_SHORT_ID:-}" ] || die "REALITY 已启用但缺少 REALITY_UUID/REALITY_PUBLIC_KEY/REALITY_SHORT_ID"
-  CLASH_EXTRA_PROXIES+="  - name: ${REALITY_NAME}
+  CLASH_EXTRA_PROXIES+="  - name: ${Y_REALITY}
     type: vless
     server: ${SERVER_IP}
     port: ${REALITY_PORT:-443}
@@ -97,15 +110,15 @@ if [ "${REALITY_ENABLE:-0}" = 1 ]; then
     reality-opts:
       public-key: ${REALITY_PUBLIC_KEY}
       short-id: ${REALITY_SHORT_ID}
-"
-  CLASH_EXTRA_NAMES+="      - ${REALITY_NAME}"$'\n'
+${REALITY_YAML_PQ_LINE}"
+  CLASH_EXTRA_NAMES+="      - ${Y_REALITY}"$'\n'
   EXTRA_LINKS+="vless://${REALITY_UUID}@${SERVER_IP}:${REALITY_PORT:-443}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_DEST}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${REALITY_NAME}"$'\n'
 fi
 # REALITY 后量子测试节点（REALITY_PQ_TEST=1，只进 OpenClash yaml）：同一 REALITY 入站，客户端开 X25519MLKEM768 混合密钥交换
-# （mihomo reality-opts.support-x25519mlkem768；默认会剔除 MLKEM 以兼容旧服务端）。只在 PROXY 里手选，不进自动切换组；原节点不变。
+# （mihomo reality-opts.support-x25519mlkem768；默认会剔除 MLKEM 以兼容旧服务端）。classic 布局只在 PROXY 里手选、不进自动切换组；plain 布局在 AUTO 里排第二（HOP 之后）；原节点不变。
 # sing-box 客户端 / 分享链接没有对应开关，所以 json 与 hy2.txt 不加。服务端需 sing-box/Xray 的 REALITY 能处理 MLKEM（上线前实测握手）。
-PQ_NAME="${REALITY_NAME}-PQ-TEST"
-if [ "${REALITY_PQ_TEST:-0}" = 1 ] && [ "${REALITY_ENABLE:-0}" = 1 ]; then
+PQ_NAME="$Y_PQ"; PQ_ON=0; [ "${REALITY_PQ_TEST:-0}" = 1 ] && [ "${REALITY_ENABLE:-0}" = 1 ] && PQ_ON=1
+if [ "$PQ_ON" = 1 ]; then
   CLASH_EXTRA_PROXIES+="  - name: ${PQ_NAME}
     type: vless
     server: ${SERVER_IP}
@@ -129,8 +142,13 @@ CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_E
 # 放在 PROXY 选择组首位（新导入默认选它），原节点与手选不变。lazy=只在组被使用时测；全挂时 mihomo 退回第一个。
 # 健康检查 URL 默认 cp.cloudflare.com（不用 Google：GOOGLE_VIA_WARP=1 时 Google 走 WARP，测的是 WARP 而不是节点）。
 # 少于 2 个节点（如冷备单节点）时不生成。手机 NetProxy(sing-box) 订阅只接受节点，不放 urltest/selector；NetProxy 自带每组 Auto/<组名>。
-AUTO_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}AUTO"; CLASH_AUTO_NAME_LINE=""; CLASH_AUTO_GROUP=""
-AUTO_MEMBERS=(); [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$HOP_NAME"); AUTO_MEMBERS+=("$NODE_NAME"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$REALITY_NAME")
+CLASH_AUTO_NAME_LINE=""; CLASH_AUTO_GROUP=""; AUTO_MEMBERS=()
+if [ "$CLASH_LAYOUT" = plain ]; then
+  # 顺序 = 首选在前（fallback 只在当前节点不可用时才往下切）：HOP（端口跳跃，抗 UDP 单端口 QoS）→ REALITY-PQ（TCP，指纹最像真 Chrome）→ HY2 → REALITY
+  [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); [ "$PQ_ON" = 1 ] && AUTO_MEMBERS+=("$Y_PQ"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
+else
+  [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
+fi
 if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 2 ]; then
   CLASH_AUTO_NAME_LINE="      - ${AUTO_NAME}"
   CLASH_AUTO_GROUP="  - name: ${AUTO_NAME}
@@ -138,8 +156,8 @@ if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 2 ]; then
     proxies:"
   for m in "${AUTO_MEMBERS[@]}"; do CLASH_AUTO_GROUP+=$'\n'"      - ${m}"; done
   CLASH_AUTO_GROUP+=$'\n'"    url: ${CLIENT_HEALTH_URL}
-    interval: 300
-    timeout: 3000
+    interval: ${CLIENT_HEALTH_INTERVAL}
+    timeout: ${CLIENT_HEALTH_TIMEOUT}
     lazy: true
     expected-status: 204"
 fi
@@ -160,10 +178,10 @@ export CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP HY2_AUTHORITY HY2_PASSWORD HY2_PORT
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
 umask 077
-render_tpl templates/clients/openclash.yaml.tpl   > "$dest/openclash.yaml"
+NODE_NAME="$Y_NODE" render_tpl templates/clients/openclash.yaml.tpl   > "$dest/openclash.yaml"
 rm -f "$dest/openclash-rithmic.yaml"
 if [ "${RITHMIC_PIN:-0}" = 1 ]; then
-  CLASH_RITHMIC_RULES="$CLASH_RITHMIC_RULES_OPT" render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-rithmic.yaml"
+  NODE_NAME="$Y_NODE" CLASH_RITHMIC_RULES="$CLASH_RITHMIC_RULES_OPT" render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-rithmic.yaml"
 fi
 render_tpl templates/clients/singbox-node.json.tpl > "$dest/singbox.json"
 { render_tpl templates/clients/hy2-link.txt.tpl; printf '%s' "$EXTRA_LINKS"; } > "$dest/hy2.txt"

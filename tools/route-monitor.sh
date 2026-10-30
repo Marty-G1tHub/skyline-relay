@@ -6,6 +6,7 @@
 # 用法（VPS 上 root）：
 #   tools/route-monitor.sh [--status]                         timer 状态、下次运行、最近摘要（只读，默认）
 #   tools/route-monitor.sh --enable --targets A[,B] [--calendar "*-*-* 21:00:00 Asia/Shanghai"] [--keep 30]
+#        [--geoip 0|1]（0 = nexttrace -d disable-geoip，不把跳点/目标发给在线 GeoIP API）[--random-delay 秒]（timer 随机延迟，推荐 1800）
 #   tools/route-monitor.sh --run-now                          立即后台跑一次（journalctl -u edge-route-monitor 看进度）
 #   tools/route-monitor.sh --disable                          停用并删除 timer/脚本（日志与 nexttrace 二进制保留）
 set -euo pipefail
@@ -13,14 +14,16 @@ HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 cd "$HERE"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
-MODE=--status; W_T=""; W_C=""; W_K=""
+MODE=--status; W_T=""; W_C=""; W_K=""; W_G=""; W_R=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --status|--enable|--disable|--run-now) MODE="$1"; shift;;
     --targets) W_T="$2"; shift 2;;
     --calendar) W_C="$2"; shift 2;;
     --keep) W_K="$2"; shift 2;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0;;
+    --geoip) W_G="$2"; shift 2;;
+    --random-delay) W_R="$2"; shift 2;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0;;
     *) die "未知参数: $1（见 $0 --help）";;
   esac
 done
@@ -53,15 +56,15 @@ ROUTE_MONITOR=1
 [ -n "$W_T" ] && MONITOR_TARGETS="$W_T"
 [ -n "$W_C" ] && MONITOR_CALENDAR="$W_C"
 [ -n "$W_K" ] && MONITOR_KEEP_DAYS="$W_K"
+[ -n "$W_G" ] && MONITOR_GEOIP="$W_G"
+[ -n "$W_R" ] && MONITOR_RANDOM_DELAY="$W_R"
 resolve_params
 systemd-analyze calendar "$MONITOR_CALENDAR" >/dev/null 2>&1 || die "systemd 不认 MONITOR_CALENDAR: $MONITOR_CALENDAR"
 need_cmd ping; need_cmd flock
 nexttrace_install
 log "nexttrace $NEXTTRACE_VERSION 已安装（sha256 校验通过）"
 T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT
-MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" render_tpl "$TPL_DIR/edge-route-monitor.sh.tpl" > "$T/edge-route-monitor.sh"
-render_tpl "$TPL_DIR/edge-route-monitor.service.tpl" > "$T/edge-route-monitor.service"
-render_tpl "$TPL_DIR/edge-route-monitor.timer.tpl"   > "$T/edge-route-monitor.timer"
+render_route_monitor "$T/edge-route-monitor.sh" "$T"
 bash -n "$T/edge-route-monitor.sh" || die "渲染出的脚本语法错误（未改动线上）"
 install -m 700 "$T/edge-route-monitor.sh" /usr/local/sbin/edge-route-monitor.sh
 install -m 644 "$T/edge-route-monitor.service" "$T/edge-route-monitor.timer" /etc/systemd/system/

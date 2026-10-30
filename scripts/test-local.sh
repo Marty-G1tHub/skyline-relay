@@ -172,7 +172,7 @@ SX="$T/st/usr/local/etc/xray/config.json"; SBX="$T/st/etc/sing-box-reality/confi
 jq -e '.policy.levels["0"].connIdle==1800 and ([.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt]==[{"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}]) and ([.outbounds[].tag]==["direct","warp-official","block"])' "$SX" >/dev/null && ok "--stream-tune: Xray connIdle 1800 + direct keepalive，无新增出站" || bad "--stream-tune: Xray policy/sockopt"
 C1=$(grep -vE '^\s*(#|$)' config/direct-pin-cidrs.txt | sed 's/[[:space:]]*#.*$//' | head -1)
 jq -e --arg c1 "$C1" '(.routing.rules[1].outboundTag=="direct" and (.routing.rules[1].domain|index("domain:rithmic.com")) and (.routing.rules[1].domain|index("domain:atas.net"))) and (.routing.rules[2].outboundTag=="direct" and (.routing.rules[2].ip|index($c1))) and ([.routing.rules[]|select(.outboundTag=="warp-official")]|length==2) and (.routing.rules[0].outboundTag=="block")' "$SX" >/dev/null && ok "--rithmic-pin: Xray 私网 block 后紧跟 Rithmic/ATAS 域名+网段 → direct（WARP 规则之前）" || bad "--rithmic-pin: Xray 钉死规则顺序"
-jq -e --arg c1 "$C1" '.inbounds[0].tcp_keep_alive=="30s" and .inbounds[0].tcp_keep_alive_interval=="15s" and ([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and (.route.rules[2].domain_suffix|index("theomne.com")) and .route.rules[2].outbound=="direct" and (.route.rules[3].ip_cidr|index($c1)) and .route.final=="direct"' "$SBX" >/dev/null && ok "三项全开: sing-box keepalive + 钉死 direct（sniff/私网之后、WARP 之前）" || bad "三项全开: sing-box 规则"
+jq -e --arg c1 "$C1" '.inbounds[0].tcp_keep_alive=="60s" and .inbounds[0].tcp_keep_alive_interval=="15s" and ([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and (.route.rules[2].domain_suffix|index("theomne.com")) and .route.rules[2].outbound=="direct" and (.route.rules[3].ip_cidr|index($c1)) and .route.final=="direct"' "$SBX" >/dev/null && ok "三项全开: sing-box 入站 keepalive 60s / direct 30s + 钉死 direct（sniff/私网之后、WARP 之前）" || bad "三项全开: sing-box 规则"
 command -v sing-box >/dev/null && { sing-box check -c "$SBX" >/dev/null 2>&1 && ok "三项全开: sing-box check" || { bad "三项全开: sing-box check"; sing-box check -c "$SBX" 2>&1 | tail -3; }; }
 for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh && ok "$v 在 STATE_VARS（重跑保持）" || bad "$v 未持久化"; done
 TF="$T/st/etc/sysctl.d/99-edge-tcp.conf"
@@ -201,7 +201,8 @@ if git cat-file -e "$BASE^{commit}" 2>/dev/null && git worktree add -q --detach 
   for args in "--no-reality" "--no-reality --google-via-warp --hop-range 25000-29999"; do
     # shellcheck disable=SC2086
     (cd "$T/base" && HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/b0" >/dev/null 2>&1); HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/n0" >/dev/null 2>&1
-    diff -r "$T/b0" "$T/n0" >/dev/null && ok "默认渲染与基线 $BASE 逐字节一致（$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r "$T/b0" "$T/n0" | head -5; }
+    # 唯一预期差异：unit 新增 OOMScoreAdjust=-500（通用稳定性改动，对所有部署安全）
+    diff -r -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" >/dev/null && ok "默认渲染与基线 $BASE 逐字节一致（除 OOMScoreAdjust；$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" | head -5; }
   done
   git worktree remove --force "$T/base" >/dev/null 2>&1 || true
 else skip "基线 $BASE 不可用"; fi
@@ -349,15 +350,26 @@ grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc14" && ok "mihomo -t 校�
 diff <(sed '/^  - name: TestProv-VLESS-REALITY-EDGE-PQ-TEST$/,/support-x25519mlkem768: true$/d; /^      - TestProv-VLESS-REALITY-EDGE-PQ-TEST$/d' "$Y14") "$T/cl12/openclash.yaml" >/dev/null && ok "PQ 测试节点不改原节点（去掉后与默认逐行一致）" || bad "PQ 测试节点影响了其它内容"
 ! sed -n '/^  - name: TestProv-AUTO$/,/expected-status/p' "$Y14" | grep -q 'PQ-TEST' && ok "PQ 测试节点不进 AUTO 自动切换" || bad "PQ 测试节点进了 AUTO"
 cmp -s "$T/cl14/singbox.json" "$T/cl12/singbox.json" && cmp -s "$T/cl14/hy2.txt" "$T/cl12/hy2.txt" && ok "PQ 测试节点不进 json / 分享链接" || bad "PQ 测试节点影响 json/链接"
+echo "== gen-clients: CLASH_LAYOUT=plain（yaml 无前缀命名 + AUTO 含全部节点）"
+CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl16" >"$T/gc16" 2>&1 && ok "gen-clients(CLASH_LAYOUT=plain) 运行" || { bad "gen-clients(CLASH_LAYOUT=plain)"; cat "$T/gc16"; }
+Y16="$T/cl16/TestProv.yaml"
+grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc16" && ok "mihomo -t 校验通过（plain）" || skip "mihomo 未安装"
+diff <(grep -E '^  - name: ' <(sed -n '/^proxies:/,/^proxy-groups:/p' "$Y16")) <(printf '  - name: %s\n' HY2-EDGE-WARP HY2-EDGE-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ) >/dev/null && ok "plain: 节点名无前缀，REALITY 用 CLASH_REALITY_NAME，PQ 名 -PQ" || bad "plain 节点名"
+diff <(sed -n '/^  - name: PROXY$/,/^  - name: AUTO$/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' AUTO HY2-EDGE-WARP HY2-EDGE-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ DIRECT) >/dev/null && ok "plain: PROXY = AUTO, HY2, HOP, REALITY, PQ, DIRECT" || bad "plain PROXY 顺序"
+diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' HY2-EDGE-WARP-HOP VLESS-REALITY-LA-PQ HY2-EDGE-WARP VLESS-REALITY-LA) >/dev/null && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y16" | grep -q '^    type: fallback$' && ok "plain: AUTO(fallback) = HOP, PQ, HY2, REALITY" || bad "plain AUTO 顺序"
+! grep -q 'TestProv-' "$Y16" && cmp -s "$T/cl16/TestProv.json" "$T/cl14/TestProv.json" && cmp -s "$T/cl16/TestProv-hy2.txt" "$T/cl14/TestProv-hy2.txt" && ok "plain: 只改 yaml；json / 分享链接与 classic 逐字节一致" || bad "plain 影响了 json/链接"
+diff <(sed -E 's/TestProv-//; s/VLESS-REALITY-EDGE-PQ-TEST/VLESS-REALITY-LA-PQ/; s/VLESS-REALITY-EDGE/VLESS-REALITY-LA/' "$Y14" | grep -vE '^      - (HY2-EDGE-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$') <(grep -vE '^      - (HY2-EDGE-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$' "$Y16") >/dev/null && ok "plain: 除改名与组成员顺序外与 classic 逐行一致（凭据/端口/规则不变）" || bad "plain 改动超出命名/分组"
+CLASH_LAYOUT=bogus EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_LAYOUT" || ok "拒绝非法 CLASH_LAYOUT"
+CLASH_LAYOUT=plain CLASH_REALITY_NAME='a b' EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_REALITY_NAME" || ok "拒绝非法 CLASH_REALITY_NAME"
 echo "== 测速端口（SPEEDTEST_PORT / tools/speedtest-port.sh）"
 ( export EDGE_DIR="$T/stk"; mkdir -p "$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=8080; EXTRA_UDP_PORTS=""; SPEEDTEST_PORT=9527; resolve_params; render_nftables ) > "$T/st.nft" 2>"$T/st.err"
 ! grep -q 'dport 9527' "$T/st.nft" && grep -q 'tcp dport 8080 ct state new accept' "$T/st.nft" && ok "SPEEDTEST_PORT 不进 nftables.conf（默认关闭），EXTRA 端口照旧" || { bad "SPEEDTEST_PORT 渲染"; cat "$T/st.err"; }
 ( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=9527; SPEEDTEST_PORT=9527; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT 与 EXTRA_TCP_PORTS 重复" || ok "拒绝 SPEEDTEST_PORT 与 EXTRA_*_PORTS 重复"
 ( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; SPEEDTEST_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT=SSH 端口" || ok "拒绝 SPEEDTEST_PORT=SSH 端口"
-grep -qE '^STATE_VARS=.* SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST"' lib/common.sh && ok "SPEEDTEST_* / CLIENT_AUTO_GROUP / CLIENT_HEALTH_URL / REALITY_PQ_TEST 在 STATE_VARS" || bad "新变量未持久化"
+grep -qE '^STATE_VARS=.* SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME ' lib/common.sh && ok "SPEEDTEST_* / CLIENT_AUTO_GROUP / CLIENT_HEALTH_URL / REALITY_PQ_TEST 在 STATE_VARS" || bad "新变量未持久化"
 bash -n tools/speedtest-port.sh && grep -q 'runtime only' tools/speedtest-port.sh && grep -q 'systemd-run' tools/speedtest-port.sh && ok "speedtest-port.sh: 窗口=运行时规则 + 定时自动关" || bad "speedtest-port.sh 结构"
 echo "== 回程监测: warp-svc 内存快照"
-( export EDGE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 render_tpl templates/edge-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
+( export EDGE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 MONITOR_NT_GEO="-g en" render_tpl templates/edge-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
 bash -n "$T/rm.sh" && grep -q 'smaps_rollup' "$T/rm.sh" && grep -q 'warp-mem.tsv' "$T/rm.sh" && ! grep -qE 'systemctl (restart|stop|kill).*warp' "$T/rm.sh" && ok "监测脚本记录 warp-svc RSS/PSS/Swap（只记录不重启）" || bad "warp-svc 内存快照"
 echo "== reality 密钥与 xray 一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
@@ -384,6 +396,40 @@ if command -v python3 >/dev/null; then
   [ -s "$T/sub.log" ] && { bad "服务端日志不应有内容(避免 token 落盘)"; head -3 "$T/sub.log"; } || ok "服务端不写访问日志"
   kill "$SPID" 2>/dev/null; SPID=""
 else skip "python3 缺失"; fi
+
+echo "== 审计修复项（REALITY_CLIENT_PQ / 健康检查参数 / 续期时刻 / 回程监测隐私 / 主机精简）"
+REALITY_CLIENT_PQ=1 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl20" >"$T/gc20" 2>&1 && ok "gen-clients(REALITY_CLIENT_PQ=1 + 健康参数) 运行" || { bad "gen-clients(REALITY_CLIENT_PQ=1)"; cat "$T/gc20"; }
+Y20="$T/cl20/TestProv.yaml"; [ -s "$Y20" ] || Y20="$T/cl20/openclash.yaml"
+grep -q 'mihomo -t 校验通过' "$T/gc20" && ok "mihomo -t 通过（REALITY_CLIENT_PQ=1）" || skip "mihomo 未安装"
+[ "$(grep -c 'support-x25519mlkem768: true' "$Y20")" = 2 ] && sed -n '/^  - name: VLESS-REALITY-LA$/,/^  - name: /p' "$Y20" | grep -q 'support-x25519mlkem768: true' && ok "REALITY_CLIENT_PQ=1: 主 REALITY 节点也带 support-x25519mlkem768（节点名不变）" || bad "REALITY_CLIENT_PQ=1 主节点"
+diff <(grep -v 'support-x25519mlkem768' "$Y20" | sed -E 's/^    interval: 120$/    interval: 300/; s/^    timeout: 1500$/    timeout: 3000/') <(grep -v 'support-x25519mlkem768' "$Y16") >/dev/null && ok "REALITY_CLIENT_PQ / 健康参数只改这几行（凭据/端口/规则不变）" || bad "REALITY_CLIENT_PQ / 健康参数改动超出预期"
+sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    interval: 120$' && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    timeout: 1500$' && ok "AUTO 健康检查 120s / 1500ms（CLIENT_HEALTH_*）" || bad "CLIENT_HEALTH_* 未生效"
+cmp -s "$T/cl20/TestProv.json" "$T/cl16/TestProv.json" && cmp -s "$T/cl20/TestProv-hy2.txt" "$T/cl16/TestProv-hy2.txt" && ok "REALITY_CLIENT_PQ / 健康参数不影响 json / 分享链接（手机无需重导）" || bad "REALITY_CLIENT_PQ 影响了 json/链接"
+REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl21" --quiet >/dev/null 2>&1; cmp -s "$T/cl21/openclash.yaml" "$T/cl14/openclash.yaml" && ok "默认（REALITY_CLIENT_PQ=0、健康 300/3000）yaml 与之前逐字节一致" || bad "默认 yaml 变了"
+CLASH_LAYOUT=plain EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl22" --quiet >/dev/null 2>&1
+diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$T/cl22/openclash.yaml" | grep -E '^      - ') <(printf '      - %s\n' HY2-EDGE-WARP-HOP HY2-EDGE-WARP VLESS-REALITY-EDGE) >/dev/null && ok "plain 无 PQ: AUTO = HOP, HY2, REALITY" || bad "plain 无 PQ AUTO 顺序"
+( export EDGE_DIR="$T/k" CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 CERT_RENEW_AT=04:07 SWAP_MB=512 JOURNAL_MAX=50M LEAN_SERVICES=1 MONITOR_GEOIP=0 MONITOR_RANDOM_DELAY=1800 REALITY_CLIENT_PQ=1; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && ok "合法的审计修复参数通过校验（对照组）" || bad "合法审计参数被拒绝"
+for bad_v in "CLIENT_HEALTH_INTERVAL=5" "CLIENT_HEALTH_TIMEOUT=99" "REALITY_CLIENT_PQ=2" "CERT_RENEW_AT=4:7" "SWAP_MB=abc" "JOURNAL_MAX=50" "LEAN_SERVICES=yes" "MONITOR_GEOIP=x" "MONITOR_RANDOM_DELAY=99999"; do
+  ( export EDGE_DIR="$T/k"; export "${bad_v?}"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 $bad_v" || ok "拒绝非法 $bad_v"
+done
+( export EDGE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; cert_renew_cron_line /root/edge ) > "$T/cron1" 2>/dev/null
+exp=$(date -d "TZ=\"Asia/Shanghai\" $(TZ=Asia/Shanghai date +%F) 04:07" +'%-M %-H')
+[ "$(cut -d' ' -f1,2 "$T/cron1")" = "$exp" ] && grep -q ' \* \* \* /root/edge/renew-cert.sh >> /var/log/acme-renew.log 2>&1$' "$T/cron1" && ok "续期 cron: 北京时间 04:07 换算为本机时区、每天一次" || bad "续期 cron 换算: $(cat "$T/cron1")"
+( export EDGE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; TZ=UTC cert_renew_cron_line /x ) | grep -q '^7 20 \* \* \* ' && ok "续期 cron: UTC 服务器 → 20:07 UTC（= 北京 04:07）" || bad "续期 cron UTC 换算"
+! grep -q '2,8,14,20' deploy-edge.sh && grep -q 'cert_renew_cron_line' deploy-edge.sh && ok "deploy-edge: 续期 cron 不再每天 4 次" || bad "deploy-edge 续期 cron"
+TB="$T/tun2"; DR --route-monitor --monitor-targets 198.51.100.1 --monitor-geoip 0 --monitor-random-delay 1800 --swap-mb 512 --journal-max 50M --lean-services --cert-renew-at 03:30 --reality-client-pq --client-health 120,1500 --render-dir "$TB" >"$T/tun2.o" 2>&1 && ok "dry-run: 审计修复新选项" || { bad "dry-run: 审计修复新选项"; tail -8 "$T/tun2.o"; }
+grep -q -- '-d disable-geoip --table' "$TB/usr/local/sbin/edge-route-monitor.sh" && ! grep -q -- '-g en' "$TB/usr/local/sbin/edge-route-monitor.sh" && grep -q '^RandomizedDelaySec=1800$' "$TB/etc/systemd/system/edge-route-monitor.timer" && ok "回程监测: --monitor-geoip 0 → disable-geoip；随机延迟 1800s" || bad "回程监测隐私选项"
+grep -q -- '-g en --table' "$TA/usr/local/sbin/edge-route-monitor.sh" && ! grep -q 'RandomizedDelaySec' "$TA/etc/systemd/system/edge-route-monitor.timer" && ok "回程监测默认（GEOIP=1、无随机延迟）与旧版一致" || bad "回程监测默认变了"
+grep -qx 'vm.swappiness=10' "$TB/etc/sysctl.d/99-edge-swap.conf" && grep -qx 'SystemMaxUse=50M' "$TB/etc/systemd/journald.conf.d/50-edge.conf" && ok "SWAP_MB / JOURNAL_MAX 渲染" || bad "SWAP_MB / JOURNAL_MAX 渲染"
+[ ! -e "$T/r1/etc/sysctl.d/99-edge-swap.conf" ] && [ ! -e "$T/r1/etc/systemd/journald.conf.d/50-edge.conf" ] && ok "默认: 无 swap / journald 文件" || bad "默认渲染出现 swap/journald 文件"
+for u in xray.service sb-reality.service xray-salamander.service; do grep -qx 'OOMScoreAdjust=-500' "templates/$u.tpl" && ok "$u: OOMScoreAdjust=-500" || bad "$u 缺 OOMScoreAdjust"; done
+for v in REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh || bad "$v 未持久化"; done; ok "审计修复新变量都在 STATE_VARS"
+for t in apply-host-tune tidy-backups; do bash -n "tools/$t.sh" && "tools/$t.sh" --help >/dev/null 2>&1 && ok "tools/$t.sh 语法 + --help" || bad "tools/$t.sh"; done
+D="$T/tidy"; mkdir -p "$D/edge"; for h in 01 02 03 04; do mkdir "$D/edge-backup-routemon-20261030-${h}0000"; touch -d "2026-10-30 $h:00" "$D/edge-backup-routemon-20261030-${h}0000"; done
+mkdir "$D/edge-backup-audit-20261001-000000"; touch -d "2026-10-01" "$D/edge-backup-audit-20261001-000000"; for i in 1 2 3 4 5; do echo x > "$D/edge/kit-prev-$i.tgz"; chmod 644 "$D/edge/kit-prev-$i.tgz"; touch -d "2026-10-2$i" "$D/edge/kit-prev-$i.tgz"; done
+TIDY_ROOT="$D" TIDY_EDGE_DIR="$D/edge" tools/tidy-backups.sh --check >/dev/null 2>&1 && [ "$(ls -d "$D"/edge-backup-* | wc -l)" = 5 ] && ok "tidy-backups --check 不删除" || bad "tidy-backups --check 改动了文件"
+TIDY_ROOT="$D" TIDY_EDGE_DIR="$D/edge" tools/tidy-backups.sh --apply >/dev/null 2>&1
+[ ! -e "$D/edge-backup-routemon-20261030-010000" ] && [ -e "$D/edge-backup-routemon-20261030-040000" ] && [ -e "$D/edge-backup-audit-20261001-000000" ] && [ "$(ls "$D/edge" | wc -l)" = 3 ] && [ ! -e "$D/edge/kit-prev-1.tgz" ] && [ "$(stat -c %a "$D/edge/kit-prev-5.tgz")" = 600 ] && ok "tidy-backups: 每类留最新 3 份、audit 永远保留、权限收紧 600" || bad "tidy-backups 行为"
 
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }

@@ -15,6 +15,7 @@ Restart=on-failure
 RestartPreventExitStatus=23
 LimitNPROC=10000
 LimitNOFILE=1000000
+OOMScoreAdjust=-500
 RuntimeDirectory=xray
 RuntimeDirectoryMode=0755
 

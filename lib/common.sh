@@ -21,7 +21,7 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST"
+STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES"
 SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD"
 
 load_state() {
@@ -87,7 +87,7 @@ pick_random_ssh_port() {
 
 # ---------- 模板渲染 ----------
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
-TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP"
+TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX"
 render_tpl() { # template-file ; reads variables from environment
   local f="$1" c v val
   [ -r "$f" ] || die "模板不存在: $f"
@@ -118,7 +118,7 @@ google_domains_json() { # $1 = xray|plain
 
 # 三个互相独立、默认全部关闭的可选项（不用 Rithmic / 不在意长连接的部署什么都不用开，渲染与原来逐字节一致）：
 #   STREAM_TUNE=1（--stream-tune）通用长连接保活：Xray policy connIdle 300s→1800s、direct 出站 TCP keepalive 30s/15s；
-#                 sing-box 入站与 direct 出站 TCP keepalive 30s/15s。与任何具体服务/线路无关。需要重启 xray + sb-reality。
+#                 sing-box 入站 TCP keepalive 60s/15s（跨境段，空闲 60s 才探测，降低周期性空包特征）、direct 出站 30s/15s。与任何具体服务/线路无关。需要重启 xray + sb-reality。
 #   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-edge-tcp.conf：slow_start_after_idle=0、mtu_probing、keepalive、
 #                 notsent_lowat、16MB rmem/wmem 上限）。只需 sysctl -p；关闭时删文件并恢复启用前的值。
 #   RITHMIC_PIN=1（--rithmic-pin）Rithmic/ATAS 专用：两核把 config/direct-pin-domains.txt + direct-pin-cidrs.txt 钉死 direct，
@@ -246,7 +246,7 @@ render_reality_config() { # -> stdout ; 需要 REALITY_UUID REALITY_PRIVATE_KEY 
         users:[{uuid:$uuid, flow:"xtls-rprx-vision"}],
         tls:{enabled:true, server_name:$dest,
              reality:{enabled:true, handshake:{server:$dest, server_port:443}, private_key:$pk, short_id:[$sid]}}}
-        + (if $stune == "1" then {tcp_keep_alive:"30s", tcp_keep_alive_interval:"15s"} else {} end)],
+        + (if $stune == "1" then {tcp_keep_alive:"60s", tcp_keep_alive_interval:"15s"} else {} end)],
       outbounds: ([
         ({type:"direct", tag:"direct"} + (if $stune == "1" then {tcp_keep_alive:"30s", tcp_keep_alive_interval:"15s"} else {} end)),
         {type:"socks", tag:"warp-official", server:"127.0.0.1", server_port:$warp, version:"5"}]
@@ -356,11 +356,11 @@ render_all() {
     render_tpl "$TPL_DIR/xray-salamander.service.tpl" > "$out/etc/systemd/system/xray-salamander.service"
   fi
   if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
-    MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" render_tpl "$TPL_DIR/edge-route-monitor.sh.tpl" > "$out/usr/local/sbin/edge-route-monitor.sh"
-    render_tpl "$TPL_DIR/edge-route-monitor.service.tpl" > "$out/etc/systemd/system/edge-route-monitor.service"
-    render_tpl "$TPL_DIR/edge-route-monitor.timer.tpl"   > "$out/etc/systemd/system/edge-route-monitor.timer"
+    render_route_monitor "$out/usr/local/sbin/edge-route-monitor.sh" "$out/etc/systemd/system"
     chmod 700 "$out/usr/local/sbin/edge-route-monitor.sh"
   fi
+  if [ "${SWAP_MB:-0}" != 0 ]; then render_tpl "$TPL_DIR/sysctl-99-edge-swap.conf.tpl" > "$out/etc/sysctl.d/99-edge-swap.conf"; fi
+  if [ -n "${JOURNAL_MAX:-}" ]; then mkdir -p "$out/etc/systemd/journald.conf.d"; render_tpl "$TPL_DIR/journald-edge.conf.tpl" > "$out/etc/systemd/journald.conf.d/50-edge.conf"; fi
   mkdir -p "$out/etc/modules-load.d"; render_tpl "$TPL_DIR/modules-load-edge.conf.tpl" > "$out/etc/modules-load.d/edge-conntrack.conf"
   render_tpl "$TPL_DIR/sshd-20-edge-hardening.conf.tpl" > "$out/etc/ssh/sshd_config.d/20-edge-hardening.conf"
   if [ "${KEY_ONLY:-0}" = 1 ]; then render_tpl "$TPL_DIR/sshd-05-key-only.conf.tpl" > "$out/etc/ssh/sshd_config.d/05-key-only.conf"; fi
@@ -388,6 +388,23 @@ render_all() {
     cp "$TPL_DIR/edge-sub-server.py"              "$out/usr/local/lib/edge-sub/server.py"
   fi
   chmod 700 "$out/root/edge/"*.sh "$out/usr/local/sbin/warp-watchdog.sh" "$out/usr/local/sbin/edge-cert-check.sh"
+}
+
+# ---------- 回程监测渲染（render_all 与 tools/route-monitor.sh 共用）----------
+render_route_monitor() { # $1 = 脚本输出路径  $2 = unit 输出目录
+  local geo="-g en"; [ "${MONITOR_GEOIP:-1}" = 0 ] && geo="-d disable-geoip"
+  local rd=""; [ "${MONITOR_RANDOM_DELAY:-0}" != 0 ] && rd="RandomizedDelaySec=$MONITOR_RANDOM_DELAY"
+  MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" MONITOR_NT_GEO="$geo" render_tpl "$TPL_DIR/edge-route-monitor.sh.tpl" > "$1"
+  render_tpl "$TPL_DIR/edge-route-monitor.service.tpl" > "$2/edge-route-monitor.service"
+  MONITOR_RANDOM_DELAY_LINE="$rd" render_tpl "$TPL_DIR/edge-route-monitor.timer.tpl" > "$2/edge-route-monitor.timer"
+}
+
+# ---------- 证书续期 cron：CERT_RENEW_AT（北京时间 HH:MM）→ 服务器本地时区的 cron 行（每天一次）----------
+cert_renew_cron_line() { # $1 = EDGE_DIR
+  local hh=${CERT_RENEW_AT%:*} mm=${CERT_RENEW_AT#*:} lh lm
+  # 用 date 把「今天北京时间 HH:MM」换算成服务器本地时间（服务器多为 UTC；两地都无夏令时问题时结果每天相同）
+  read -r lh lm < <(date -d "TZ=\"Asia/Shanghai\" $(TZ=Asia/Shanghai date +%F) $hh:$mm" +'%-H %-M')
+  echo "$lm $lh * * * $1/renew-cert.sh >> /var/log/acme-renew.log 2>&1"
 }
 
 # ---------- 参数解析与默认值（deploy / verify / gen-clients 共用）----------
@@ -425,7 +442,18 @@ resolve_params() { # 在 load_state 之后调用
   : "${SPEEDTEST_SERVICE:=tracewing}" # 测速端 systemd 服务名（--open 只 start 不 enable；--close disable --now）
   : "${CLIENT_AUTO_GROUP:=1}"       # 1 = OpenClash yaml 多出 fallback 自动切换组（HOP → HY2 → REALITY），放在 PROXY 首位
   : "${CLIENT_HEALTH_URL:=https://cp.cloudflare.com/generate_204}"  # 自动切换组健康检查 URL（别用 Google：GOOGLE_VIA_WARP=1 时测的是 WARP 而不是节点）
+  : "${CLASH_REALITY_NAME:=}"       # plain 布局下 yaml 里 REALITY 节点名（空 = VLESS-REALITY-EDGE）；PQ 节点 = <此名>-PQ
+  : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO=HOP→HY2→REALITY）| plain（无前缀、AUTO 组含全部节点、PQ 节点名 -PQ；json/链接不变）
   : "${REALITY_PQ_TEST:=0}"         # 1 = OpenClash yaml 另加一个 REALITY 测试节点（X25519MLKEM768 混合密钥交换），原节点不变
+  : "${REALITY_CLIENT_PQ:=0}"       # 1 = OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（ClientHello 与真 Chrome 一致）；json/链接不变
+  : "${CLIENT_HEALTH_INTERVAL:=300}" # 自动切换组健康检查间隔(秒)；更短 = 更快发现节点被 QoS/阻断（推荐 120）
+  : "${CLIENT_HEALTH_TIMEOUT:=3000}" # 自动切换组单次检查超时(ms)；更短 = 严重劣化的节点也会被判失败（推荐 1500，需 > 正常 RTT×3）
+  : "${CERT_RENEW_AT:=04:07}"       # 证书续期 cron 时刻（北京时间 HH:MM，每天一次；续期到期时会短暂停 REALITY，放在凌晨低峰）
+  : "${MONITOR_GEOIP:=1}"           # 回程监测 nexttrace 是否查 GeoIP（1 = 走 nexttrace 在线 API；0 = -d disable-geoip，不把跳点/目标发给第三方）
+  : "${MONITOR_RANDOM_DELAY:=0}"    # 回程监测 timer RandomizedDelaySec（秒）；0 = 准点（推荐 1800，避免固定时刻的可识别行为）
+  : "${SWAP_MB:=0}"                 # >0 = 建 /swapfile-edge（MB）+ vm.swappiness=10 防 OOM；0 = 不动
+  : "${JOURNAL_MAX:=}"              # 非空(如 50M) = journald SystemMaxUse/RuntimeMaxUse 上限；空 = 不动
+  : "${LEAN_SERVICES:=0}"           # 1 = 停用 VPS 用不到的 multipathd/apport（省内存；无多路径设备时才停）
   if [ -z "${SERVER_IP:-}" ]; then SERVER_IP=$(detect_server_ip) || die "无法自动探测公网 IP，请用 --server-ip 指定"; fi
   : "${DOMAIN:=${SERVER_IP//./-}.sslip.io}"
   : "${ACME_EMAIL:=admin@$DOMAIN}"
@@ -464,6 +492,17 @@ resolve_params() { # 在 load_state 之后调用
   fi
   case "$CLIENT_AUTO_GROUP" in 0|1) ;; *) die "CLIENT_AUTO_GROUP 只能 0|1";; esac
   case "$REALITY_PQ_TEST" in 0|1) ;; *) die "REALITY_PQ_TEST 只能 0|1";; esac
+  case "$CLASH_LAYOUT" in classic|plain) ;; *) die "CLASH_LAYOUT 只能 classic|plain";; esac
+  [[ -z "$CLASH_REALITY_NAME" || "$CLASH_REALITY_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "CLASH_REALITY_NAME 只允许字母数字 . _ -"
+  case "$REALITY_CLIENT_PQ" in 0|1) ;; *) die "REALITY_CLIENT_PQ 只能 0|1";; esac
+  [[ "$CLIENT_HEALTH_INTERVAL" =~ ^[0-9]+$ ]] && [ "$CLIENT_HEALTH_INTERVAL" -ge 30 ] && [ "$CLIENT_HEALTH_INTERVAL" -le 3600 ] || die "CLIENT_HEALTH_INTERVAL 应为 30-3600 秒"
+  [[ "$CLIENT_HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] && [ "$CLIENT_HEALTH_TIMEOUT" -ge 500 ] && [ "$CLIENT_HEALTH_TIMEOUT" -le 10000 ] || die "CLIENT_HEALTH_TIMEOUT 应为 500-10000 毫秒"
+  [[ "$CERT_RENEW_AT" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "CERT_RENEW_AT 格式应为 HH:MM（北京时间）"
+  case "$MONITOR_GEOIP" in 0|1) ;; *) die "MONITOR_GEOIP 只能 0|1";; esac
+  [[ "$MONITOR_RANDOM_DELAY" =~ ^[0-9]+$ ]] && [ "$MONITOR_RANDOM_DELAY" -le 7200 ] || die "MONITOR_RANDOM_DELAY 应为 0-7200 秒"
+  [[ "$SWAP_MB" =~ ^[0-9]+$ ]] && [ "$SWAP_MB" -le 8192 ] || die "SWAP_MB 应为 0-8192"
+  [[ -z "$JOURNAL_MAX" || "$JOURNAL_MAX" =~ ^[0-9]+[KMG]$ ]] || die "JOURNAL_MAX 格式如 50M"
+  case "$LEAN_SERVICES" in 0|1) ;; *) die "LEAN_SERVICES 只能 0|1";; esac
   [[ "$CLIENT_HEALTH_URL" =~ ^https?://[A-Za-z0-9._:/?=-]+$ ]] || die "CLIENT_HEALTH_URL 非法: $CLIENT_HEALTH_URL"
   if [ -n "$HOP_RANGE" ]; then
     for xp in $(echo "${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do
@@ -586,4 +625,67 @@ nexttrace_install() {
   t=$(mktemp); curl -fsSL --retry 3 -o "$t" "$url" || { rm -f "$t"; die "下载 nexttrace 失败"; }
   [ "$(sha256sum "$t" | cut -d' ' -f1)" = "$want" ] || { rm -f "$t"; die "nexttrace sha256 不匹配（未安装）"; }
   install -m 755 "$t" /usr/local/bin/nexttrace; rm -f "$t"
+}
+
+# ---------- 主机精简 / 稳定性（SWAP_MB / JOURNAL_MAX / LEAN_SERVICES / OOMScoreAdjust）----------
+# deploy-edge.sh 与 tools/apply-host-tune.sh 共用。全部幂等；变量为默认值时什么都不做（不会撤销用户自己建的 swap 等）。
+EDGE_SWAPFILE=/swapfile-edge
+swap_apply() { # $1 = 渲染树根
+  if [ "${SWAP_MB:-0}" != 0 ]; then
+    local cur=0; [ -e "$EDGE_SWAPFILE" ] && cur=$(( $(stat -c %s "$EDGE_SWAPFILE") / 1048576 ))
+    if [ "$cur" != "$SWAP_MB" ]; then
+      swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" && swapoff "$EDGE_SWAPFILE"
+      rm -f "$EDGE_SWAPFILE"
+      local avail; avail=$(df -Pm / | awk 'NR==2{print $4}')
+      [ "$avail" -gt $((SWAP_MB + 2048)) ] || { warn "  磁盘剩余 ${avail}MB 不足，未创建 swap"; return 0; }
+      fallocate -l "${SWAP_MB}M" "$EDGE_SWAPFILE" 2>/dev/null || dd if=/dev/zero of="$EDGE_SWAPFILE" bs=1M count="$SWAP_MB" status=none
+      chmod 600 "$EDGE_SWAPFILE"; mkswap "$EDGE_SWAPFILE" >/dev/null
+    fi
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" || swapon "$EDGE_SWAPFILE" || warn "  swapon 失败（容器/特殊文件系统？）"
+    grep -qE "^${EDGE_SWAPFILE}[[:space:]]" /etc/fstab || echo "$EDGE_SWAPFILE none swap sw 0 0" >> /etc/fstab
+    install -m 644 "$1/etc/sysctl.d/99-edge-swap.conf" /etc/sysctl.d/99-edge-swap.conf
+    sysctl -p /etc/sysctl.d/99-edge-swap.conf >/dev/null 2>&1 || true
+  elif [ -e "$EDGE_SWAPFILE" ] || [ -e /etc/sysctl.d/99-edge-swap.conf ]; then   # 只撤销本工具包建的 swap
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" && swapoff "$EDGE_SWAPFILE"
+    sed -i "\#^${EDGE_SWAPFILE}[[:space:]]#d" /etc/fstab; rm -f "$EDGE_SWAPFILE" /etc/sysctl.d/99-edge-swap.conf
+    sysctl -w vm.swappiness=60 >/dev/null 2>&1; sysctl --system >/dev/null 2>&1 || true
+  fi
+}
+journald_apply() { # $1 = 渲染树根；内容变化时才重启 journald 并按上限清理
+  local dst=/etc/systemd/journald.conf.d/50-edge.conf
+  if [ -n "${JOURNAL_MAX:-}" ]; then
+    mkdir -p /etc/systemd/journald.conf.d
+    cmp -s "$1$dst" "$dst" && return 0
+    install -m 644 "$1$dst" "$dst"
+  else
+    [ -e "$dst" ] || return 0; rm -f "$dst"
+  fi
+  systemctl restart systemd-journald
+  [ -n "${JOURNAL_MAX:-}" ] && journalctl --vacuum-size="$JOURNAL_MAX" >/dev/null 2>&1 || true
+}
+LEAN_UNITS="multipathd.service multipathd.socket apport.service"
+lean_apply() { # LEAN_SERVICES=1：停用 VPS 用不到的服务（有多路径设备时保留 multipathd）；=0 且曾由本工具停用 → 恢复
+  local mark="$EDGE_DIR/lean-services.disabled" u
+  if [ "${LEAN_SERVICES:-0}" = 1 ]; then
+    : > "$mark.tmp"
+    for u in $LEAN_UNITS; do
+      systemctl cat "$u" >/dev/null 2>&1 || continue
+      case "$u" in multipathd*) command -v multipath >/dev/null 2>&1 && [ -n "$(multipath -ll 2>/dev/null)" ] && { warn "  检测到多路径设备，保留 $u"; continue; };; esac
+      if systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null; then
+        systemctl disable --now "$u" >/dev/null 2>&1 && echo "$u" >> "$mark.tmp"
+      fi
+    done
+    cat "$mark.tmp" >> "$mark" 2>/dev/null; rm -f "$mark.tmp"; sort -u -o "$mark" "$mark"; chmod 600 "$mark"
+  elif [ -s "$mark" ]; then
+    while read -r u; do systemctl enable --now "$u" >/dev/null 2>&1 || warn "  无法恢复 $u"; done < "$mark"
+    rm -f "$mark"
+  fi
+}
+oom_live_apply() { # 已在运行的 xray / sb-reality 进程立即套用 unit 里的 OOMScoreAdjust（unit 改动本身要下次启动才生效；这里不重启）
+  local s pid want
+  for s in xray sb-reality xray-salamander; do
+    pid=$(systemctl show "$s" -p MainPID --value 2>/dev/null); [ -n "$pid" ] && [ "$pid" != 0 ] || continue
+    want=$(systemctl show "$s" -p OOMScoreAdjust --value 2>/dev/null); [ -n "$want" ] || continue
+    echo "$want" > "/proc/$pid/oom_score_adj" 2>/dev/null || warn "  无法设置 $s oom_score_adj"
+  done
 }

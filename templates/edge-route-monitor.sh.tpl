@@ -18,9 +18,9 @@ for t in $TARGETS; do
   {
     echo "===== $ts CST  target=$t"
     echo "----- nexttrace (table, 3 probes/hop)"
-    timeout 240 "$NT" -4 -C -g en --table -q 3 "$t" 2>&1 | tee "$DIR/.last-trace"
+    timeout 240 "$NT" -4 -C @@MONITOR_NT_GEO@@ --table -q 3 "$t" 2>&1 | tee "$DIR/.last-trace"
     echo "----- nexttrace MTR report (20 probes/hop)"
-    timeout 400 "$NT" -4 -C -g en -r -q 20 "$t" 2>&1
+    timeout 400 "$NT" -4 -C @@MONITOR_NT_GEO@@ -r -q 20 "$t" 2>&1
     echo "----- ping -c 60 -i 0.5"
     timeout 60 ping -4 -n -c 60 -i 0.5 -q "$t" 2>&1 | tee "$DIR/.last-ping"
     echo

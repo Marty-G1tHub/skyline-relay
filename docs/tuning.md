@@ -83,9 +83,22 @@
   - 它在 `reality-opts` 里设 `support-x25519mlkem768: true`。mihomo 默认会为兼容老服务端去掉 MLKEM，这个开关让它保留 X25519MLKEM768 混合密钥交换。
   - 它只进 `PROXY` 手选，不进 AUTO、json 或分享链接。原 REALITY 节点不变。
   - 开之前要先在服务端实测握手：ClientHello 带 0x11ec，认证通过，并且服务端无 "invalid connection" 日志。
+- `CLASH_LAYOUT`（默认 `classic`，即上面的行为）。设为 `plain` 时只改 OpenClash/mihomo yaml：
+  - 节点名去掉 `<Provider>-` 前缀；REALITY 节点名取 `CLASH_REALITY_NAME`（空 = `VLESS-REALITY-EDGE`）；PQ 节点名 = `<REALITY 名>-PQ`。
+  - 组名为 `AUTO`，成员按「抗封 + 低延迟」排序：HOP → PQ → HY2 → REALITY（PQ 需 `REALITY_PQ_TEST=1`）；PROXY 手选顺序不变。
+  - `PROXY` = AUTO、HY2、HOP、REALITY、PQ、DIRECT。凭据、端口、规则与 classic 逐行一致；json、分享链接逐字节不变。
 - 改 state 后：`gen-clients.sh --provider <名>` 重新生成，客户端重新导入 yaml。
 
 ## 校验
 
 - `verify-edge.sh` 的"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
 - `scripts/test-local.sh`：默认渲染与基线逐字节一致；全选项 dry-run 的渲染内容；11 个非法参数用例；冷备 nft 只多一条规则；客户端默认无 up/down、跳跃间隔与冷备文件，AUTO 组成员/顺序/健康检查、`CLIENT_AUTO_GROUP=0` 与旧输出一致、PQ 测试节点隔离，测速端口不进 nft 与端口冲突校验，并用 mihomo -t / sing-box check 校验。
+
+## 5e. 首次审计修复项（2026-10）
+- `REALITY_CLIENT_PQ=1`：主 REALITY 节点带 `support-x25519mlkem768: true`，ClientHello 的密钥交换与真实 Chrome 一致（mihomo 默认剥掉 MLKEM）。开了以后原 `-PQ` / `-PQ-TEST` 节点与主节点功能相同，可考虑只留一个。
+- `CLIENT_HEALTH_INTERVAL/TIMEOUT`：fallback 只在探测失败时切换；周期 120s、超时 1500ms 可把「半死」（极慢）节点也判为不可用。注意太小会增加探测流量。
+- `CERT_RENEW_AT`（北京时间，默认 04:07）：续期 cron 每天一次，避开晚高峰。
+- `MONITOR_GEOIP=0` / `MONITOR_RANDOM_DELAY`：监测不调用第三方 GeoIP、时刻随机化。
+- `SWAP_MB` / `JOURNAL_MAX` / `LEAN_SERVICES` / `OOMScoreAdjust`：见 AGENTS.md「审计修复项」，`tools/apply-host-tune.sh` 应用。
+- sing-box 入站 keepalive（`STREAM_TUNE=1` 时）30s → 60s；Xray `connIdle 1800` 不变。
+- 评估后**不改**：`rmem_default`（warp-svc 与 xray 的 UDP socket 依赖它，且只是上限不是预分配）、fq `flow_limit`、Xray `IPOnDemand`、sniff 超时（改了可能让 AI 流量走直连而非 WARP）。

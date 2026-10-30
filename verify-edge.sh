@@ -96,6 +96,8 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
   if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-edge-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
   [ -d /etc/apt/apt.conf.d ] && { [ -e /etc/apt/apt.conf.d/52edge-unattended ] && AUTO_UPDATES=1 || AUTO_UPDATES=0; }
   if [ -z "${FQ_FLOW_LIMIT:-}" ] && [ -r /usr/local/sbin/edge-fq-tune.sh ]; then FQ_FLOW_LIMIT=$(sed -nE 's/^LIMIT=([0-9]+).*/\1/p' /usr/local/sbin/edge-fq-tune.sh | head -1); fi
+  if [ -z "${JOURNAL_MAX:-}" ] && [ -r /etc/systemd/journald.conf.d/50-edge.conf ]; then JOURNAL_MAX=$(sed -nE 's/^SystemMaxUse=(.*)/\1/p' /etc/systemd/journald.conf.d/50-edge.conf); fi
+  if [ -z "${SWAP_MB:-}" ] && [ -e /swapfile-edge ]; then SWAP_MB=$(( $(stat -c %s /swapfile-edge) / 1048576 )); fi
   SJ=/usr/local/etc/xray/salamander.json
   if [ -z "${SALAMANDER_PORT:-}" ] && [ -r "$SJ" ]; then
     SALAMANDER_PORT=$(jq -r '.inbounds[0].port' "$SJ"); SALAMANDER_PASSWORD=$(jq -r '.inbounds[0].streamSettings.finalmask.udp[0].settings.password' "$SJ")
@@ -104,6 +106,8 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
   if [ -z "${ROUTE_MONITOR:-}" ] && [ -r /usr/local/sbin/edge-route-monitor.sh ]; then
     ROUTE_MONITOR=1; MONITOR_TARGETS=$(sed -nE 's/^TARGETS="([^"]*)".*/\1/p' /usr/local/sbin/edge-route-monitor.sh | tr ' ' ','); MONITOR_KEEP_DAYS=$(sed -nE 's/^KEEP=([0-9]+).*/\1/p' /usr/local/sbin/edge-route-monitor.sh)
     MONITOR_CALENDAR=$(sed -nE 's/^OnCalendar=(.*)/\1/p' /etc/systemd/system/edge-route-monitor.timer 2>/dev/null)
+    grep -q -- '-d disable-geoip' /usr/local/sbin/edge-route-monitor.sh && MONITOR_GEOIP=0
+    MONITOR_RANDOM_DELAY=$(sed -nE 's/^RandomizedDelaySec=([0-9]+).*/\1/p' /etc/systemd/system/edge-route-monitor.timer 2>/dev/null); : "${MONITOR_RANDOM_DELAY:=0}"
   fi
 fi
 resolve_params
@@ -202,6 +206,8 @@ if [ -s "$CD/fullchain.pem" ]; then
 else bad "证书不存在: $CD/fullchain.pem"; fi
 if [ $SKIP_CERT = 0 ]; then
   chk "续期 cron 存在" bash -c "crontab -l | grep -q renew-cert.sh"
+  CRON_WANT="$(cert_renew_cron_line "$EDGE_DIR")"
+  [ "$(crontab -l 2>/dev/null | grep -F renew-cert.sh)" = "$CRON_WANT" ] && ok "续期 cron 每天一次: 北京时间 $CERT_RENEW_AT（服务器本地 $(echo "$CRON_WANT" | awk '{printf "%02d:%02d", $2, $1}')）" || wrn "续期 cron 与 CERT_RENEW_AT=$CERT_RENEW_AT 不一致（tools/apply-host-tune.sh --apply 修正）"
   [ -x /root/.acme.sh/acme.sh ] && ok "acme.sh 已安装" || bad "acme.sh 缺失"
   chk "证书告警检查脚本存在" test -x /usr/local/sbin/edge-cert-check.sh
 fi
@@ -277,7 +283,7 @@ if [ "$REALITY_ENABLE" = 1 ]; then
     chk "REALITY: Google 全家未走 WARP (GOOGLE_VIA_WARP=0)" bash -c "! jq -e '[.route.rules[]|select(has(\"domain_suffix\"))|.domain_suffix[]]|index(\"googleapis.com\")' $SB"
   fi
   if [ "$STREAM_TUNE" = 1 ]; then
-    chk "REALITY 长连接调优: 入站/direct keepalive 30s" bash -c "jq -e '.inbounds[0].tcp_keep_alive==\"30s\" and ([.outbounds[]|select(.tag==\"direct\")|.tcp_keep_alive]==[\"30s\"])' $SB"
+    chk "REALITY 长连接调优: 入站 keepalive 60s / direct 30s" bash -c "jq -e '.inbounds[0].tcp_keep_alive==\"60s\" and ([.outbounds[]|select(.tag==\"direct\")|.tcp_keep_alive]==[\"30s\"])' $SB"
   fi
   if [ "$RITHMIC_PIN" = 1 ]; then
     chk "REALITY: Rithmic/ATAS 钉死 direct 在 WARP 规则前 (RITHMIC_PIN=1)" bash -c "jq -e '([.route.rules|to_entries[]|select(.value.outbound==\"direct\" and ((.value.domain_suffix // [])|index(\"rithmic.com\")))|.key]|first) < ([.route.rules|to_entries[]|select(.value.outbound==\"warp-official\")|.key]|first)' $SB"
@@ -413,6 +419,30 @@ fi
 if [ -n "${REALITY_DEST_BACKUP:-}" ]; then
   r=$(curl -sS -o /dev/null --max-time 10 --tlsv1.3 --http2 -w '%{http_version} %{ssl_verify_result}' "https://$REALITY_DEST_BACKUP/" 2>/dev/null || true)
   [ "$r" = "2 0" ] && ok "REALITY 备用目标 $REALITY_DEST_BACKUP: TLS1.3 + h2 可用（未启用；tools/switch-reality-dest.sh --check 做完整检查）" || wrn "REALITY 备用目标 $REALITY_DEST_BACKUP 当前不满足 TLS1.3+h2（'$r'），换一个备用"
+fi
+
+# ---------- 主机稳定性 / 精简（SWAP_MB / JOURNAL_MAX / LEAN_SERVICES / OOMScoreAdjust）----------
+for s in xray sb-reality; do
+  pid=$(systemctl show "$s" -p MainPID --value 2>/dev/null); [ -n "$pid" ] && [ "$pid" != 0 ] || continue
+  want=$(systemctl show "$s" -p OOMScoreAdjust --value 2>/dev/null)
+  [ "$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)" = "$want" ] && ok "$s oom_score_adj=$want（与 unit 一致）" || wrn "$s 运行中进程 oom_score_adj 与 unit($want) 不一致（tools/apply-host-tune.sh --apply）"
+done
+if [ "${SWAP_MB:-0}" != 0 ]; then
+  chk "swap: /swapfile-edge 已启用 (SWAP_MB=$SWAP_MB)" bash -c "swapon --show=NAME --noheadings | grep -qx /swapfile-edge"
+  chk "swap: 写入 /etc/fstab（重启后仍生效）" grep -qE '^/swapfile-edge[[:space:]]' /etc/fstab
+  [ "$(sysctl -n vm.swappiness)" = 10 ] && ok "vm.swappiness=10" || bad "vm.swappiness 不是 10"
+fi
+if [ -n "${JOURNAL_MAX:-}" ]; then
+  chk "journald 上限 $JOURNAL_MAX 已生效" bash -c "systemd-analyze cat-config systemd/journald.conf 2>/dev/null | grep -q '^SystemMaxUse=$JOURNAL_MAX'"
+fi
+if [ "${LEAN_SERVICES:-0}" = 1 ]; then
+  for u in multipathd.service apport.service; do
+    systemctl cat "$u" >/dev/null 2>&1 || continue
+    if systemctl is-active --quiet "$u"; then
+      [ "$u" = multipathd.service ] && command -v multipath >/dev/null 2>&1 && [ -n "$(multipath -ll 2>/dev/null)" ] && { ok "$u 保留（有多路径设备）"; continue; }
+      wrn "LEAN_SERVICES=1 但 $u 仍在运行"
+    else ok "$u 已停用 (LEAN_SERVICES=1)"; fi
+  done
 fi
 
 # ---------- 陈旧备份副本 ----------

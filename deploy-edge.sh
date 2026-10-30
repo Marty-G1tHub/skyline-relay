@@ -72,6 +72,14 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
   --monitor-targets L     监测目标，逗号分隔（稳定的运营商骨干/DNS IP，不要用家宽 IP）
   --monitor-calendar C    systemd OnCalendar（默认 "*-*-* 21:00:00 Asia/Shanghai"）   --no-route-monitor  关闭
   --cert-alert-days N     证书剩余天数低于 N 时 edge-cert-check 告警（默认 14）
+  --cert-renew-at HH:MM   证书续期 cron 时刻（北京时间，每天一次；默认 04:07）。CERT_RENEW_AT
+  --reality-client-pq     OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（与真 Chrome 一致）。REALITY_CLIENT_PQ
+  --client-health S,MS    自动切换组健康检查间隔(秒),超时(毫秒)（默认 300,3000；推荐 120,1500）。CLIENT_HEALTH_INTERVAL/TIMEOUT
+  --monitor-geoip 0|1     回程监测是否查在线 GeoIP（默认 1；0 = 不把跳点/目标发给第三方）。MONITOR_GEOIP
+  --monitor-random-delay S  回程监测随机延迟秒数（默认 0；推荐 1800）。MONITOR_RANDOM_DELAY
+  --swap-mb N             建 N MB swap 文件 + swappiness=10（默认 0 = 不动；1GB 内存的机器推荐 512）。SWAP_MB
+  --journal-max SIZE      journald 日志上限（如 50M；默认不动）。JOURNAL_MAX
+  --lean-services / --no-lean-services  停用 / 恢复 multipathd、apport（VPS 用不到；省内存）。LEAN_SERVICES
   --skip-cert             不申请 Let's Encrypt，改用自签名证书（容器/测试/无公网场景）
   --skip-warp             不安装 WARP（AI TCP 规则仍指向 127.0.0.1:40000 → fail-closed，AI 站点将不可达）
   --skip-ssh              不改 sshd（不动 SSH 端口；nftables 仍放行 --ssh-port）
@@ -140,6 +148,15 @@ while [ $# -gt 0 ]; do
     --key-only) KEY_ONLY=1; shift;;
     --no-key-only) KEY_ONLY=0; KEY_ONLY_OFF=1; shift;;
     --cert-alert-days) CERT_ALERT_DAYS="$2"; shift 2;;
+    --cert-renew-at) CERT_RENEW_AT="$2"; shift 2;;
+    --reality-client-pq) REALITY_CLIENT_PQ=1; shift;;
+    --client-health) CLIENT_HEALTH_INTERVAL="${2%,*}"; CLIENT_HEALTH_TIMEOUT="${2#*,}"; shift 2;;
+    --monitor-geoip) MONITOR_GEOIP="$2"; shift 2;;
+    --monitor-random-delay) MONITOR_RANDOM_DELAY="$2"; shift 2;;
+    --swap-mb) SWAP_MB="$2"; shift 2;;
+    --journal-max) JOURNAL_MAX="$2"; shift 2;;
+    --lean-services) LEAN_SERVICES=1; shift;;
+    --no-lean-services) LEAN_SERVICES=0; shift;;
     --skip-cert) SKIP_CERT=1; shift;;
     --skip-warp) SKIP_WARP=1; shift;;
     --skip-ssh) SKIP_SSH=1; shift;;
@@ -288,6 +305,8 @@ install_file "$R/etc/modules-load.d/edge-conntrack.conf" /etc/modules-load.d/edg
 modprobe nf_conntrack >/dev/null 2>&1 || true
 install_file "$R/etc/sysctl.d/99-edge-net.conf" /etc/sysctl.d/99-edge-net.conf 644 || true
 sysctl -p /etc/sysctl.d/99-edge-net.conf >/dev/null 2>&1 || warn "  部分网络 sysctl 未能立即生效（容器内常见；真机应全部生效）"
+# 主机稳定性/精简（默认全关）：SWAP_MB / JOURNAL_MAX / LEAN_SERVICES
+swap_apply "$R"; journald_apply "$R"; lean_apply
 if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-edge-tcp.conf"; log "  TCP_TUNE=1: 99-edge-tcp.conf 已应用"
 else tcp_tune_remove; fi
 if [ "$FQ_FLOW_LIMIT" != 0 ]; then
@@ -536,7 +555,7 @@ fi
 chgrp xray "$CERT_DIR/key.pem"; chmod 640 "$CERT_DIR/key.pem"; chmod 755 /etc/xray /etc/xray/certs "$CERT_DIR"
 # 续期 cron（root crontab，幂等）
 if [ "$SKIP_CERT" = 0 ]; then
-  CRON_LINE="7 2,8,14,20 * * * $EDGE_DIR/renew-cert.sh >> /var/log/acme-renew.log 2>&1"
+  CRON_LINE="$(cert_renew_cron_line "$EDGE_DIR")"   # 每天一次，CERT_RENEW_AT（默认北京时间 04:07，低峰）
   ( crontab -l 2>/dev/null | grep -vF "renew-cert.sh" || true; echo "$CRON_LINE" ) | crontab -
 fi
 # 证书续期失败告警：每天检查一次，剩余 < $CERT_ALERT_DAYS 天 → journald err 级别 + /var/lib/edge/cert-check.status
@@ -668,6 +687,7 @@ if [ "${WITH_SUB:-0}" = 1 ]; then
 else
   if systemctl is-enabled edge-sub >/dev/null 2>&1; then warn "  订阅端点之前已启用但这次没带 --with-subscription；保持不变"; fi
 fi
+oom_live_apply   # 已在运行的 xray/sb-reality 立即套用 unit 里的 OOMScoreAdjust（不重启）
 save_state
 
 # ---------- 验证 ----------
@@ -681,7 +701,7 @@ log "云厂商安全组 / 面板防火墙务必放行: TCP $SSH_PORT, TCP 443${R
 # 自动生成客户端文件（OpenClash yaml / NetProxy sing-box json / hy2 分享链接 / base64；含密码，目录 700、文件 600，不要提交）
 install -d -m 700 "$EDGE_DIR/clients"
 if "$KIT_DIR/gen-clients.sh" --out "$EDGE_DIR/clients" --quiet >"$EDGE_DIR/clients.log" 2>&1; then
-  chmod 600 "$EDGE_DIR"/clients/* 2>/dev/null || true
+  chmod 600 "$EDGE_DIR"/clients/* "$EDGE_DIR/clients.log" 2>/dev/null || true
   log "客户端文件已生成: $EDGE_DIR/clients/ （$(ls "$EDGE_DIR/clients" | tr '\n' ' ')；REALITY 节点端口 $REALITY_PORT；含密码，权限 600）"
 else cat "$EDGE_DIR/clients.log" >&2; warn "gen-clients.sh 失败（见上）；可手动运行 $EDGE_DIR/gen-clients.sh --out $EDGE_DIR/clients"; rc=1; fi
 log "之后改了任何端口/选项，客户端必须重新导入新生成的订阅/配置（旧节点端口不会自动更新）"

@@ -14,6 +14,7 @@ ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box-reality/config.json
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1000000
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=multi-user.target

@@ -154,6 +154,13 @@ chk "sshd 监听 TCP $SSH_PORT" bash -c "ss -Hltn 'sport = :$SSH_PORT' | grep -q
 if [ $SSH_TRANSITION = 0 ]; then chk "旧 SSH 22 已关闭(无监听)" bash -c "! ss -Hltn 'sport = :22' | grep -q ."; else wrn "SSH 22 仍在过渡放行（确认新端口可登录后运行 deploy-edge.sh --close-ssh22）"; fi
 for xp in $(echo "${EXTRA_TCP_PORTS:-}" | tr ',' ' '); do chk "额外 TCP $xp 已在 nft inet edge 放行 (EXTRA_TCP_PORTS)" bash -c "nft list chain inet edge input | grep -q 'tcp dport $xp ct state new accept'"; done
 for xp in $(echo "${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do chk "额外 UDP $xp 已在 nft inet edge 放行 (EXTRA_UDP_PORTS)" bash -c "nft list chain inet edge input | grep -q 'udp dport $xp accept'"; done
+if [ -n "${SPEEDTEST_PORT:-}" ]; then   # 测速端（tools/speedtest-port.sh）：默认关闭，只允许临时窗口（运行时规则 + 定时自动关）
+  chk "测速端口 $SPEEDTEST_PORT 未写入 /etc/nftables.conf（默认关闭）" bash -c "! grep -qE 'dport $SPEEDTEST_PORT( |\$)' /etc/nftables.conf"
+  chk "测速服务 ${SPEEDTEST_SERVICE:-tracewing} 未设开机自启" bash -c "! systemctl is-enabled --quiet '${SPEEDTEST_SERVICE:-tracewing}' 2>/dev/null"
+  if nft list chain inet edge input 2>/dev/null | grep -q 'speedtest-window' || systemctl is-active --quiet "${SPEEDTEST_SERVICE:-tracewing}"; then
+    wrn "测速窗口开着（${SPEEDTEST_SERVICE:-tracewing} / 端口 $SPEEDTEST_PORT；到点自动关，立即关: tools/speedtest-port.sh --close）"
+  else ok "测速窗口关闭（${SPEEDTEST_SERVICE:-tracewing} 停止、端口 $SPEEDTEST_PORT 不放行）"; fi
+fi
 chk "nftables 表 inet edge 默认 drop" bash -c "nft list chain inet edge input | grep -q 'policy drop'"
 SSHD_T="$(sshd -T 2>/dev/null || true)"; export SSHD_T   # 先落变量再 grep：避免 pipefail + grep -q 提前退出造成 SIGPIPE 误报
 if [ -z "${KEY_ONLY:-}" ] && [ -e /etc/ssh/sshd_config.d/05-key-only.conf ]; then KEY_ONLY=1; fi   # 旧 state 没有该变量：按线上文件推断

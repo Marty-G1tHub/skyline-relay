@@ -301,7 +301,7 @@ nd=$(grep -cvE '^\s*(#|$)' config/direct-pin-domains.txt); nc=$(grep -cvE '^\s*(
 Y6="$T/cl6/openclash-rithmic.yaml"
 [ -f "$Y6" ] && [ "$(stat -c %a "$Y6")" = 600 ] && [ -f "$T/cl6/TestProv-Rithmic.yaml" ] && cmp -s "$Y6" "$T/cl6/TestProv-Rithmic.yaml" && [ "$(stat -c %a "$T/cl6/TestProv-Rithmic.yaml")" = 600 ] && ok "优化版 openclash-rithmic.yaml + 交付副本 <Provider>-Rithmic.yaml（600）" || bad "优化版文件缺失/权限"
 if command -v mihomo >/dev/null || [ -x /home/box/bin/mihomo ]; then grep -q 'mihomo -t 校验通过: openclash-rithmic.yaml' "$T/gc6" && ok "mihomo -t 校验通过（优化版）" || bad "优化版未经 mihomo -t 校验"; else skip "mihomo 未安装"; fi
-! grep -qi 'rithmic' <(grep -vE '^\s*#' "$Y6" | sed -n '/^proxy-groups:/,/^rules:/p') && [ "$(grep -c '^  - name:' <(sed -n '/^proxy-groups:/,/^rules:/p' "$Y6"))" = 1 ] && ok "优化版: 无单独 RITHMIC 分组（只有 PROXY）" || bad "优化版出现额外分组"
+! grep -qi 'rithmic' <(grep -vE '^\s*#' "$Y6" | sed -n '/^proxy-groups:/,/^rules:/p') && [ "$(grep '^  - name:' <(sed -n '/^proxy-groups:/,/^rules:/p' "$Y6") | grep -vc -- '-\?AUTO$')" = 1 ] && ok "优化版: 无单独 RITHMIC 分组（只有 PROXY + AUTO 自动切换）" || bad "优化版出现额外分组"
 [ "$(grep -c '^  - DOMAIN-SUFFIX,.*,PROXY$' "$Y6")" = "$nd" ] && [ "$(grep -c '^  - IP-CIDR,.*,PROXY,no-resolve$' "$Y6")" = "$nc" ] && ok "优化版: Rithmic/ATAS 规则数 = 清单且指向 PROXY（域名 $nd / 网段 $nc，no-resolve）" || bad "优化版规则数/目标"
 lr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$' "$Y6" | tail -1 | cut -d: -f1); fg=$(grep -nE '^  - (GEOIP|GEOSITE|MATCH),' "$Y6" | head -1 | cut -d: -f1)
 [ -n "$lr" ] && [ "$lr" -lt "$fg" ] && ok "优化版: Rithmic 规则排在 GEOIP/GEOSITE/MATCH 之前" || bad "优化版规则顺序"
@@ -327,6 +327,38 @@ grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:20443/?.*obfs=salamander&obfs
 ! grep -q 'salamander' "$T/cl10/openclash.yaml" "$T/cl10/singbox.json" "$T/cl10/hy2.txt" && ok "主客户端文件不含冷备节点（不影响主配置）" || bad "主客户端文件混入冷备"
 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >/dev/null 2>&1 && [ ! -e "$T/cl10/openclash-salamander.yaml" ] && [ ! -e "$T/cl10/TestProv-hy2-salamander.yaml" ] && ok "无 SALAMANDER_PORT 重跑：清掉冷备文件" || bad "冷备文件残留"
 SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --publish "$T/pub" --quiet >/dev/null 2>&1 && [ ! -e "$T/pub/openclash-salamander.yaml" ] && ok "--publish 订阅端点不发布冷备节点" || bad "--publish 发布了冷备"
+echo "== gen-clients: 自动切换组 AUTO（fallback）/ REALITY 后量子测试节点"
+Y2="$T/cl2/openclash.yaml"
+sed -n '/^proxy-groups:/,/^rules:/p' "$Y2" > "$T/pg2"
+grep -A3 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - AUTO$' && ok "AUTO 组在 PROXY 首位（默认选中）" || bad "AUTO 未在 PROXY 首位"
+grep -A12 '^  - name: AUTO$' "$T/pg2" > "$T/ag"
+grep -q '^    type: fallback$' "$T/ag" && diff <(grep -E '^      - ' "$T/ag") <(printf '      - HY2-EDGE-WARP-HOP\n      - HY2-EDGE-WARP\n      - VLESS-REALITY-EDGE\n') >/dev/null && ok "AUTO=fallback，顺序 HOP → HY2 → REALITY" || bad "AUTO 组成员/顺序"
+grep -q '^    url: https://cp.cloudflare.com/generate_204$' "$T/ag" && grep -q '^    interval: 300$' "$T/ag" && grep -q '^    lazy: true$' "$T/ag" && grep -q '^    expected-status: 204$' "$T/ag" && ok "AUTO 健康检查: cp.cloudflare.com/generate_204, 300s, lazy, 204" || bad "AUTO 健康检查参数"
+grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - HY2-EDGE-WARP$' && grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - VLESS-REALITY-EDGE$' && grep -A7 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - DIRECT$' && ok "PROXY 手选组保留原节点 + DIRECT" || bad "PROXY 手选组缺原节点"
+jq -e '[.outbounds[].type]|all(.=="hysteria2" or .=="vless")' "$T/cl2/singbox.json" >/dev/null && ok "singbox.json 只含节点（NetProxy 订阅不接受 urltest/selector）" || bad "singbox.json 混入分组"
+CLIENT_AUTO_GROUP=0 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl11" --quiet >/dev/null 2>&1
+! grep -q 'AUTO' "$T/cl11/openclash.yaml" && diff <(grep -vE '^      - AUTO$' "$Y2" | sed '/^  - name: AUTO$/,/^    expected-status: 204$/d') "$T/cl11/openclash.yaml" >/dev/null && ok "CLIENT_AUTO_GROUP=0: 无 AUTO，其余与默认逐行一致" || bad "CLIENT_AUTO_GROUP=0 输出"
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl15" --quiet >/dev/null 2>&1
+[ -s "$T/cl15/openclash-salamander.yaml" ] && ! grep -q 'AUTO' "$T/cl15/openclash-salamander.yaml" && grep -q '^      - AUTO$' "$T/cl15/openclash.yaml" && ok "冷备单节点 yaml 不生成 AUTO 组（主 yaml 照常有）" || bad "冷备 yaml 的 AUTO 组"
+EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl12" --quiet >/dev/null 2>&1 && grep -q '^  - name: TestProv-AUTO$' "$T/cl12/openclash.yaml" && grep -q '^      - TestProv-AUTO$' "$T/cl12/openclash.yaml" && ok "--provider: 组名 <Provider>-AUTO" || bad "--provider AUTO 组名"
+CLIENT_HEALTH_URL='http://x" ;rm' EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl13" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLIENT_HEALTH_URL" || ok "拒绝非法 CLIENT_HEALTH_URL"
+REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl14" >"$T/gc14" 2>&1 && ok "gen-clients(REALITY_PQ_TEST=1) 运行" || { bad "gen-clients(REALITY_PQ_TEST=1)"; cat "$T/gc14"; }
+Y14="$T/cl14/openclash.yaml"
+grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc14" && ok "mihomo -t 校验通过（含 PQ 测试节点）" || skip "mihomo 未安装"
+[ "$(grep -c 'support-x25519mlkem768: true' "$Y14")" = 1 ] && grep -B16 'support-x25519mlkem768: true' "$Y14" | grep -q 'name: TestProv-VLESS-REALITY-EDGE-PQ-TEST' && ok "PQ 测试节点: 独立节点 + support-x25519mlkem768" || bad "PQ 测试节点内容"
+diff <(sed '/^  - name: TestProv-VLESS-REALITY-EDGE-PQ-TEST$/,/support-x25519mlkem768: true$/d; /^      - TestProv-VLESS-REALITY-EDGE-PQ-TEST$/d' "$Y14") "$T/cl12/openclash.yaml" >/dev/null && ok "PQ 测试节点不改原节点（去掉后与默认逐行一致）" || bad "PQ 测试节点影响了其它内容"
+! sed -n '/^  - name: TestProv-AUTO$/,/expected-status/p' "$Y14" | grep -q 'PQ-TEST' && ok "PQ 测试节点不进 AUTO 自动切换" || bad "PQ 测试节点进了 AUTO"
+cmp -s "$T/cl14/singbox.json" "$T/cl12/singbox.json" && cmp -s "$T/cl14/hy2.txt" "$T/cl12/hy2.txt" && ok "PQ 测试节点不进 json / 分享链接" || bad "PQ 测试节点影响 json/链接"
+echo "== 测速端口（SPEEDTEST_PORT / tools/speedtest-port.sh）"
+( export EDGE_DIR="$T/stk"; mkdir -p "$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=8080; EXTRA_UDP_PORTS=""; SPEEDTEST_PORT=9527; resolve_params; render_nftables ) > "$T/st.nft" 2>"$T/st.err"
+! grep -q 'dport 9527' "$T/st.nft" && grep -q 'tcp dport 8080 ct state new accept' "$T/st.nft" && ok "SPEEDTEST_PORT 不进 nftables.conf（默认关闭），EXTRA 端口照旧" || { bad "SPEEDTEST_PORT 渲染"; cat "$T/st.err"; }
+( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=9527; SPEEDTEST_PORT=9527; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT 与 EXTRA_TCP_PORTS 重复" || ok "拒绝 SPEEDTEST_PORT 与 EXTRA_*_PORTS 重复"
+( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; SPEEDTEST_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT=SSH 端口" || ok "拒绝 SPEEDTEST_PORT=SSH 端口"
+grep -qE '^STATE_VARS=.* SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST"' lib/common.sh && ok "SPEEDTEST_* / CLIENT_AUTO_GROUP / CLIENT_HEALTH_URL / REALITY_PQ_TEST 在 STATE_VARS" || bad "新变量未持久化"
+bash -n tools/speedtest-port.sh && grep -q 'runtime only' tools/speedtest-port.sh && grep -q 'systemd-run' tools/speedtest-port.sh && ok "speedtest-port.sh: 窗口=运行时规则 + 定时自动关" || bad "speedtest-port.sh 结构"
+echo "== 回程监测: warp-svc 内存快照"
+( export EDGE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 render_tpl templates/edge-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
+bash -n "$T/rm.sh" && grep -q 'smaps_rollup' "$T/rm.sh" && grep -q 'warp-mem.tsv' "$T/rm.sh" && ! grep -qE 'systemctl (restart|stop|kill).*warp' "$T/rm.sh" && ok "监测脚本记录 warp-svc RSS/PSS/Swap（只记录不重启）" || bad "warp-svc 内存快照"
 echo "== reality 密钥与 xray 一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
   XB=$(command -v xray || echo /workspace/tools/xray)

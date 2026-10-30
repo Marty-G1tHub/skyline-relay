@@ -8,6 +8,7 @@
 #   RITHMIC_PIN=1（state.env）时另出电脑行情优化版 openclash-rithmic.yaml（+ MyVPS-Rithmic.yaml）；普通版与手机 json 不含 Rithmic 规则
 #   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；默认 0/0 = 都不写，客户端用 BBR（推荐）；>0 = Brutal 定速
 #   跳跃间隔：--hop-interval 30（默认）| 20-60（随机区间；mihomo>=1.19.24、sing-box>=1.14.0 才支持，旧客户端会报错）
+#   OpenClash yaml 默认多出 fallback 自动切换组 <Provider>-AUTO（HOP→HY2→REALITY，PROXY 首位；CLIENT_AUTO_GROUP=0 关）；REALITY_PQ_TEST=1 另加 X25519MLKEM768 测试节点
 #   SALAMANDER_PORT 非空时另出冷备 openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt（+ <Provider>-hy2-salamander.*）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
@@ -31,7 +32,7 @@ while [ $# -gt 0 ]; do
     --down-mbps) DOWN_MBPS="$2"; shift 2;;
     --hop-interval) HOP_INTERVAL="$2"; shift 2;;
     --provider) PROVIDER_NAME="$2"; shift 2;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
@@ -100,7 +101,48 @@ if [ "${REALITY_ENABLE:-0}" = 1 ]; then
   CLASH_EXTRA_NAMES+="      - ${REALITY_NAME}"$'\n'
   EXTRA_LINKS+="vless://${REALITY_UUID}@${SERVER_IP}:${REALITY_PORT:-443}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_DEST}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${REALITY_NAME}"$'\n'
 fi
+# REALITY 后量子测试节点（REALITY_PQ_TEST=1，只进 OpenClash yaml）：同一 REALITY 入站，客户端开 X25519MLKEM768 混合密钥交换
+# （mihomo reality-opts.support-x25519mlkem768；默认会剔除 MLKEM 以兼容旧服务端）。只在 PROXY 里手选，不进自动切换组；原节点不变。
+# sing-box 客户端 / 分享链接没有对应开关，所以 json 与 hy2.txt 不加。服务端需 sing-box/Xray 的 REALITY 能处理 MLKEM（上线前实测握手）。
+PQ_NAME="${REALITY_NAME}-PQ-TEST"
+if [ "${REALITY_PQ_TEST:-0}" = 1 ] && [ "${REALITY_ENABLE:-0}" = 1 ]; then
+  CLASH_EXTRA_PROXIES+="  - name: ${PQ_NAME}
+    type: vless
+    server: ${SERVER_IP}
+    port: ${REALITY_PORT:-443}
+    uuid: ${REALITY_UUID}
+    network: tcp
+    udp: true
+    tls: true
+    flow: xtls-rprx-vision
+    servername: ${REALITY_DEST}
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: ${REALITY_PUBLIC_KEY}
+      short-id: ${REALITY_SHORT_ID}
+      support-x25519mlkem768: true
+"
+  CLASH_EXTRA_NAMES+="      - ${PQ_NAME}"$'\n'
+fi
 CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_EXTRA_NAMES%$'\n'}"
+# 自动切换组（CLIENT_AUTO_GROUP=1，默认）：mihomo fallback 组按顺序 HOP → HY2 → REALITY，挂了自动切下一个、恢复后切回；
+# 放在 PROXY 选择组首位（新导入默认选它），原节点与手选不变。lazy=只在组被使用时测；全挂时 mihomo 退回第一个。
+# 健康检查 URL 默认 cp.cloudflare.com（不用 Google：GOOGLE_VIA_WARP=1 时 Google 走 WARP，测的是 WARP 而不是节点）。
+# 少于 2 个节点（如冷备单节点）时不生成。手机 NetProxy(sing-box) 订阅只接受节点，不放 urltest/selector；NetProxy 自带每组 Auto/<组名>。
+AUTO_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}AUTO"; CLASH_AUTO_NAME_LINE=""; CLASH_AUTO_GROUP=""
+AUTO_MEMBERS=(); [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$HOP_NAME"); AUTO_MEMBERS+=("$NODE_NAME"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$REALITY_NAME")
+if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 2 ]; then
+  CLASH_AUTO_NAME_LINE="      - ${AUTO_NAME}"
+  CLASH_AUTO_GROUP="  - name: ${AUTO_NAME}
+    type: fallback
+    proxies:"
+  for m in "${AUTO_MEMBERS[@]}"; do CLASH_AUTO_GROUP+=$'\n'"      - ${m}"; done
+  CLASH_AUTO_GROUP+=$'\n'"    url: ${CLIENT_HEALTH_URL}
+    interval: 300
+    timeout: 3000
+    lazy: true
+    expected-status: 204"
+fi
 # RITHMIC_PIN=1（服务端已钉死 Rithmic/ATAS 直出，deploy-edge.sh --rithmic-pin）时，额外产出电脑「行情优化版」openclash-rithmic.yaml：
 #   与普通版 openclash.yaml 完全相同，只在 GEOIP/GEOSITE/MATCH 之前多出 config/direct-pin-domains.txt 的 DOMAIN-SUFFIX
 #   与 direct-pin-cidrs.txt 的 IP-CIDR(no-resolve)，直接指向主选择组 PROXY（跟随你平时选的节点；不另建分组）；
@@ -114,7 +156,7 @@ if [ "${RITHMIC_PIN:-0}" = 1 ]; then
 fi
 CLASH_RITHMIC_RULES=""
 CLASH_OBFS=""; CLASH_OBFS_PW=""; CLASH_HEADER_NOTE=""; export CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE
-export HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
+export CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
 umask 077
@@ -146,7 +188,7 @@ if [ -n "${SALAMANDER_PORT:-}" ] && [ -n "${SALAMANDER_PASSWORD:-}" ] && [ -z "$
   SAL_NAME="${NODE_NAME}-SALAMANDER-STANDBY"
   sal_note="# 【冷备 STANDBY】HY2 + Salamander 混淆节点（UDP ${SALAMANDER_PORT}）。服务端默认关闭：主节点被 QoS/封锁时，
 # 先在 VPS 上运行 /root/edge/kit/tools/salamander.sh --enable 打开，再导入本文件；不用时 --disable 关掉。"
-  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" CLASH_EXTRA_PROXIES="" CLASH_EXTRA_NAMES="" CLASH_RITHMIC_RULES="" \
+  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" CLASH_EXTRA_PROXIES="" CLASH_EXTRA_NAMES="" CLASH_RITHMIC_RULES="" CLASH_AUTO_NAME_LINE="" CLASH_AUTO_GROUP="" \
     CLASH_OBFS="obfs: salamander" CLASH_OBFS_PW="obfs-password: \"${SALAMANDER_PASSWORD}\"" CLASH_HEADER_NOTE="$sal_note" \
     render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-salamander.yaml"
   NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" render_tpl templates/clients/singbox-node.json.tpl \

@@ -58,9 +58,11 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies:
+@@CLASH_AUTO_NAME_LINE@@
       - @@NODE_NAME@@
 @@CLASH_EXTRA_NAMES@@
       - DIRECT
+@@CLASH_AUTO_GROUP@@
 
 rules:
   # 客户端侧 QUIC 兜底: AI 域名的 UDP(QUIC) 直接拒绝，让浏览器回落 TCP（服务端同样有此规则）

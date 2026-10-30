@@ -138,7 +138,12 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 ### 额外放行端口（同机其它服务，如测速端）
 - 防火墙是默认拒绝的 `inet edge`，**不要手工 `nft add rule`**（重跑 `deploy-edge.sh` 会整表重建并丢掉）。用 `./deploy-edge.sh --extra-tcp-ports 9527 --extra-udp-ports 9527`（逗号分隔，可多个）；记入 state.env 的 `EXTRA_TCP_PORTS` / `EXTRA_UDP_PORTS`，之后不带参数重跑会保持；`--no-extra-ports` 清空。
 - 校验：端口合法；TCP 不能是 SSH 端口；UDP 不能落在端口跳跃段内。`verify-edge.sh` 会逐项断言规则在 nft 里；头部也会显示。云厂商面板防火墙另需自己放行。
-- 规则不限来源 IP（用户家宽 IP 会变）；服务自身必须有认证。traceroute 回包依赖 `established,related` + 已放行的 ICMP `time-exceeded`（限速 20/s，见 nftables 模板）。
+- 规则不限来源 IP（用户家宽 IP 会变）；服务自身必须有认证。
+- **不需要常开的测速端**（如 tracewing 9527）不要放进 EXTRA，改用 `tools/speedtest-port.sh`：
+  - `--setup --port N --service S` 一次性接管：移出 EXTRA，服务 disabled，nft 不放行。
+  - `--open [--minutes 120]` 临时窗口：运行时规则加到点自动 `--close`。
+  - `--close` / `--status` 关闭或查看。
+  - 见 docs/tuning.md §5c。traceroute 回包依赖 `established,related` + 已放行的 ICMP `time-exceeded`（限速 20/s，见 nftables 模板）。
 
 ### REALITY 换端口（`--reality-port N`，默认 443）
 - 何时用：某运营商对本机 TCP 443 的 SYN-ACK 被丢（例：某 VPS 上某运营商访问 443/tcp 不通，HY2 的 UDP 443 不受影响）。`./deploy-edge.sh --ssh-port <端口> --close-ssh22 [--key-only] --reality-port 8443`；记入 state.env 的 `REALITY_PORT`，之后不带参数重跑保持；改回 `--reality-port 443`。
@@ -181,7 +186,10 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
   | `--hop-interval`（`HOP_INTERVAL`） | `30` | `20-60` = 随机区间；**mihomo ≥ v1.19.24、sing-box ≥ 1.14.0** 才认，旧客户端报错。只影响客户端文件 | 改 state.env 后重新生成客户端 |
   | `--reality-dest-backup HOST`（`REALITY_DEST_BACKUP`） | 空 | 只记录备用伪装目标，不切换 | `tools/switch-reality-dest.sh --check [HOST]` / `--record HOST` / `--apply [HOST] --yes`（重启 sb-reality，REALITY 断几秒；原目标变备用；之后必须重新生成客户端） |
   | `--salamander-port N`（`SALAMANDER_PORT`）+ `SALAMANDER_ENABLE` | 空 / 0 | HY2+Salamander 混淆冷备：独立服务 `xray-salamander`、独立配置 `salamander.json`（路由/出站与主 xray 相同）。只给端口 = 准备：服务 disabled、端口无监听、nft 不放行。主 xray 完全不动 | `tools/salamander.sh --status` / `--prepare [--port 20443]` / **`--enable`** / `--disable` |
-  | `--route-monitor --monitor-targets A[,B]`（`ROUTE_MONITOR`、`MONITOR_TARGETS`、`MONITOR_CALENDAR`、`MONITOR_KEEP_DAYS`） | 关 | 每晚（默认 `*-*-* 21:00:00 Asia/Shanghai`）nexttrace（sha256 钉死）路由 + MTR 报告 + ping 60 次 + fq/UDP 计数快照；Nice 10 + idle IO；日志 `/root/edge/monitor/<北京日期>.log`（600）+ `summary.tsv`，保留 30 天 | `tools/route-monitor.sh --status` / `--enable --targets A[,B]` / `--run-now` / `--disable` |
+  | `SPEEDTEST_PORT` / `SPEEDTEST_SERVICE` | 空 / `tracewing` | 同机测速端默认关闭；只开运行时窗口，到点自动关 | `tools/speedtest-port.sh --status` / `--setup --port N --service S` / `--open [--minutes N]` / `--close` |
+  | `CLIENT_AUTO_GROUP` / `CLIENT_HEALTH_URL` | `1` / `https://cp.cloudflare.com/generate_204` | yaml 多出 `<Provider>-AUTO` fallback 组（HOP→HY2→REALITY，lazy，300s），放在 PROXY 首位；原节点与手选保留。json 不加分组（NetProxy 用自带 Auto） | 改 state 后重新生成客户端 |
+  | `REALITY_PQ_TEST` | `0` | `1` = yaml 另加 `<REALITY 名>-PQ-TEST`（`support-x25519mlkem768: true`），只进手选 | 先实测服务端 MLKEM 握手，再开 |
+  | `--route-monitor --monitor-targets A[,B]`（`ROUTE_MONITOR`、`MONITOR_TARGETS`、`MONITOR_CALENDAR`、`MONITOR_KEEP_DAYS`） | 关 | 每晚（默认 `*-*-* 21:00:00 Asia/Shanghai`）nexttrace（sha256 钉死）路由 + MTR 报告 + ping 60 次 + fq/UDP 计数快照 + warp-svc RSS/PSS/Swap（`warp-mem.tsv`，只记录不重启）；Nice 10 + idle IO；日志 `/root/edge/monitor/<北京日期>.log`（600）+ `summary.tsv`，保留 30 天 | `tools/route-monitor.sh --status` / `--enable --targets A[,B]` / `--run-now` / `--disable` |
 - 规则：
   - 监测目标用用户所在城市运营商的**稳定** DNS/骨干 IP（ICMP 要能回）；**不要用用户家宽 IP**；目标只写进 VPS 的 state.env，不进仓库、不进报告。
   - 冷备默认保持关闭，只有主节点被 QoS/封锁时由用户决定启用；启用后云面板防火墙也要放行该 UDP 端口。客户端冷备文件 `*-hy2-salamander.yaml/.json/.txt` 节点名带 `STANDBY`，`--publish`（订阅端点）不会发布它。
@@ -224,3 +232,20 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - 改完跑：`./scripts/test-local.sh`（shellcheck、渲染矩阵 + 一键默认全栈断言 + xray -test + nft -c、mihomo -t、订阅端点冒烟、脱敏扫描）。
 - 有 root + debootstrap + systemd-nspawn 时再跑 `sudo scripts/test-container.sh`（全新 Ubuntu 24.04 容器完整部署 + 重跑幂等 + 关 22）。
 - 新 clone 先 `scripts/install-hooks.sh`；提交/推送前 `./scripts/scan-secrets.sh` 必须通过（钩子会强制，见硬性规则 2）。
+
+## 部署状态（round 2 优化）
+
+- **DigitalVirt（`ssh edge`）：已上线**，详情按下表：
+
+  | 项目 | 结果 |
+  |---|---|
+  | 备用 UDP 24443 | 已删（`tools/drop-fallback.sh`） |
+  | tracewing 9527 | 默认关闭（`tools/speedtest-port.sh`） |
+  | 客户端 AUTO 组 + PQ 测试节点 | 已生成 |
+  | 回程监测 | 带 warp-svc 内存快照 |
+  | verify | 全 PASS |
+
+- **搬瓦工（BWG）：待同步**，等用户通知再做。
+  - 同步时要整包同步工具包，不能只同步一部分。
+  - 第 4、5 项只适用于 BWG，同样待做。
+

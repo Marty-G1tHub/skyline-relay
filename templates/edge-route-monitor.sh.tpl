@@ -1,7 +1,7 @@
 #!/bin/bash
 # skyline-relay: 每晚回程监测（ROUTE_MONITOR）。由工具包渲染，勿手改。
 # 对每个目标: nexttrace 路由表(3 次/跳) + nexttrace MTR 报告(20 次/跳) + ping 60 次(0.5s 间隔)；末尾记 fq flows_plimit / UDP 错误计数快照。
-# 日志: /root/edge/monitor/<日期>.log（600）+ summary.tsv（每目标每次一行）；保留 @@MONITOR_KEEP_DAYS@@ 天。
+# 日志: /root/edge/monitor/<日期>.log（600）+ summary.tsv（每目标每次一行）+ warp-mem.tsv（warp-svc RSS/PSS/Swap，每次一行）；保留 @@MONITOR_KEEP_DAYS@@ 天。
 set -u
 TARGETS="@@MONITOR_TARGETS_SP@@"
 KEEP=@@MONITOR_KEEP_DAYS@@
@@ -39,10 +39,23 @@ done
   nstat -az UdpSndbufErrors UdpRcvbufErrors UdpInErrors 2>/dev/null | awk 'NR>1 && /^Udp/ {printf "%s=%s ", $1, $2} END{print ""}'
   echo
 } >> "$LOG" 2>&1
+# warp-svc 内存快照（排查 WARP 客户端内存膨胀/泄漏：每晚一行，看 RSS/PSS/Swap 是否持续上涨）。只记录，不自动重启。
+WM="$DIR/warp-mem.tsv"
+[ -e "$WM" ] || printf 'time_cst\tpid\tuptime_s\trss_kb\tpss_kb\tswap_kb\tsys_mem_avail_kb\tsys_swap_used_kb\n' > "$WM"
+wp=$(pidof -s warp-svc 2>/dev/null || true); rss=-; pss=-; swp=-; et=-
+if [ -n "$wp" ] && [ -r "/proc/$wp/smaps_rollup" ]; then
+  read -r rss pss swp < <(awk '/^Rss:/{r=$2} /^Pss:/{p=$2} /^Swap:/{s=$2} END{print r+0, p+0, s+0}' "/proc/$wp/smaps_rollup")
+  et=$(ps -o etimes= -p "$wp" 2>/dev/null | tr -d ' '); et=${et:--}
+fi
+ma=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo); su=$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{print t-f}' /proc/meminfo)
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(TZ=Asia/Shanghai date '+%F %T')" "${wp:--}" "$et" "$rss" "$pss" "$swp" "${ma:--}" "${su:--}" >> "$WM"
+echo "warp-svc pid=${wp:--} uptime_s=$et rss_kb=$rss pss_kb=$pss swap_kb=$swp | sys MemAvailable_kb=${ma:--} SwapUsed_kb=${su:--}" >> "$LOG"
 rm -f "$DIR/.last-trace" "$DIR/.last-ping"
-chmod 600 "$LOG" "$SUM"
+chmod 600 "$LOG" "$SUM" "$WM"
 # 轮转: 删除超过保留天数的日志；summary.tsv 只留最近 KEEP*8 行
 find "$DIR" -maxdepth 1 -type f -name '20??-??-??.log' -mtime +"$KEEP" -delete
 n=$(wc -l < "$SUM"); max=$((KEEP*8+1))
 if [ "$n" -gt "$max" ]; then { head -1 "$SUM"; tail -n $((max-1)) "$SUM"; } > "$SUM.tmp" && mv "$SUM.tmp" "$SUM" && chmod 600 "$SUM"; fi
+n=$(wc -l < "$WM"); max=$((KEEP*3+1))
+if [ "$n" -gt "$max" ]; then { head -1 "$WM"; tail -n $((max-1)) "$WM"; } > "$WM.tmp" && mv "$WM.tmp" "$WM" && chmod 600 "$WM"; fi
 exit 0

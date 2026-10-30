@@ -1,0 +1,35 @@
+# 仅 RITHMIC_PIN=1（--rithmic-pin，默认关闭）时使用：服务端两核钉死 direct；电脑优化版订阅 openclash-rithmic.yaml 里 IP-CIDR,…,PROXY,no-resolve。客户端拿到服务器下发的纯 IP 时靠这些规则。
+# 依据与置信度见独立项目 RithmExpress 的 lists/SOURCES.md。只放已核实条目；不放运营商大段。
+# --- Rithmic 官方防火墙清单（EdgeClear 转载 Rithmic 公告），且 ARIN/Cogent rwhois 登记为 TheOmne.net, LLC ---
+38.79.0.80/28
+38.65.202.192/27
+38.98.144.224/27
+38.65.210.64/28
+130.117.187.64/28
+216.57.156.160/28
+# --- Rithmic 官方清单（Hurricane Electric 段，HE 未公开 SWIP；官方写法 .17/28，规范化为 .16/28）---
+184.105.22.224/27
+184.104.190.16/28
+# --- Rithmic 官方清单的“新网段”（Xfernet 段，未公开 SWIP）---
+69.166.6.224/28
+# --- Rithmic 较新清单（2023 年用户转载）+ ARIN 登记 TheOmne.net, LLC（GTT 段）---
+208.97.247.96/28
+# --- ARIN 登记 TheOmne.net（Zayo 段）；rprotocol.rithmic.com 实际解析到此段 ---
+128.177.47.160/28
+# --- Cogent rwhois 登记 TheOmne.net, LLC；授权服务器 ritpz24013 在此段 ---
+38.65.1.112/28
+# --- 授权服务器 ritpz24050 / rithmic.com 根域（HE 段，无登记）：只钉单个 /32 ---
+216.66.0.130/32
+# --- 纽约网关同组（HE 段，无登记）：观测到的 NYC gateway 实连 IP（2026-10），只钉 /32 ---
+216.66.0.137/32
+216.66.0.138/32
+# --- Rithmic AWS 亚洲网关（新加坡/东京/香港/首尔）：AWS 弹性 IP，可能变化，以域名规则为准 ---
+54.255.167.53/32
+18.183.109.168/32
+43.198.248.244/32
+43.201.64.150/32
+# --- ATAS 服务器（QuantVPS 2026-07 清单，PTR 正反解一致为 *.atas.net / *.orderflowtrading.net；端口 6450），可能变化 ---
+142.132.201.231/32
+65.21.32.251/32
+135.181.115.236/32
+51.178.130.10/32

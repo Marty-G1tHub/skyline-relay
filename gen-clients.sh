@@ -4,7 +4,8 @@
 #   ./gen-clients.sh --out ./clients
 #   ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password XXXX --out ./clients
 #   ./gen-clients.sh --publish /var/lib/edge-sub --quiet        # 供订阅端点使用（deploy-edge.sh 自动调用）
-#   ./gen-clients.sh --provider DigitalVirt --up-mbps 300 --down-mbps 300   # 节点名加前缀 + 多出 DigitalVirt.yaml/.json/-hy2.txt 交付副本
+#   ./gen-clients.sh --provider MyVPS --up-mbps 300 --down-mbps 300   # 节点名加前缀 + 多出 MyVPS.yaml/.json/-hy2.txt 交付副本
+#   RITHMIC_PIN=1（state.env）时另出电脑行情优化版 openclash-rithmic.yaml（+ MyVPS-Rithmic.yaml）；普通版与手机 json 不含 Rithmic 规则
 #   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；任一为 0 = 都不写，客户端用 BBR（线路不限速/不知道带宽时用）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
@@ -27,7 +28,7 @@ while [ $# -gt 0 ]; do
     --up-mbps) UP_MBPS="$2"; shift 2;;
     --down-mbps) DOWN_MBPS="$2"; shift 2;;
     --provider) PROVIDER_NAME="$2"; shift 2;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0;;
     *) die "未知参数 $1";;
   esac
 done
@@ -93,11 +94,27 @@ if [ "${REALITY_ENABLE:-0}" = 1 ]; then
   EXTRA_LINKS+="vless://${REALITY_UUID}@${SERVER_IP}:${REALITY_PORT:-443}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_DEST}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${REALITY_NAME}"$'\n'
 fi
 CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_EXTRA_NAMES%$'\n'}"
-export HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES
+# RITHMIC_PIN=1（服务端已钉死 Rithmic/ATAS 直出，deploy-edge.sh --rithmic-pin）时，额外产出电脑「行情优化版」openclash-rithmic.yaml：
+#   与普通版 openclash.yaml 完全相同，只在 GEOIP/GEOSITE/MATCH 之前多出 config/direct-pin-domains.txt 的 DOMAIN-SUFFIX
+#   与 direct-pin-cidrs.txt 的 IP-CIDR(no-resolve)，直接指向主选择组 PROXY（跟随你平时选的节点；不另建分组）；
+#   这些域名不进 fake-ip-filter（走 fake-ip → 按域名命中规则 → 由服务器解析）。
+#   普通版 openclash.yaml 与 singbox.json（手机 NetProxy）永远不含 Rithmic/ATAS 规则，与 RITHMIC_PIN=0 时逐字节一致。
+CLASH_RITHMIC_RULES_OPT=""
+if [ "${RITHMIC_PIN:-0}" = 1 ]; then
+  CLASH_RITHMIC_RULES_OPT="  # Rithmic / ATAS 行情：固定走代理（主选择组 PROXY，服务器侧钉死本机直出），清单 config/direct-pin-*.txt"
+  while read -r d; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - DOMAIN-SUFFIX,${d},PROXY"; done < <(domains_list config/direct-pin-domains.txt)
+  while read -r c; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - IP-CIDR,${c},PROXY,no-resolve"; done < <(domains_list config/direct-pin-cidrs.txt)
+fi
+CLASH_RITHMIC_RULES=""
+export HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
 umask 077
 render_tpl templates/clients/openclash.yaml.tpl   > "$dest/openclash.yaml"
+rm -f "$dest/openclash-rithmic.yaml"
+if [ "${RITHMIC_PIN:-0}" = 1 ]; then
+  CLASH_RITHMIC_RULES="$CLASH_RITHMIC_RULES_OPT" render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-rithmic.yaml"
+fi
 render_tpl templates/clients/singbox-node.json.tpl > "$dest/singbox.json"
 { render_tpl templates/clients/hy2-link.txt.tpl; printf '%s' "$EXTRA_LINKS"; } > "$dest/hy2.txt"
 base64 -w0 < "$dest/hy2.txt" > "$dest/hy2.b64"; echo >> "$dest/hy2.b64"
@@ -116,16 +133,19 @@ fi
 SB=""; for c in "${SINGBOX_BIN:-}" sing-box /home/box/bin/sing-box; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { SB="$c"; break; }; done
 if [ "$VALIDATE" = 1 ] && [ -n "$SB" ]; then
   # sing-box check 需要完整配置：把节点套进最小 config 再校验
-  td=$(mktemp -d); jq '{log:{level:"error"},outbounds:(.outbounds + [{type:"direct",tag:"direct"}]),route:{final:"direct"}}' "$dest/singbox.json" > "$td/c.json"
+  td=$(mktemp -d); jq '{log:{level:"error"},outbounds:(.outbounds + [{type:"direct",tag:"direct"}]),route:(.route // {final:"direct"})}' "$dest/singbox.json" > "$td/c.json"
   if "$SB" check -c "$td/c.json" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "sing-box check 校验通过"; else cat "$td/log" >&2; rm -rf "$td"; die "sing-box check 校验失败"; fi
   rm -rf "$td"
 fi
 if [ "$VALIDATE" = 1 ]; then
   MIH=""; for c in "${MIHOMO_BIN:-}" mihomo /home/box/bin/mihomo; do [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { MIH="$c"; break; }; done
   if [ -n "$MIH" ]; then
-    td=$(mktemp -d); cp "$dest/openclash.yaml" "$td/config.yaml"
-    if "$MIH" -t -d "$td" -f "$td/config.yaml" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "mihomo -t 校验通过"; else cat "$td/log" >&2; rm -rf "$td"; die "mihomo -t 校验失败"; fi
-    rm -rf "$td"
+    for y in "$dest/openclash.yaml" "$dest/openclash-rithmic.yaml"; do
+      [ -f "$y" ] || continue
+      td=$(mktemp -d); cp "$y" "$td/config.yaml"
+      if "$MIH" -t -d "$td" -f "$td/config.yaml" >"$td/log" 2>&1; then [ $QUIET = 1 ] || log "mihomo -t 校验通过: $(basename "$y")"; else cat "$td/log" >&2; rm -rf "$td"; die "mihomo -t 校验失败: $(basename "$y")"; fi
+      rm -rf "$td"
+    done
   else [ $QUIET = 1 ] || warn "未找到 mihomo，跳过 yaml 校验"; fi
 fi
 # 交付副本：文件名直接标明服务商（--publish 订阅端点目录不加，端点只认固定文件名）
@@ -134,13 +154,18 @@ if [ -n "${PROVIDER_NAME:-}" ] && [ -z "$PUBLISH" ]; then
   cp "$dest/singbox.json"   "$dest/${PROVIDER_NAME}.json"
   cp "$dest/hy2.txt"        "$dest/${PROVIDER_NAME}-hy2.txt"
   chmod 600 "$dest/${PROVIDER_NAME}.yaml" "$dest/${PROVIDER_NAME}.json" "$dest/${PROVIDER_NAME}-hy2.txt"
+  rm -f "$dest/${PROVIDER_NAME}-Rithmic.yaml"
+  if [ -f "$dest/openclash-rithmic.yaml" ]; then cp "$dest/openclash-rithmic.yaml" "$dest/${PROVIDER_NAME}-Rithmic.yaml"; chmod 600 "$dest/${PROVIDER_NAME}-Rithmic.yaml"; fi
 fi
 chmod 600 "$dest"/openclash.yaml "$dest"/singbox.json "$dest"/hy2.txt "$dest"/hy2.b64
+[ ! -f "$dest/openclash-rithmic.yaml" ] || chmod 600 "$dest/openclash-rithmic.yaml"
 if [ $QUIET = 0 ]; then
   log "已生成到 $dest/ :"
-  log "  openclash.yaml  → OpenClash「配置文件」上传 / 订阅"
-  log "  singbox.json    → NetProxy 节点（sub add 订阅 或 手动导入）"
+  log "  openclash.yaml  → OpenClash「配置文件」上传 / 订阅（普通版，无 Rithmic/ATAS 规则）"
+  [ ! -f "$dest/openclash-rithmic.yaml" ] || log "  openclash-rithmic.yaml → 电脑行情优化版（Rithmic/ATAS 规则指向 PROXY，RITHMIC_PIN=1）"
+  log "  singbox.json    → 手机 NetProxy 节点（sub add 订阅 或 手动导入；不含 Rithmic 规则）"
   log "  hy2.txt / hy2.b64 → hysteria2:// 分享链接（明文 / base64）"
   [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || log "  ${PROVIDER_NAME}.yaml / ${PROVIDER_NAME}.json / ${PROVIDER_NAME}-hy2.txt → 同内容的交付副本（文件名标明服务商）"
+  [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || [ ! -f "$dest/openclash-rithmic.yaml" ] || log "  ${PROVIDER_NAME}-Rithmic.yaml → openclash-rithmic.yaml 的交付副本"
   log "含密码！勿提交 Git、勿发公共场合。"
 fi

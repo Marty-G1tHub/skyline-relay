@@ -166,6 +166,47 @@ HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.1
 HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
 diff -r "$T/gw0" "$T/gw1" >/dev/null && ok "--no-google-via-warp = 默认渲染（逐字节一致）" || bad "--no-google-via-warp 渲染与默认不同"
 GOOGLE_VIA_WARP=2 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
+# ---- 三个可选调优（默认全关、互相独立）：--stream-tune 通用 keepalive / --tcp-tune 通用 TCP sysctl / --rithmic-pin Rithmic/ATAS 钉死 direct ----
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
+SX="$T/st/usr/local/etc/xray/config.json"; SBX="$T/st/etc/sing-box-reality/config.json"
+jq -e '.policy.levels["0"].connIdle==1800 and ([.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt]==[{"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}]) and ([.outbounds[].tag]==["direct","warp-official","block"])' "$SX" >/dev/null && ok "--stream-tune: Xray connIdle 1800 + direct keepalive，无新增出站" || bad "--stream-tune: Xray policy/sockopt"
+C1=$(grep -vE '^\s*(#|$)' config/direct-pin-cidrs.txt | sed 's/[[:space:]]*#.*$//' | head -1)
+jq -e --arg c1 "$C1" '(.routing.rules[1].outboundTag=="direct" and (.routing.rules[1].domain|index("domain:rithmic.com")) and (.routing.rules[1].domain|index("domain:atas.net"))) and (.routing.rules[2].outboundTag=="direct" and (.routing.rules[2].ip|index($c1))) and ([.routing.rules[]|select(.outboundTag=="warp-official")]|length==2) and (.routing.rules[0].outboundTag=="block")' "$SX" >/dev/null && ok "--rithmic-pin: Xray 私网 block 后紧跟 Rithmic/ATAS 域名+网段 → direct（WARP 规则之前）" || bad "--rithmic-pin: Xray 钉死规则顺序"
+jq -e --arg c1 "$C1" '.inbounds[0].tcp_keep_alive=="30s" and .inbounds[0].tcp_keep_alive_interval=="15s" and ([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and (.route.rules[2].domain_suffix|index("theomne.com")) and .route.rules[2].outbound=="direct" and (.route.rules[3].ip_cidr|index($c1)) and .route.final=="direct"' "$SBX" >/dev/null && ok "三项全开: sing-box keepalive + 钉死 direct（sniff/私网之后、WARP 之前）" || bad "三项全开: sing-box 规则"
+command -v sing-box >/dev/null && { sing-box check -c "$SBX" >/dev/null 2>&1 && ok "三项全开: sing-box check" || { bad "三项全开: sing-box check"; sing-box check -c "$SBX" 2>&1 | tail -3; }; }
+for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh && ok "$v 在 STATE_VARS（重跑保持）" || bad "$v 未持久化"; done
+TF="$T/st/etc/sysctl.d/99-edge-tcp.conf"
+grep -q '^net.ipv4.tcp_slow_start_after_idle=0' "$TF" && grep -q '^net.ipv4.tcp_mtu_probing=1' "$TF" && grep -q '^net.ipv4.tcp_keepalive_time=300' "$TF" && ! grep -q 'tcp_' "$T/st/etc/sysctl.d/99-edge-net.conf" && ok "--tcp-tune: TCP 调优只在独立的 99-edge-tcp.conf（99-edge-net.conf 不含）" || bad "--tcp-tune: sysctl 文件"
+# 单独开某一项不带出其它项
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --stream-tune --render-dir "$T/sto" >/dev/null 2>&1
+jq -e '.policy.levels["0"].connIdle==1800 and ([.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not)' "$T/sto/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/sto/etc/sysctl.d/99-edge-tcp.conf" ] && ok "只开 --stream-tune：无 Rithmic 钉死、无 TCP sysctl" || bad "--stream-tune 带出了其它项"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rithmic-pin --render-dir "$T/rpo" >/dev/null 2>&1
+jq -e '.policy==null and ([.outbounds[]|select(.tag=="direct")|has("streamSettings")]==[false]) and (.routing.rules[1].domain|index("domain:rithmic.com"))' "$T/rpo/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/rpo/etc/sysctl.d/99-edge-tcp.conf" ] && ok "只开 --rithmic-pin：只有钉死规则，无 connIdle/keepalive/sysctl" || bad "--rithmic-pin 带出了其它项"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --tcp-tune --render-dir "$T/tto" >/dev/null 2>&1
+[ "$(diff -r "$T/gw0" "$T/tto" 2>&1)" = "Only in $T/tto/etc/sysctl.d: 99-edge-tcp.conf" ] && ok "只开 --tcp-tune：与默认相比只多 99-edge-tcp.conf" || bad "--tcp-tune 改动了其它文件"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-stream-tune --no-tcp-tune --no-rithmic-pin --render-dir "$T/st0" >/dev/null 2>&1
+diff -r "$T/gw0" "$T/st0" >/dev/null && ok "--no-stream-tune --no-tcp-tune --no-rithmic-pin = 默认渲染（逐字节一致）" || bad "关闭三项的渲染与默认不同"
+for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do env "$v=2" ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "$v=2 应被拒绝" || ok "$v 非 0|1 被拒绝"; done
+# 旧版 state.env（STREAM_TUNE=1，无 RITHMIC_PIN/TCP_TUNE 键）= 三项全开（已部署机器行为不变）；显式 --no-rithmic-pin 优先
+mkdir -p "$T/leg"; printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
+EDGE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --render-dir "$T/legr" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/allr" >/dev/null 2>&1
+diff -r "$T/legr" "$T/allr" >/dev/null && ok "旧版 state.env(STREAM_TUNE=1) 迁移 = 三项全开（逐字节一致）" || bad "旧版 state 迁移渲染不同"
+printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
+EDGE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-rithmic-pin --render-dir "$T/legn" >/dev/null 2>&1
+jq -e '[.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not' "$T/legn/usr/local/etc/xray/config.json" >/dev/null && ok "旧版 state + --no-rithmic-pin：钉死被关闭" || bad "旧版 state 下 --no-rithmic-pin 无效"
+# 默认渲染与拆分前的基线版本逐字节一致（有基线提交时）
+BASE=2b385c2
+if git cat-file -e "$BASE^{commit}" 2>/dev/null && git worktree add -q --detach "$T/base" "$BASE" 2>/dev/null; then
+  for args in "--no-reality" "--no-reality --google-via-warp --hop-range 25000-29999"; do
+    # shellcheck disable=SC2086
+    (cd "$T/base" && HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/b0" >/dev/null 2>&1); HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/n0" >/dev/null 2>&1
+    diff -r "$T/b0" "$T/n0" >/dev/null && ok "默认渲染与基线 $BASE 逐字节一致（$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r "$T/b0" "$T/n0" | head -5; }
+  done
+  git worktree remove --force "$T/base" >/dev/null 2>&1 || true
+else skip "基线 $BASE 不可用"; fi
+bash -n tools/apply-stream-tune.sh && ok "tools/apply-stream-tune.sh 语法" || bad "tools/apply-stream-tune.sh 语法"
+grep -q -- '--disable' tools/apply-stream-tune.sh && grep -q 'tcp_tune_remove' tools/apply-stream-tune.sh && ok "apply-stream-tune.sh 提供 --disable（含 TCP sysctl 恢复）" || bad "apply-stream-tune.sh 缺 --disable"
 # 幂等：同参数渲染两次必须字节一致（HY2 密码固定）
 for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
 diff -r "$T/idem1" "$T/idem2" >/dev/null && ok "渲染幂等（同参数两次输出一致）" || bad "渲染不幂等"
@@ -204,6 +245,21 @@ EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --
 jq -e 'all(.outbounds[]; .tag|startswith("TestProv-"))' "$T/cl3/singbox.json" >/dev/null && grep -q '#TestProv-VLESS-REALITY-EDGE' "$T/cl3/hy2.txt" && ok "节点名带 Provider 前缀" || bad "节点名前缀"
 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --up-mbps 0 --down-mbps 0 --out "$T/cl4" >"$T/gc4" 2>&1 && ok "gen-clients(带宽 0 = BBR) 运行" || { bad "gen-clients(带宽0)"; cat "$T/gc4"; }
 ! grep -qE '^\s+(up|down):' "$T/cl4/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl4/singbox.json" >/dev/null && [ ! -e "$T/cl4/TestProv.yaml" ] && ok "带宽 0：yaml/json 不写 up/down（客户端 BBR），无 provider 时不产副本" || bad "带宽 0 处理"
+echo "== gen-clients: RITHMIC_PIN=1 → 另出电脑行情优化版 openclash-rithmic.yaml（规则指向 PROXY，无单独分组）；普通版/手机 json 不含 Rithmic"
+RITHMIC_PIN=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc6" 2>&1 && ok "gen-clients(RITHMIC_PIN=1) 运行（mihomo -t / sing-box check 同步校验）" || { bad "gen-clients(RITHMIC_PIN=1)"; cat "$T/gc6"; }
+nd=$(grep -cvE '^\s*(#|$)' config/direct-pin-domains.txt); nc=$(grep -cvE '^\s*(#|$)' config/direct-pin-cidrs.txt)
+Y6="$T/cl6/openclash-rithmic.yaml"
+[ -f "$Y6" ] && [ "$(stat -c %a "$Y6")" = 600 ] && [ -f "$T/cl6/TestProv-Rithmic.yaml" ] && cmp -s "$Y6" "$T/cl6/TestProv-Rithmic.yaml" && [ "$(stat -c %a "$T/cl6/TestProv-Rithmic.yaml")" = 600 ] && ok "优化版 openclash-rithmic.yaml + 交付副本 <Provider>-Rithmic.yaml（600）" || bad "优化版文件缺失/权限"
+if command -v mihomo >/dev/null || [ -x /home/box/bin/mihomo ]; then grep -q 'mihomo -t 校验通过: openclash-rithmic.yaml' "$T/gc6" && ok "mihomo -t 校验通过（优化版）" || bad "优化版未经 mihomo -t 校验"; else skip "mihomo 未安装"; fi
+! grep -qi 'rithmic' <(grep -vE '^\s*#' "$Y6" | sed -n '/^proxy-groups:/,/^rules:/p') && [ "$(grep -c '^  - name:' <(sed -n '/^proxy-groups:/,/^rules:/p' "$Y6"))" = 1 ] && ok "优化版: 无单独 RITHMIC 分组（只有 PROXY）" || bad "优化版出现额外分组"
+[ "$(grep -c '^  - DOMAIN-SUFFIX,.*,PROXY$' "$Y6")" = "$nd" ] && [ "$(grep -c '^  - IP-CIDR,.*,PROXY,no-resolve$' "$Y6")" = "$nc" ] && ok "优化版: Rithmic/ATAS 规则数 = 清单且指向 PROXY（域名 $nd / 网段 $nc，no-resolve）" || bad "优化版规则数/目标"
+lr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$' "$Y6" | tail -1 | cut -d: -f1); fg=$(grep -nE '^  - (GEOIP|GEOSITE|MATCH),' "$Y6" | head -1 | cut -d: -f1)
+[ -n "$lr" ] && [ "$lr" -lt "$fg" ] && ok "优化版: Rithmic 规则排在 GEOIP/GEOSITE/MATCH 之前" || bad "优化版规则顺序"
+! sed -n '/fake-ip-filter:/,/default-nameserver:/p' "$Y6" | grep -qE 'rithmic|theomne|atas|orderflow' && ok "优化版: Rithmic/ATAS 不在 fake-ip-filter" || bad "优化版 fake-ip-filter 含 Rithmic"
+diff <(grep -vE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$|^  # Rithmic / ATAS' "$Y6") "$T/cl6/openclash.yaml" >/dev/null && ok "优化版 = 普通版 + Rithmic/ATAS 规则（其余逐行一致）" || bad "优化版与普通版有其它差异"
+! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/openclash.yaml" && ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/singbox.json" && jq -e 'has("route")|not' "$T/cl6/singbox.json" >/dev/null && ok "RITHMIC_PIN=1: 普通版 yaml 与手机 singbox.json 不含 Rithmic/ATAS" || bad "普通版/手机 json 含 Rithmic"
+STREAM_TUNE=1 RITHMIC_PIN=0 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc7" 2>&1 && [ ! -e "$T/cl6/openclash-rithmic.yaml" ] && [ ! -e "$T/cl6/TestProv-Rithmic.yaml" ] && ok "RITHMIC_PIN=0 重跑（即使 STREAM_TUNE=1）：不出/清掉优化版文件" || bad "RITHMIC_PIN=0 残留优化版"
+! grep -qi 'RITHMIC' "$T/cl2/openclash.yaml" && [ ! -e "$T/cl2/openclash-rithmic.yaml" ] && jq -e 'has("route")|not' "$T/cl2/singbox.json" >/dev/null && ok "默认(RITHMIC_PIN=0)：无优化版、客户端无 Rithmic 规则（与原来一致）" || bad "默认出现 Rithmic"
 echo "== reality 密钥与 xray 一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
   XB=$(command -v xray || echo /workspace/tools/xray)

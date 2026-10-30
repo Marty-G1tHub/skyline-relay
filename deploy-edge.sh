@@ -44,6 +44,14 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
                           TCP → WARP（fail-closed），UDP/QUIC 丢弃（WARP SOCKS 不支持 UDP，客户端回落 TCP）；HY2 与 REALITY 都生效。
                           用于 Google 把 VPS IP 判成中国大陆（google.com 跳 google.com.hk、手机 Gemini App 报“所在地区不支持”）。记入 state.env 的 GOOGLE_VIA_WARP，重跑保持
   --no-google-via-warp    关闭上面的选项（默认关闭；只有 AI 域名走 WARP）
+  以下三项默认全部关闭、互相独立（记入 state.env，重跑保持；已部署机器单独开关用 tools/apply-stream-tune.sh，不动 sshd/fail2ban/nft）：
+  --stream-tune           通用长连接保活（行情/WebSocket 等长时间挂着的连接）：Xray connIdle 1800s、两核 TCP keepalive 30s/15s。STREAM_TUNE
+  --no-stream-tune        关闭
+  --tcp-tune              通用 TCP sysctl（/etc/sysctl.d/99-edge-tcp.conf：空闲不慢启动、MTU 探测、keepalive、16MB 缓冲上限）。TCP_TUNE
+  --no-tcp-tune           关闭（删文件并恢复启用前的 sysctl 值）
+  --rithmic-pin           Rithmic/ATAS 专用：config/direct-pin-*.txt 钉死本机 direct（排在 WARP 规则前），
+                          gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（规则指向 PROXY）。不用 Rithmic 不要开。RITHMIC_PIN
+  --no-rithmic-pin        关闭
   --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $EDGE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
   --no-auto-updates       不启用 unattended-upgrades（默认启用：仅安全更新、不自动重启、不动 cloudflare-warp）
   --no-ssh-hardening      不写 sshd 加固 drop-in（X11/转发/MaxAuthTries/LoginGraceTime/ClientAlive）
@@ -51,7 +59,7 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
                           安全闸：root 的 authorized_keys 必须有有效公钥，否则拒绝；重载 sshd 时挂 systemd-run 自动回滚定时器，
                           用临时密钥开一条全新会话验证成功、并确认密码登录被拒后才取消定时器；任一步失败立即回滚
   --no-key-only           恢复密码登录（删除 05-key-only.conf，记入 state.env）
-  --provider NAME         服务商名（如 DigitalVirt）：客户端节点名加前缀，并额外产出 NAME.yaml / NAME.json / NAME-hy2.txt 交付副本（记入 state.env）
+  --provider NAME         服务商名（如 MyVPS）：客户端节点名加前缀，并额外产出 NAME.yaml / NAME.json / NAME-hy2.txt 交付副本（记入 state.env）
   --up-mbps N / --down-mbps N  客户端 HY2 声明带宽（默认 100/300；任一为 0 = 不写，客户端用 BBR，适合不限速线路；记入 state.env）
   --cert-alert-days N     证书剩余天数低于 N 时 edge-cert-check 告警（默认 14）
   --skip-cert             不申请 Let's Encrypt，改用自签名证书（容器/测试/无公网场景）
@@ -96,6 +104,12 @@ while [ $# -gt 0 ]; do
     --ai-ip-rules) AI_IP_RULES=1; shift;;
     --google-via-warp) GOOGLE_VIA_WARP=1; shift;;
     --no-google-via-warp) GOOGLE_VIA_WARP=0; shift;;
+    --stream-tune) STREAM_TUNE=1; shift;;
+    --no-stream-tune) STREAM_TUNE=0; shift;;
+    --tcp-tune) TCP_TUNE=1; shift;;
+    --no-tcp-tune) TCP_TUNE=0; shift;;
+    --rithmic-pin) RITHMIC_PIN=1; shift;;
+    --no-rithmic-pin) RITHMIC_PIN=0; shift;;
     --no-auto-updates) AUTO_UPDATES=0; shift;;
     --no-ssh-hardening) SSH_HARDEN=0; shift;;
     --provider) PROVIDER_NAME="$2"; export PROVIDER_NAME; shift 2;;
@@ -246,6 +260,8 @@ install_file "$R/etc/modules-load.d/edge-conntrack.conf" /etc/modules-load.d/edg
 modprobe nf_conntrack >/dev/null 2>&1 || true
 install_file "$R/etc/sysctl.d/99-edge-net.conf" /etc/sysctl.d/99-edge-net.conf 644 || true
 sysctl -p /etc/sysctl.d/99-edge-net.conf >/dev/null 2>&1 || warn "  部分网络 sysctl 未能立即生效（容器内常见；真机应全部生效）"
+if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-edge-tcp.conf"; log "  TCP_TUNE=1: 99-edge-tcp.conf 已应用"
+else tcp_tune_remove; fi
 
 # ---------- 3. Xray ----------
 step "3/10 Xray $XRAY_VERSION"

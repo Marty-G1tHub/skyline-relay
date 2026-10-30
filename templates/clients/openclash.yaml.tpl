@@ -65,6 +65,7 @@ rules:
   # VPS 自身 / 证书域名直连，避免回环
   - IP-CIDR,@@SERVER_IP@@/32,DIRECT,no-resolve
   - DOMAIN-SUFFIX,@@SNI_DIRECT_RULE@@,DIRECT
+@@CLASH_RITHMIC_RULES@@
   # 私网 / 本地
   - GEOIP,LAN,DIRECT,no-resolve
   - DOMAIN-SUFFIX,local,DIRECT

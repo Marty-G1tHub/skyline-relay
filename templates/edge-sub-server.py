@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """skyline-relay 订阅端点：只在 TCP 443 上用现有 Let's Encrypt 证书，按「随机 token 路径」提供几个静态文件。
 
-  GET /<token>/openclash.yaml   -> OpenClash / Mihomo 配置
+  GET /<token>/openclash.yaml   -> OpenClash / Mihomo 配置（普通版）
+  GET /<token>/openclash-rithmic.yaml -> 电脑行情优化版（仅 RITHMIC_PIN=1 时存在，否则 404）
   GET /<token>/singbox.json     -> NetProxy (sing-box) 节点订阅 {"outbounds":[...]}
   GET /<token>/hy2.txt          -> hysteria2:// 分享链接（明文）
   GET /<token>/hy2.b64          -> 同上 base64（v2rayN 风格订阅）
@@ -14,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ALLOWED = {
     "openclash.yaml": "text/yaml; charset=utf-8",
+    "openclash-rithmic.yaml": "text/yaml; charset=utf-8",
     "singbox.json": "application/json; charset=utf-8",
     "hy2.txt": "text/plain; charset=utf-8",
     "hy2.b64": "text/plain; charset=utf-8",

@@ -71,6 +71,9 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 | `--with-reality` / `--no-reality` / `--reality-dest HOST` | REALITY(sing-box, TCP 443)，默认开，伪装 `addons.mozilla.org` |
 | `--reality-port N` | REALITY 监听的 TCP 端口（默认 443；如 443 被某运营商干扰时用 8443）。记入 state.env（`REALITY_PORT`），nft 自动放行新端口，TCP 443 仍放行（证书签发/续期），客户端文件同步改端口 |
 | `--google-via-warp` / `--no-google-via-warp` | Google 全家（`config/google-domains.txt`）也走 WARP：UDP/QUIC 丢弃、TCP→WARP、fail-closed；用于 IP 被 Google 判成大陆（google.com 跳 google.com.hk、手机 Gemini 地区不可用）。默认关，记入 state.env（`GOOGLE_VIA_WARP`），客户端文件不变。见 AGENTS.md |
+| `--stream-tune` / `--no-stream-tune` | 可选，默认关：通用长连接保活（Xray connIdle 1800s、两核 TCP keepalive 30s/15s），记入 state.env（`STREAM_TUNE`） |
+| `--tcp-tune` / `--no-tcp-tune` | 可选，默认关：通用 TCP sysctl，单独文件 `/etc/sysctl.d/99-edge-tcp.conf`；关闭时删文件并恢复启用前的值（`TCP_TUNE`） |
+| `--rithmic-pin` / `--no-rithmic-pin` | 可选，默认关，**只给 Rithmic/ATAS 用户**：`config/direct-pin-*.txt` 在服务端钉死 direct（排在 WARP 前），并另出电脑优化版订阅 `openclash-rithmic.yaml`（`RITHMIC_PIN`）。见 AGENTS.md「可选调优」 |
 | `--provider NAME` | 服务商名：客户端节点名加前缀，额外产出 `NAME.yaml` / `NAME.json` / `NAME-hy2.txt` 交付副本（记入 state.env） |
 | `--up-mbps N` / `--down-mbps N` | 客户端 HY2 声明带宽（默认 100/300）；任一为 0 = 不写、客户端用 BBR（不限速线路用 0），记入 state.env |
 | `--masq proxy\|string\|none` / `--masq-url` | HY2 伪装（默认 proxy→`https://www.wikipedia.org`） |
@@ -90,7 +93,8 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 | 文件 | 用途 |
 |---|---|
 | `openclash.yaml` | OpenClash/Mihomo：组 `PROXY`，`MATCH,PROXY`，AI 域名 UDP `REJECT`，VPS IP/域名 `DIRECT`；生成时用 `mihomo -t` 校验（有 mihomo 时） |
-| `singbox.json` | NetProxy / sing-box 节点 `{"outbounds":[...]}`；订阅：`sub add <名称> <URL>` |
+| `openclash-rithmic.yaml` | 仅 `RITHMIC_PIN=1`：电脑行情优化版 = 普通版 + Rithmic/ATAS（`config/direct-pin-*.txt`）`DOMAIN-SUFFIX`/`IP-CIDR(no-resolve)` 规则，直接指向 `PROXY`，排在 GEOIP/MATCH 前，不另建分组；`--provider X` 时副本 `X-Rithmic.yaml` |
+| `singbox.json` | 手机 NetProxy / sing-box 节点（不含 Rithmic 规则） `{"outbounds":[...]}`；订阅：`sub add <名称> <URL>` |
 | `hy2.txt` / `hy2.b64` | `hysteria2://`（及 `vless://` REALITY）分享链接 / base64 |
 
 节点：`HY2-EDGE-WARP`（443）、`-HOP`（端口跳跃）、`VLESS-REALITY-EDGE`（TCP **443**，或 `--reality-port` 指定的端口）。
@@ -129,6 +133,7 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 - 每次 `deploy-edge.sh` 覆盖文件前都备份到 `/root/edge/backup/<时间>/rootfs/...`。
 - `tools/rotate-secrets.sh`：轮换 HY2 密码、REALITY UUID/x25519/shortId（订阅 token），备份→部署→verify→失败自动回滚；`--prune` 只留本次备份，`--rollback DIR` 还原。
 - `tools/rollback.sh --list`；`tools/rollback.sh <时间>` 把配置文件放回并重载服务（不卸载软件）。
+- 可选调优（`--stream-tune` / `--tcp-tune` / `--rithmic-pin`）一键关闭：`tools/apply-stream-tune.sh --disable`（恢复默认 Xray/sing-box 配置、删 `99-edge-tcp.conf` 并恢复 sysctl）。
 - Xray 配置自动回滚：`xray -test` 不通过不会替换线上配置；启动失败自动还原上一个配置。
 - SSH：22 默认并存直到你确认；如被锁在外面，用云厂商 VNC/控制台，改 `/etc/ssh/sshd_config.d/10-edge-port.conf`。
 
@@ -136,9 +141,9 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 
 ```
 deploy-edge.sh  gen-clients.sh  verify-edge.sh        # 三个入口（deploy 一键，自动调用后两者）
-config/   versions.env(钉死版本+校验和)  ai-domains.txt  google-domains.txt  static-socks-domains.txt
+config/   versions.env(钉死版本+校验和)  ai-domains.txt  google-domains.txt  static-socks-domains.txt  direct-pin-{domains,cidrs}.txt（仅 --rithmic-pin）
 templates/ 全部服务器文件与客户端文件模板（无秘密）
-lib/common.sh   tools/{set-static-socks,drop-fallback,rollback,rotate-secrets}.sh
+lib/common.sh   tools/{set-static-socks,drop-fallback,rollback,rotate-secrets,apply-stream-tune}.sh
 scripts/  test-local.sh test-container.sh test-live-diff.sh scan-secrets.sh install-hooks.sh pin-acme.sh
 .githooks/  pre-commit pre-push（scan-secrets 强制；scripts/install-hooks.sh 启用）
 docs/     live-vs-kit.md（与线上差异）  test-evidence.md（测过什么）

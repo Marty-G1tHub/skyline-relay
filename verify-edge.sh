@@ -91,6 +91,9 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
   if [ -z "${GOOGLE_VIA_WARP:-}" ]; then
     jq -e '[.routing.rules[]|select(.outboundTag=="warp-official" and has("domain"))|.domain[]]|index("domain:googleapis.com")' "$C" >/dev/null 2>&1 && GOOGLE_VIA_WARP=1 || GOOGLE_VIA_WARP=0
   fi
+  if [ -z "${STREAM_TUNE:-}" ]; then jq -e '.policy.levels["0"].connIdle == 1800' "$C" >/dev/null 2>&1 && STREAM_TUNE=1 || STREAM_TUNE=0; fi
+  if [ -z "${RITHMIC_PIN:-}" ]; then jq -e '[.routing.rules[]|select(.outboundTag=="direct")|(.domain // [])[]]|index("domain:rithmic.com")' "$C" >/dev/null 2>&1 && RITHMIC_PIN=1 || RITHMIC_PIN=0; fi
+  if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-edge-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
   [ -d /etc/apt/apt.conf.d ] && { [ -e /etc/apt/apt.conf.d/52edge-unattended ] && AUTO_UPDATES=1 || AUTO_UPDATES=0; }
 fi
 resolve_params
@@ -219,6 +222,24 @@ if [ "$GOOGLE_VIA_WARP" = 1 ]; then
 else
   chk "Google 全家未走 WARP (GOOGLE_VIA_WARP=0)" bash -c "! jq -e '[.routing.rules[]|select(has(\"domain\"))|.domain[]]|index(\"domain:googleapis.com\")' $C"
 fi
+if [ "$STREAM_TUNE" = 1 ]; then
+  chk "长连接调优: Xray connIdle=1800 / direct keepalive 30s (STREAM_TUNE=1)" bash -c "jq -e '.policy.levels[\"0\"].connIdle==1800 and ([.outbounds[]|select(.tag==\"direct\")|.streamSettings.sockopt.tcpKeepAliveIdle]==[30])' $C"
+else
+  chk "长连接调优未启用 (STREAM_TUNE=0): 无 policy 覆盖" bash -c "jq -e '.policy == null' $C"
+fi
+if [ "$RITHMIC_PIN" = 1 ]; then
+  chk "Rithmic/ATAS 钉死 direct，且排在 WARP 规则之前 (RITHMIC_PIN=1)" bash -c "jq -e '([.routing.rules|to_entries[]|select(.value.outboundTag==\"direct\" and ((.value.domain // [])|index(\"domain:rithmic.com\")))|.key]|first) < ([.routing.rules|to_entries[]|select(.value.outboundTag==\"warp-official\")|.key]|first)' $C"
+else
+  chk "Rithmic/ATAS 钉死未启用 (RITHMIC_PIN=0)" bash -c "! jq -e '[.routing.rules[]|(.domain // [])[]]|index(\"domain:rithmic.com\")' $C"
+fi
+if [ "$TCP_TUNE" = 1 ]; then
+  chk "TCP sysctl 调优文件存在 (TCP_TUNE=1): /etc/sysctl.d/99-edge-tcp.conf" test -f /etc/sysctl.d/99-edge-tcp.conf
+  if ! systemd-detect-virt -cq 2>/dev/null; then
+    chk "sysctl: TCP 长连接 slow_start_after_idle=0 / mtu_probing=1 / keepalive_time<=300" bash -c "[ \$(sysctl -n net.ipv4.tcp_slow_start_after_idle) = 0 ] && [ \$(sysctl -n net.ipv4.tcp_mtu_probing) -ge 1 ] && [ \$(sysctl -n net.ipv4.tcp_keepalive_time) -le 300 ]"
+  fi
+else
+  chk "TCP sysctl 调优未启用 (TCP_TUNE=0): 无 99-edge-tcp.conf" bash -c "[ ! -e /etc/sysctl.d/99-edge-tcp.conf ]"
+fi
 if [ "$MASQ_MODE" != none ]; then chk "HY2 伪装(masquerade)已配置: $MASQ_MODE" bash -c "jq -e '.inbounds[]|select(.protocol==\"hysteria\")|.streamSettings.hysteriaSettings.masquerade.type==\"$MASQ_MODE\"' $C"; else wrn "HY2 未配置伪装(masquerade)"; fi
 if [ "$ACCESS_LOG" = off ]; then
   chk "xray 访问日志已关闭" bash -c "jq -e '.log.access==\"none\"' $C"
@@ -237,6 +258,12 @@ if [ "$REALITY_ENABLE" = 1 ]; then
     chk "REALITY: Google 全家 UDP(QUIC) reject / TCP → warp-official (GOOGLE_VIA_WARP=1)" bash -c "jq -e '([.route.rules[]|select(.action==\"reject\" and .network==\"udp\" and ((.domain_suffix // [])|index(\"googleapis.com\")))]|length>=1) and ([.route.rules[]|select(.outbound==\"warp-official\" and ((.domain_suffix // [])|index(\"google.com\")))]|length>=1)' $SB"
   else
     chk "REALITY: Google 全家未走 WARP (GOOGLE_VIA_WARP=0)" bash -c "! jq -e '[.route.rules[]|select(has(\"domain_suffix\"))|.domain_suffix[]]|index(\"googleapis.com\")' $SB"
+  fi
+  if [ "$STREAM_TUNE" = 1 ]; then
+    chk "REALITY 长连接调优: 入站/direct keepalive 30s" bash -c "jq -e '.inbounds[0].tcp_keep_alive==\"30s\" and ([.outbounds[]|select(.tag==\"direct\")|.tcp_keep_alive]==[\"30s\"])' $SB"
+  fi
+  if [ "$RITHMIC_PIN" = 1 ]; then
+    chk "REALITY: Rithmic/ATAS 钉死 direct 在 WARP 规则前 (RITHMIC_PIN=1)" bash -c "jq -e '([.route.rules|to_entries[]|select(.value.outbound==\"direct\" and ((.value.domain_suffix // [])|index(\"rithmic.com\")))|.key]|first) < ([.route.rules|to_entries[]|select(.value.outbound==\"warp-official\")|.key]|first)' $SB"
   fi
   [ -e /usr/local/etc/xray/reality.json ] && wrn "存在旧 xray REALITY 配置 /usr/local/etc/xray/reality.json（含私钥，已弃用；重跑 deploy-edge.sh 会销毁）"
   [ -e /etc/systemd/system/xray@.service ] && wrn "存在旧 xray 实例模板 /etc/systemd/system/xray@.service（已弃用；重跑 deploy-edge.sh 会删除）"

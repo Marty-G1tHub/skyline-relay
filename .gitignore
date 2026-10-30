@@ -13,3 +13,4 @@ state.env
 *.orig
 .scan-extra
 rootfs/
+__pycache__/

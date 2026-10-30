@@ -21,7 +21,7 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP"
+STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE"
 SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID"
 
 load_state() {
@@ -31,6 +31,11 @@ load_state() {
   done
   # shellcheck source=/dev/null
   [ -r "$STATE_FILE" ] && . "$STATE_FILE"
+  # 兼容旧版 state.env：旧 STREAM_TUNE=1 曾同时包含 Rithmic/ATAS 钉死与 TCP sysctl；拆分后旧机器保持原行为（逐字节不变）
+  if [ -r "$STATE_FILE" ] && grep -q '^STREAM_TUNE=1$' "$STATE_FILE"; then
+    grep -q '^RITHMIC_PIN=' "$STATE_FILE" || RITHMIC_PIN=1
+    grep -q '^TCP_TUNE=' "$STATE_FILE" || TCP_TUNE=1
+  fi
   # shellcheck source=/dev/null
   [ -r "$SECRETS_FILE" ] && . "$SECRETS_FILE"
   for v in $saved; do eval "$v=\${_keep_$v}"; done
@@ -82,7 +87,7 @@ pick_random_ssh_port() {
 
 # ---------- 模板渲染 ----------
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
-TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES"
+TPL_VARS="HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES"
 render_tpl() { # template-file ; reads variables from environment
   local f="$1" c v val
   [ -r "$f" ] || die "模板不存在: $f"
@@ -110,6 +115,21 @@ google_domains_json() { # $1 = xray|plain
     if [ "$1" = xray ]; then domains_json_xray "$KIT_DIR/config/google-domains.txt"; else domains_list "$KIT_DIR/config/google-domains.txt" | jq -R . | jq -s .; fi
   else echo '[]'; fi
 }
+
+# 三个互相独立、默认全部关闭的可选项（不用 Rithmic / 不在意长连接的部署什么都不用开，渲染与原来逐字节一致）：
+#   STREAM_TUNE=1（--stream-tune）通用长连接保活：Xray policy connIdle 300s→1800s、direct 出站 TCP keepalive 30s/15s；
+#                 sing-box 入站与 direct 出站 TCP keepalive 30s/15s。与任何具体服务/线路无关。需要重启 xray + sb-reality。
+#   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-edge-tcp.conf：slow_start_after_idle=0、mtu_probing、keepalive、
+#                 notsent_lowat、16MB rmem/wmem 上限）。只需 sysctl -p；关闭时删文件并恢复启用前的值。
+#   RITHMIC_PIN=1（--rithmic-pin）Rithmic/ATAS 专用：两核把 config/direct-pin-domains.txt + direct-pin-cidrs.txt 钉死 direct，
+#                 排在 AI/Google→WARP 规则之前；gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml。需要重启 xray + sb-reality。
+#   已部署机器单独开关：tools/apply-stream-tune.sh（--check / --apply / --disable，见脚本头部）。
+direct_pin_domains_json() { # $1 = xray|plain ; RITHMIC_PIN!=1 -> []
+  if [ "${RITHMIC_PIN:-0}" = 1 ]; then
+    if [ "$1" = xray ]; then domains_json_xray "$KIT_DIR/config/direct-pin-domains.txt"; else domains_json_plain "$KIT_DIR/config/direct-pin-domains.txt"; fi
+  else echo '[]'; fi
+}
+direct_pin_cidrs_json() { if [ "${RITHMIC_PIN:-0}" = 1 ]; then domains_list "$KIT_DIR/config/direct-pin-cidrs.txt" | jq -R . | jq -s .; else echo '[]'; fi; }
 
 xray_tags() { if [ -n "${FALLBACK_PORT:-}" ]; then echo '["hy2-xr","hy2-xr-tmp"]'; else echo '["hy2-xr"]'; fi; }
 
@@ -144,6 +164,9 @@ render_xray_config() { # -> stdout ; 需要 HY2_PASSWORD HY2_PORT DOMAIN [FALLBA
     --argjson masq "$(masq_json)" \
     --argjson aiip "$(ai_ips_json)" \
     --argjson goog "$(google_domains_json xray)" \
+    --argjson pind "$(direct_pin_domains_json xray)" \
+    --argjson pinc "$(direct_pin_cidrs_json)" \
+    --arg stune "${STREAM_TUNE:-0}" \
     --arg accesslog "${ACCESS_LOG:-off}" '
       .inbounds[0].port = $hy2
       | (if $masq != null then .inbounds[0].streamSettings.hysteriaSettings.masquerade = $masq else . end)
@@ -154,6 +177,16 @@ render_xray_config() { # -> stdout ; 需要 HY2_PASSWORD HY2_PORT DOMAIN [FALLBA
       | .routing.rules |= map(
           (if .inboundTag == ["@@INBOUND_TAGS@@"] then .inboundTag = $tags else . end)
           | (if .domain == ["@@AI_DOMAINS@@"] then .domain = $ai else . end))
+      | (if $stune == "1" then
+          .policy = {levels:{"0":{handshake:4, connIdle:1800, uplinkOnly:2, downlinkOnly:5}}}
+          | .outbounds |= map(if .tag == "direct" then .streamSettings = {sockopt:{tcpKeepAliveIdle:30, tcpKeepAliveInterval:15}} else . end)
+        else . end)
+      | (if ($pind | length) > 0 or ($pinc | length) > 0 then
+          .routing.rules = ([.routing.rules[0]]
+              + (if ($pind | length) > 0 then [{type:"field",inboundTag:$tags,domain:$pind,outboundTag:"direct"}] else [] end)
+              + (if ($pinc | length) > 0 then [{type:"field",inboundTag:$tags,ip:$pinc,outboundTag:"direct"}] else [] end)
+              + .routing.rules[1:])
+        else . end)
       | (if ($goog | length) > 0 then .routing.rules += [
           {type:"field",inboundTag:$tags,domain:$goog,network:"udp",outboundTag:"block"},
           {type:"field",inboundTag:$tags,domain:$goog,network:"tcp",outboundTag:"warp-official"}] else . end)
@@ -188,6 +221,9 @@ render_reality_config() { # -> stdout ; 需要 REALITY_UUID REALITY_PRIVATE_KEY 
     --argjson warp "$WARP_SOCKS_PORT" --argjson rport "${REALITY_PORT:-443}" \
     --argjson ai "$(domains_json_plain "$KIT_DIR/config/ai-domains.txt")" \
     --argjson goog "$(google_domains_json plain)" \
+    --argjson pind "$(direct_pin_domains_json plain)" \
+    --argjson pinc "$(direct_pin_cidrs_json)" \
+    --arg stune "${STREAM_TUNE:-0}" \
     --argjson sd "$(if [ -n "${STATIC_SOCKS_HOST:-}" ]; then domains_json_plain "$KIT_DIR/config/static-socks-domains.txt"; else echo '[]'; fi)" \
     --arg sh "${STATIC_SOCKS_HOST:-}" --argjson sp "${STATIC_SOCKS_PORT:-0}" --arg su "${STATIC_SOCKS_USER:-}" --arg sw "${STATIC_SOCKS_PASS:-}" '
     {
@@ -196,9 +232,10 @@ render_reality_config() { # -> stdout ; 需要 REALITY_UUID REALITY_PRIVATE_KEY 
         type:"vless", tag:"reality-in", listen:"::", listen_port:$rport,
         users:[{uuid:$uuid, flow:"xtls-rprx-vision"}],
         tls:{enabled:true, server_name:$dest,
-             reality:{enabled:true, handshake:{server:$dest, server_port:443}, private_key:$pk, short_id:[$sid]}}}],
+             reality:{enabled:true, handshake:{server:$dest, server_port:443}, private_key:$pk, short_id:[$sid]}}}
+        + (if $stune == "1" then {tcp_keep_alive:"30s", tcp_keep_alive_interval:"15s"} else {} end)],
       outbounds: ([
-        {type:"direct", tag:"direct"},
+        ({type:"direct", tag:"direct"} + (if $stune == "1" then {tcp_keep_alive:"30s", tcp_keep_alive_interval:"15s"} else {} end)),
         {type:"socks", tag:"warp-official", server:"127.0.0.1", server_port:$warp, version:"5"}]
         + (if $sh != "" then [{type:"socks", tag:"static-socks", server:$sh, server_port:$sp, version:"5"}
               + (if $su != "" then {username:$su, password:$sw} else {} end)] else [] end)),
@@ -206,6 +243,8 @@ render_reality_config() { # -> stdout ; 需要 REALITY_UUID REALITY_PRIVATE_KEY 
         rules: ([
           {action:"sniff"},
           {ip_is_private:true, action:"reject"}]
+          + (if ($pind | length) > 0 then [{domain_suffix:$pind, outbound:"direct"}] else [] end)
+          + (if ($pinc | length) > 0 then [{ip_cidr:$pinc, outbound:"direct"}] else [] end)
           + (if $sh != "" then [{domain_suffix:$sd, outbound:"static-socks"}] else [] end)
           + [
           {domain_suffix:$ai, network:"udp", action:"reject"},
@@ -289,6 +328,7 @@ render_all() {
   render_tpl "$TPL_DIR/logrotate-xray-edge.tpl" > "$out/etc/logrotate.d/xray-edge"
   render_tpl "$TPL_DIR/sysctl-99-bbr.conf.tpl" > "$out/etc/sysctl.d/99-bbr.conf"
   render_tpl "$TPL_DIR/sysctl-99-edge-net.conf.tpl" > "$out/etc/sysctl.d/99-edge-net.conf"
+  if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-edge-tcp.conf.tpl" > "$out/etc/sysctl.d/99-edge-tcp.conf"; fi
   mkdir -p "$out/etc/modules-load.d"; render_tpl "$TPL_DIR/modules-load-edge.conf.tpl" > "$out/etc/modules-load.d/edge-conntrack.conf"
   render_tpl "$TPL_DIR/sshd-20-edge-hardening.conf.tpl" > "$out/etc/ssh/sshd_config.d/20-edge-hardening.conf"
   if [ "${KEY_ONLY:-0}" = 1 ]; then render_tpl "$TPL_DIR/sshd-05-key-only.conf.tpl" > "$out/etc/ssh/sshd_config.d/05-key-only.conf"; fi
@@ -334,6 +374,9 @@ resolve_params() { # 在 load_state 之后调用
   : "${REALITY_DEST:=addons.mozilla.org}"
   : "${REALITY_PORT:=443}"          # REALITY 入站 TCP 端口（可选 --reality-port；默认 443）
   : "${AI_IP_RULES:=0}"
+  : "${STREAM_TUNE:=0}"             # 1 = 通用长连接保活（connIdle/keepalive）；需重启 xray+sb-reality
+  : "${TCP_TUNE:=0}"                # 1 = 通用 TCP sysctl（99-edge-tcp.conf）
+  : "${RITHMIC_PIN:=0}"             # 1 = Rithmic/ATAS 钉死 direct + 电脑优化版订阅；需重启 xray+sb-reality
   : "${GOOGLE_VIA_WARP:=0}"         # 1 = Google 全家域名(config/google-domains.txt)也走 WARP（TCP，fail-closed）+ UDP 丢弃
   : "${AUTO_UPDATES:=1}"
   : "${CERT_ALERT_DAYS:=14}"
@@ -373,6 +416,9 @@ resolve_params() { # 在 load_state 之后调用
   fi
   case "$REALITY_ENABLE" in 0|1) ;; *) die "REALITY_ENABLE 0|1";; esac
   case "$GOOGLE_VIA_WARP" in 0|1) ;; *) die "GOOGLE_VIA_WARP 只能 0|1";; esac
+  case "$STREAM_TUNE" in 0|1) ;; *) die "STREAM_TUNE 只能 0|1";; esac
+  case "$TCP_TUNE" in 0|1) ;; *) die "TCP_TUNE 只能 0|1";; esac
+  case "$RITHMIC_PIN" in 0|1) ;; *) die "RITHMIC_PIN 只能 0|1";; esac
   is_valid_port "$REALITY_PORT" || die "REALITY_PORT 非法: $REALITY_PORT"
   if [ "$REALITY_ENABLE" = 1 ]; then
     [ "$REALITY_PORT" != 22 ] && [ "$REALITY_PORT" != "${SSH_PORT:-}" ] || die "REALITY_PORT 不能是 22 或 SSH 端口"
@@ -383,4 +429,32 @@ resolve_params() { # 在 load_state 之后调用
   [[ "$REALITY_DEST" =~ ^[A-Za-z0-9.-]+$ ]] || die "REALITY_DEST 必须是域名(不含端口)"
   [[ "$CERT_ALERT_DAYS" =~ ^[0-9]+$ ]] || die "CERT_ALERT_DAYS 非法"
   if [ -n "${STATIC_SOCKS_HOST:-}" ]; then is_valid_port "${STATIC_SOCKS_PORT:-x}" || die "STATIC_SOCKS_PORT 缺失/非法"; fi
+}
+
+# ---------- 可选 TCP sysctl（TCP_TUNE）安装 / 移除（启用前的值存到 $EDGE_DIR/tcp-tune.orig，关闭时恢复） ----------
+TCP_TUNE_KEYS="net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes net.ipv4.tcp_notsent_lowat net.ipv4.tcp_rmem net.ipv4.tcp_wmem"
+tcp_tune_install() { # $1 = 渲染好的 99-edge-tcp.conf
+  local k orig="$EDGE_DIR/tcp-tune.orig"
+  # 只在“尚未调优”时记录原值（旧版把这些行放在 99-edge-net.conf，运行值已是调优值时不记录，关闭时回落到内核默认值）
+  if [ ! -e /etc/sysctl.d/99-edge-tcp.conf ] && [ ! -e "$orig" ] && [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" != 0 ]; then
+    mkdir -p "$EDGE_DIR"; for k in $TCP_TUNE_KEYS; do printf '%s=%s\n' "$k" "$(sysctl -n "$k" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/ $//')"; done > "$orig"; chmod 600 "$orig"
+  fi
+  install -m 644 "$1" /etc/sysctl.d/99-edge-tcp.conf
+  sysctl -p /etc/sysctl.d/99-edge-tcp.conf >/dev/null 2>&1 || warn "  部分 TCP sysctl 未能立即生效（容器内常见）"
+}
+tcp_tune_remove() { # 删除 99-edge-tcp.conf 并恢复启用前的值（没有记录时用内核默认值）
+  local k v orig="$EDGE_DIR/tcp-tune.orig"
+  [ -e /etc/sysctl.d/99-edge-tcp.conf ] || [ -e "$orig" ] || [ "${1:-}" = force ] \
+    || [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" = 0 ] || return 0   # 最后一项：旧版残留的运行值
+  rm -f /etc/sysctl.d/99-edge-tcp.conf
+  declare -A def=([net.ipv4.tcp_slow_start_after_idle]=1 [net.ipv4.tcp_mtu_probing]=0 [net.ipv4.tcp_keepalive_time]=7200
+    [net.ipv4.tcp_keepalive_intvl]=75 [net.ipv4.tcp_keepalive_probes]=9 [net.ipv4.tcp_notsent_lowat]=4294967295
+    [net.ipv4.tcp_rmem]="4096 131072 6291456" [net.ipv4.tcp_wmem]="4096 16384 4194304")
+  for k in $TCP_TUNE_KEYS; do
+    v="${def[$k]}"; [ -r "$orig" ] && v=$(awk -F= -v k="$k" '$1==k{print substr($0,length(k)+2)}' "$orig" | tail -1) && [ -n "$v" ] || v="${def[$k]}"
+    sysctl -w "$k=$v" >/dev/null 2>&1 || warn "  无法恢复 $k"
+  done
+  rm -f "$orig"
+  # 其它 sysctl.d 文件里若有同名键（例如旧版 99-edge-net.conf），以文件为准重新加载
+  sysctl --system >/dev/null 2>&1 || true
 }

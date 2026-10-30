@@ -80,7 +80,7 @@ umask 077; mkdir -p ~/edge-clients && scp -P $P -r root@$IP:/root/edge/clients/.
 unset SSHPASS
 ```
 
-- 产物：`openclash.yaml`、`singbox.json`（NetProxy）、`hy2.txt`/`hy2.b64`（hy2 链接 + REALITY `vless://` 链接）。把文件交给用户，**不要自己动用户的路由器/手机**。
+- 产物：`openclash.yaml`（电脑普通版）、`RITHMIC_PIN=1` 时另有 `openclash-rithmic.yaml`（电脑行情优化版：Rithmic/ATAS 规则指向 `PROXY`，不另建分组）、`singbox.json`（手机 NetProxy，不含 Rithmic 规则）、`hy2.txt`/`hy2.b64`（hy2 链接 + REALITY `vless://` 链接）。把文件交给用户，**不要自己动用户的路由器/手机**。
 - 之后任何端口/选项变化，都要让用户**重新导入**新的配置/订阅。
 - 汇报时说明：哪些是 verify 实测通过的（REALITY：sing-box 与 xray 客户端各一次、AI 域名 warp=on；HY2：sing-box 客户端 443/24443），哪些没测（例如用户本地网络到服务器的链路、云面板是否放行跳跃段 UDP）。
 
@@ -110,14 +110,14 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 
 ```bash
 ./gen-clients.sh --out /root/edge/clients       # 在服务器上，自动读取 state.env/secrets
-# 产物: openclash.yaml / singbox.json / hy2.txt / hy2.b64   （含密码，600，勿提交；deploy 结束时已自动生成一份在 /root/edge/clients）
+# 产物: openclash.yaml [/ openclash-rithmic.yaml（RITHMIC_PIN=1）] / singbox.json / hy2.txt / hy2.b64   （含密码，600，勿提交；deploy 结束时已自动生成一份在 /root/edge/clients）
 ```
 
 - OpenClash：把 `openclash.yaml` 交给用户上传（或用订阅 URL）；已用 `mihomo -t` 校验。组名 `PROXY`，`MATCH,PROXY`，AI 域名 UDP `REJECT`，VPS IP/域名 `DIRECT`（防环路）。
 - NetProxy (sing-box)：`singbox.json` 是 `{"outbounds":[...]}` 节点；订阅用 `sub add <名称> <URL>`。
 - 其它：`hy2.txt` 是 `hysteria2://` 链接，`hy2.b64` 是 base64（v2rayN 类）。
 - **订阅端点（可选，默认关闭）**：部署时加 `--with-subscription`，在 TCP 443 上提供
-  `https://<域名>/<随机token>/{openclash.yaml,singbox.json,hy2.b64}`（只这几个文件，其它一律 404，不打访问日志，不开新端口；HY2 用 UDP 443 不冲突）。URL 在部署输出里打印，**把它当密码对待**，只交给用户本人。
+  `https://<域名>/<随机token>/{openclash.yaml,openclash-rithmic.yaml,singbox.json,hy2.b64}`（优化版仅 RITHMIC_PIN=1 时存在）（只这几个文件，其它一律 404，不打访问日志，不开新端口；HY2 用 UDP 443 不冲突）。URL 在部署输出里打印，**把它当密码对待**，只交给用户本人。
 - **带宽（HY2 客户端）**：`--up-mbps N --down-mbps N`（`deploy-edge.sh` 或 `gen-clients.sh`；记入 state.env 的 `UP_MBPS`/`DOWN_MBPS`，默认 100/300）会写进 yaml 的 `up:`/`down:` 和 json 的 `up_mbps`/`down_mbps`，客户端据此用 Brutal 定速。**任一为 0 = 都不写**，客户端用 BBR——线路不限速、或不知道真实带宽时用 0（声明得比真实带宽大会在丢包线路上自我拥塞，声明小则白白限速）。只改客户端文件，不动服务端，改后在服务器上重跑 `gen-clients.sh --out /root/edge/clients` 即可。
 - **服务商名 / 交付文件名（`--provider NAME`，记入 state.env 的 `PROVIDER_NAME`；只允许字母数字 . _ -）**：节点名加前缀 `NAME-`（如 `NAME-HY2-EDGE-WARP`、`NAME-VLESS-REALITY-EDGE`），并在输出目录额外生成 `NAME.yaml` / `NAME.json` / `NAME-hy2.txt`（与 `openclash.yaml` / `singbox.json` / `hy2.txt` 内容相同，600），发给用户时用这些带服务商名的文件，用户一眼分得清是哪台。规范文件名不变；`--publish` 订阅端点目录不加副本。多台服务器的订阅不合并，各发各的。
 - 把产物交给用户即可，**不要**自己去改用户路由器。
@@ -141,7 +141,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - 规则不限来源 IP（用户家宽 IP 会变）；服务自身必须有认证。traceroute 回包依赖 `established,related` + 已放行的 ICMP `time-exceeded`（限速 20/s，见 nftables 模板）。
 
 ### REALITY 换端口（`--reality-port N`，默认 443）
-- 何时用：某运营商对本机 TCP 443 的 SYN-ACK 被丢（例：某 BandwagonHost 机器（IP 略）上联通访问 443/tcp 不通，HY2 的 UDP 443 不受影响）。`./deploy-edge.sh --ssh-port <端口> --close-ssh22 [--key-only] --reality-port 8443`；记入 state.env 的 `REALITY_PORT`，之后不带参数重跑保持；改回 `--reality-port 443`。
+- 何时用：某运营商对本机 TCP 443 的 SYN-ACK 被丢（例：某 VPS 上某运营商访问 443/tcp 不通，HY2 的 UDP 443 不受影响）。`./deploy-edge.sh --ssh-port <端口> --close-ssh22 [--key-only] --reality-port 8443`；记入 state.env 的 `REALITY_PORT`，之后不带参数重跑保持；改回 `--reality-port 443`。
 - 渲染进：sing-box 入站 `listen_port`（REALITY 回源目标仍是 `<dest>:443`）、nft `inet edge` 额外一条 `tcp dport N ... comment "reality (REALITY_PORT)"`、`verify-edge.sh`（监听/nft/探测/sing-box+xray 端到端都用新端口）、`gen-clients.sh`（yaml/json/vless 链接端口）。
 - **TCP 443 在 nft 里保持放行**（按设计：acme tls-alpn-01 签发/续期要用；挪走后 443 平时没有监听，只在续期时短暂由 acme 占用）。
 - 校验：不能是 22/SSH 端口/WARP 本地 40000/`EXTRA_TCP_PORTS` 里的端口。REALITY 不在 443 时可与 `--with-subscription`(443) 共存。
@@ -155,6 +155,22 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - 域名清单是显式文件而不是 geosite：sing-box 1.12+ 已删除 geosite，两核共用一份清单才能逐字节比对。新增 Google 域名时改 `config/google-domains.txt` 后重跑 deploy。
 - 校验：`verify-edge.sh` 按 `GOOGLE_VIA_WARP`（state 缺失时从线上 Xray 配置推断）断言两核规则存在/不存在、WARP 域名清单 = AI + Google；端到端在每条 REALITY / HY2 客户端路径上要求 `www.google.com` **不**跳 google.com.hk/hkredirect、`connectivitycheck.gstatic.com/generate_204` 返回 204、`gemini.google.com` 2xx/3xx；另给一行“本机直连 Google 是否跳 hk”的参考基线。
 - 注意：WARP 出口 IP 也可能被 Google 风控（验证码/限流）；这只解决“地区”判定，不保证账号不被限制。
+
+### 可选调优：长连接保活 / TCP sysctl / Rithmic 钉死（默认全关）
+- 三个开关互相独立，默认全部关闭；不开时渲染与没有这些功能时逐字节一致（`scripts/test-local.sh` 对比基线提交断言）。不用 Rithmic 的部署什么都不用做。
+  | 开关（state.env） | 作用 | 生效方式 |
+  |---|---|---|
+  | `--stream-tune`（`STREAM_TUNE`） | 通用：Xray `policy.connIdle` 300→1800s、direct 出站 keepalive 30s/15s；sing-box 入站与 direct keepalive 30s/15s | 重启 xray + sb-reality（各断几秒） |
+  | `--tcp-tune`（`TCP_TUNE`） | 通用：`/etc/sysctl.d/99-edge-tcp.conf`（slow_start_after_idle=0、mtu_probing=1、keepalive 300/30/5、notsent_lowat、16MB rmem/wmem 上限） | 只 `sysctl`；启用前的值存 `/root/edge/tcp-tune.orig`，关闭时恢复 |
+  | `--rithmic-pin`（`RITHMIC_PIN`） | Rithmic/ATAS 专用：`config/direct-pin-domains.txt` + `direct-pin-cidrs.txt` 两核钉死 direct，排在 AI/Google→WARP 之前；`gen-clients.sh` 另出电脑优化版 `openclash-rithmic.yaml`（规则指向 `PROXY`，不另建分组；普通版与手机 json 不变） | 重启 xray + sb-reality |
+- 新部署：`./deploy-edge.sh <原参数> --stream-tune --tcp-tune --rithmic-pin`（按需选）；之后不带参数重跑保持；`--no-*` 关闭。
+- 已部署机器单独开关（不动 sshd/fail2ban/nft/证书/WARP；先看再改，失败自动回滚，改前备份到 `/root/edge-backup-streamtune-*` / `/root/edge-backup-tcptune-*`）：
+  - 查看将变化的项：`tools/apply-stream-tune.sh --check [--rithmic-pin ...]`
+  - 开启：`tools/apply-stream-tune.sh --apply --stream-tune --tcp-tune --rithmic-pin`（或 `--all`）
+  - **一键关闭并恢复默认**：`tools/apply-stream-tune.sh --disable`（三项全关：去掉 connIdle/keepalive 与钉死规则、删 `99-edge-tcp.conf` 并恢复 sysctl；之后重新生成客户端文件，优化版会被删除）
+  - 单项：`--no-rithmic-pin` / `--no-tcp-tune` / `--no-stream-tune`，不写的项保持 state.env 当前值。不带任何选项的 `--apply` 兼容旧用法 = `--stream-tune`。
+- 兼容：旧版 state.env 只有 `STREAM_TUNE=1`（当时一并包含钉死与 sysctl）时，自动视为三项全开，已部署机器行为不变；旧版写在 `99-edge-net.conf` 里的 TCP 行在下次 deploy / apply 时移到 `99-edge-tcp.conf`（或随 `--disable` 删除）。
+- 校验：`verify-edge.sh` 分别断言三项（state 缺失时从线上配置推断）。完整的 Rithmic 线路测试、清单来源与通用 VPS 版本见独立项目 RithmExpress。
 
 ### 仅密钥登录（`--key-only`）
 

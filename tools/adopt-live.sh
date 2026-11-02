@@ -23,7 +23,7 @@ WITH_SUB=0; [ -f /etc/systemd/system/edge-sub.service ] && WITH_SUB=1
 ACME_EMAIL=$(sed -nE "s/^ACCOUNT_EMAIL='?([^']*)'?$/\1/p" /root/.acme.sh/account.conf 2>/dev/null | head -1 || true)
 so=$(jq -r '.outbounds[]|select(.tag=="static-socks")|.settings|"\(.address) \(.port) \(.user // "") \(.pass // "")"' "$C" 2>/dev/null | head -1 || true)
 if [ -n "$so" ]; then read -r STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER STATIC_SOCKS_PASS <<<"$so"; fi
-NODE_NAME="${NODE_NAME:-HY2-EDGE-WARP}"
+NODE_NAME="${NODE_NAME:-HY2-WARP}"
 [ "$WITH_SUB" = 1 ] && [ -f "$EDGE_DIR/sub.env" ] && SUB_TOKEN=$(sed -nE 's/^EDGE_SUB_TOKEN=(.*)$/\1/p' "$EDGE_DIR/sub.env")
 export SERVER_IP DOMAIN SSH_PORT HY2_PORT HY2_PASSWORD FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB NODE_NAME SUB_TOKEN=${SUB_TOKEN:-}
 save_state

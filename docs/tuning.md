@@ -83,11 +83,12 @@
   - 它在 `reality-opts` 里设 `support-x25519mlkem768: true`。mihomo 默认会为兼容老服务端去掉 MLKEM，这个开关让它保留 X25519MLKEM768 混合密钥交换。
   - 它只进 `PROXY` 手选，不进 AUTO、json 或分享链接。原 REALITY 节点不变。
   - 开之前要先在服务端实测握手：ClientHello 带 0x11ec，认证通过，并且服务端无 "invalid connection" 日志。
-- `CLASH_LAYOUT`（默认 `classic`，即上面的行为）。设为 `plain` 时只改 OpenClash/mihomo yaml：
-  - 节点名去掉 `<Provider>-` 前缀；REALITY 节点名取 `CLASH_REALITY_NAME`（空 = `VLESS-REALITY-EDGE`）；PQ 节点名 = `<REALITY 名>-PQ`。
+- `CLASH_LAYOUT`（默认 `classic`，即上面的行为）。设为 `plain` 时主要改 OpenClash/mihomo yaml 的展示名与 AUTO 成员：
+  - yaml 节点名去掉 `<Provider>-` 前缀；REALITY / PQ 基名取 `CLASH_REALITY_NAME`（空 = `VLESS-REALITY`）；PQ 节点名 = `<REALITY 名>-PQ`。
   - 组名为 `AUTO`，成员按「抗封 + 低延迟」排序：HOP → PQ → HY2 → REALITY（PQ 需 `REALITY_PQ_TEST=1`）；PROXY 手选顺序不变。
-  - `PROXY` = AUTO、HY2、HOP、REALITY、PQ、DIRECT。凭据、端口、规则与 classic 逐行一致；json、分享链接逐字节不变。
-- 改 state 后：`gen-clients.sh --provider <名>` 重新生成，客户端重新导入 yaml。
+  - `PROXY` = AUTO、HY2、HOP、REALITY、PQ、DIRECT。凭据、端口、规则与 classic 一致。
+- `CLASH_REALITY_NAME`：**yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`）。带 `--provider` 时 json 与链接为 `<Provider>-<此名>`，plain yaml 无前缀。**以后生成订阅文件必须规范命名，禁止无故出现 EDGE**（地区后缀如 `-LA` 用本变量显式指定；HY2 默认 `HY2-WARP`（HOP = `HY2-WARP-HOP`，冷备 = `HY2-WARP-SALAMANDER-STANDBY`），地区名用 `--node-name`，如 `HY2-LA-WARP`；state.env 里已有的 `NODE_NAME` 照旧生效）。
+- 改 state 后：`gen-clients.sh --provider <名>` 重新生成，客户端重新导入 yaml / json / 链接。
 
 ## 校验
 

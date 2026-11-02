@@ -102,13 +102,13 @@ git clone <你的私有仓库> /root/skyline-relay && cd /root/skyline-relay && 
 | `singbox.json` | 手机 NetProxy / sing-box 节点（不含 Rithmic 规则） `{"outbounds":[...]}`；订阅：`sub add <名称> <URL>` |
 | `hy2.txt` / `hy2.b64` | `hysteria2://`（及 `vless://` REALITY）分享链接 / base64 |
 
-节点：`HY2-EDGE-WARP`（443）、`-HOP`（端口跳跃）、`VLESS-REALITY-EDGE`（TCP **443**，或 `--reality-port` 指定的端口）。
+节点：`HY2-WARP`（443；可用 `--node-name` 改成地区名如 `HY2-LA-WARP`）、`-HOP`（端口跳跃）、`VLESS-REALITY`（TCP **443**，或 `--reality-port`；地区名设 `CLASH_REALITY_NAME=VLESS-REALITY-LA`，yaml/json/链接共用）。
 
 **订阅端点（可选）**：部署加 `--with-subscription` 后，`https://<域名>/<随机token>/openclash.yaml | singbox.json | hy2.b64`。
 - 复用 TCP 443（HY2 在 UDP 443，不冲突），**不新增端口**；无 token/文件不在白名单一律 404；不打访问日志；以 `xray` 用户运行，仅 `CAP_NET_BIND_SERVICE`。
 - 证书续期时由 `/root/edge/renew-cert.sh` 自动停/启该服务（acme tls-alpn-01 需要占 443）。
 - URL 即密码：只发给本人。
-- OpenClash：在“配置订阅”里填 `openclash.yaml` 的 URL。NetProxy：`sub add HY2-EDGE <singbox.json 的 URL>`。
+- OpenClash：在“配置订阅”里填 `openclash.yaml` 的 URL。NetProxy：`sub add HY2-WARP <singbox.json 的 URL>`。
 - 本工具包**不会**修改你的路由器（不使用 uci 等命令）；你自己在 OpenClash 界面里导入即可。
 
 ## 验证

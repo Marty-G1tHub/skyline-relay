@@ -410,7 +410,7 @@ cert_renew_cron_line() { # $1 = EDGE_DIR
 # ---------- 参数解析与默认值（deploy / verify / gen-clients 共用）----------
 resolve_params() { # 在 load_state 之后调用
   : "${HY2_PORT:=443}"
-  : "${NODE_NAME:=HY2-EDGE-WARP}"
+  : "${NODE_NAME:=HY2-WARP}"
   : "${UP_MBPS:=0}"                 # 0 = 客户端不写 up/down → HY2 走 BBR（推荐）；>0 = Brutal 固定速率
   : "${DOWN_MBPS:=0}"
   : "${WITH_SUB:=0}"
@@ -442,8 +442,8 @@ resolve_params() { # 在 load_state 之后调用
   : "${SPEEDTEST_SERVICE:=tracewing}" # 测速端 systemd 服务名（--open 只 start 不 enable；--close disable --now）
   : "${CLIENT_AUTO_GROUP:=1}"       # 1 = OpenClash yaml 多出 fallback 自动切换组（HOP → HY2 → REALITY），放在 PROXY 首位
   : "${CLIENT_HEALTH_URL:=https://cp.cloudflare.com/generate_204}"  # 自动切换组健康检查 URL（别用 Google：GOOGLE_VIA_WARP=1 时测的是 WARP 而不是节点）
-  : "${CLASH_REALITY_NAME:=}"       # plain 布局下 yaml 里 REALITY 节点名（空 = VLESS-REALITY-EDGE）；PQ 节点 = <此名>-PQ
-  : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO=HOP→HY2→REALITY）| plain（无前缀、AUTO 组含全部节点、PQ 节点名 -PQ；json/链接不变）
+  : "${CLASH_REALITY_NAME:=}"       # REALITY 基名（yaml/json/链接共用；空 = VLESS-REALITY，禁止无故 EDGE）；PQ = <此名>-PQ / classic 下 -PQ-TEST
+  : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO=HOP→HY2→REALITY）| plain（yaml 无前缀、AUTO 含全部、PQ 名 -PQ；REALITY 基名仍与 json/链接共用 CLASH_REALITY_NAME）
   : "${REALITY_PQ_TEST:=0}"         # 1 = OpenClash yaml 另加一个 REALITY 测试节点（X25519MLKEM768 混合密钥交换），原节点不变
   : "${REALITY_CLIENT_PQ:=0}"       # 1 = OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（ClientHello 与真 Chrome 一致）；json/链接不变
   : "${CLIENT_HEALTH_INTERVAL:=300}" # 自动切换组健康检查间隔(秒)；更短 = 更快发现节点被 QoS/阻断（推荐 120）

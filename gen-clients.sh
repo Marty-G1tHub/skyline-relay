@@ -9,7 +9,7 @@
 #   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；默认 0/0 = 都不写，客户端用 BBR（推荐）；>0 = Brutal 定速
 #   跳跃间隔：--hop-interval 30（默认）| 20-60（随机区间；mihomo>=1.19.24、sing-box>=1.14.0 才支持，旧客户端会报错）
 #   OpenClash yaml 默认多出 fallback 自动切换组 <Provider>-AUTO（HOP→HY2→REALITY，PROXY 首位；CLIENT_AUTO_GROUP=0 关）；REALITY_PQ_TEST=1 另加 X25519MLKEM768 测试节点
-#   CLASH_LAYOUT=plain：yaml 节点名去掉 <Provider>- 前缀、组名 AUTO（含全部节点，同 PROXY 顺序）、REALITY 名可用 CLASH_REALITY_NAME 改、PQ 节点 -PQ；json/链接不变
+#   CLASH_LAYOUT=plain：yaml 节点名去掉 <Provider>- 前缀、组名 AUTO（含全部节点，同 PROXY 顺序）、PQ 节点 -PQ；REALITY 基名 yaml/json/链接统一取 CLASH_REALITY_NAME（空=VLESS-REALITY，禁止无故写死 EDGE）
 #   SALAMANDER_PORT 非空时另出冷备 openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt（+ <Provider>-hy2-salamander.*）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
@@ -63,12 +63,16 @@ HY2_AUTHORITY="${HY2_PASSWORD}@${SERVER_IP}"
 #           区间 "20-60" → mihomo hop-interval: "20-60" / sing-box hop_interval "20s" + hop_interval_max "60s"
 if [[ "$HOP_INTERVAL" == *-* ]]; then CLASH_HOP_INTERVAL="\"${HOP_INTERVAL}\""; SB_HOP_MIN="${HOP_INTERVAL%-*}s"; SB_HOP_MAX="${HOP_INTERVAL#*-}s"
 else CLASH_HOP_INTERVAL="$HOP_INTERVAL"; SB_HOP_MIN="${HOP_INTERVAL}s"; SB_HOP_MAX=""; fi
-HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}VLESS-REALITY-EDGE"
-# OpenClash yaml 里的节点/组名（CLASH_LAYOUT）。json 与分享链接永远用上面的 NODE_NAME/HOP_NAME/REALITY_NAME（带 <Provider>- 前缀），不受影响。
+# REALITY 基名：yaml / json / 分享链接共用。CLASH_REALITY_NAME 非空则用它（如 VLESS-REALITY-LA）；空 = VLESS-REALITY。
+# 禁止无故写死 EDGE——地区/用途后缀必须显式设 CLASH_REALITY_NAME（或用户主动把 EDGE 写进该变量）。
+# HY2 基名仍走 --node-name / NODE_NAME（默认 HY2-WARP，地区命名请显式改，如 HY2-LA-WARP）。
+BASE_REALITY_NAME="${CLASH_REALITY_NAME:-VLESS-REALITY}"
+HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}${BASE_REALITY_NAME}"
+# OpenClash yaml 里的节点/组名（CLASH_LAYOUT）。json 与分享链接用上面的 NODE_NAME/HOP_NAME/REALITY_NAME（带 <Provider>- 前缀）。
 #   classic（默认）: 与 json 同名；PQ 测试节点 <REALITY>-PQ-TEST；自动组 <Provider>-AUTO = HOP → HY2 → REALITY（PQ 不进）
-#   plain        : 去掉 <Provider>- 前缀；REALITY 节点名 CLASH_REALITY_NAME（空 = VLESS-REALITY-EDGE），PQ 节点 <该名>-PQ；自动组 AUTO = 全部节点 HOP → PQ → HY2 → REALITY（PROXY 列表顺序不变）
+#   plain        : 去掉 <Provider>- 前缀；REALITY/PQ 基名 = BASE_REALITY_NAME，PQ 节点 <该名>-PQ；自动组 AUTO = 全部节点 HOP → PQ → HY2 → REALITY（PROXY 列表顺序不变）
 if [ "$CLASH_LAYOUT" = plain ]; then
-  Y_NODE="$BASE_NODE_NAME"; Y_HOP="${BASE_NODE_NAME}-HOP"; Y_REALITY="${CLASH_REALITY_NAME:-VLESS-REALITY-EDGE}"; Y_PQ="${Y_REALITY}-PQ"; AUTO_NAME="AUTO"
+  Y_NODE="$BASE_NODE_NAME"; Y_HOP="${BASE_NODE_NAME}-HOP"; Y_REALITY="$BASE_REALITY_NAME"; Y_PQ="${Y_REALITY}-PQ"; AUTO_NAME="AUTO"
 else
   Y_NODE="$NODE_NAME"; Y_HOP="$HOP_NAME"; Y_REALITY="$REALITY_NAME"; Y_PQ="${REALITY_NAME}-PQ-TEST"; AUTO_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}AUTO"
 fi

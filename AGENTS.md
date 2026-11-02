@@ -119,7 +119,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - **订阅端点（可选，默认关闭）**：部署时加 `--with-subscription`，在 TCP 443 上提供
   `https://<域名>/<随机token>/{openclash.yaml,openclash-rithmic.yaml,singbox.json,hy2.b64}`（优化版仅 RITHMIC_PIN=1 时存在）（只这几个文件，其它一律 404，不打访问日志，不开新端口；HY2 用 UDP 443 不冲突）。URL 在部署输出里打印，**把它当密码对待**，只交给用户本人。
 - **带宽（HY2 客户端）**：`--up-mbps N --down-mbps N`（`deploy-edge.sh` 或 `gen-clients.sh`；记入 state.env 的 `UP_MBPS`/`DOWN_MBPS`，默认 100/300）会写进 yaml 的 `up:`/`down:` 和 json 的 `up_mbps`/`down_mbps`，客户端据此用 Brutal 定速。**任一为 0 = 都不写**，客户端用 BBR——线路不限速、或不知道真实带宽时用 0（声明得比真实带宽大会在丢包线路上自我拥塞，声明小则白白限速）。只改客户端文件，不动服务端，改后在服务器上重跑 `gen-clients.sh --out /root/edge/clients` 即可。
-- **服务商名 / 交付文件名（`--provider NAME`，记入 state.env 的 `PROVIDER_NAME`；只允许字母数字 . _ -）**：节点名加前缀 `NAME-`（如 `NAME-HY2-EDGE-WARP`、`NAME-VLESS-REALITY-EDGE`），并在输出目录额外生成 `NAME.yaml` / `NAME.json` / `NAME-hy2.txt`（与 `openclash.yaml` / `singbox.json` / `hy2.txt` 内容相同，600），发给用户时用这些带服务商名的文件，用户一眼分得清是哪台。规范文件名不变；`--publish` 订阅端点目录不加副本。多台服务器的订阅不合并，各发各的。
+- **服务商名 / 交付文件名（`--provider NAME`，记入 state.env 的 `PROVIDER_NAME`；只允许字母数字 . _ -）**：节点名加前缀 `NAME-`（如 `NAME-HY2-WARP`、`NAME-VLESS-REALITY`；地区交付请配合 `--node-name HY2-LA-WARP` + `CLASH_REALITY_NAME=VLESS-REALITY-LA`），并在输出目录额外生成 `NAME.yaml` / `NAME.json` / `NAME-hy2.txt`（与 `openclash.yaml` / `singbox.json` / `hy2.txt` 内容相同，600），发给用户时用这些带服务商名的文件，用户一眼分得清是哪台。规范文件名不变；`--publish` 订阅端点目录不加副本。多台服务器的订阅不合并，各发各的。
 - 把产物交给用户即可，**不要**自己去改用户路由器。
 
 ## 4. 可选操作
@@ -190,8 +190,8 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
   | `CLIENT_AUTO_GROUP` / `CLIENT_HEALTH_URL` | `1` / `https://cp.cloudflare.com/generate_204` | yaml 多出 `<Provider>-AUTO` fallback 组（classic：HOP→HY2→REALITY；plain：HOP→PQ→HY2→REALITY；lazy，`CLIENT_HEALTH_INTERVAL`/`CLIENT_HEALTH_TIMEOUT` 默认 300s/3000ms），放在 PROXY 首位；原节点与手选保留。json 不加分组（NetProxy 用自带 Auto） | 改 state 后重新生成客户端 |
   | `REALITY_PQ_TEST` | `0` | `1` = yaml 另加 `<REALITY 名>-PQ-TEST`（`support-x25519mlkem768: true`），只进手选 | 先实测服务端 MLKEM 握手，再开 |
   | `REALITY_CLIENT_PQ`（`--reality-client-pq`） | `0` | `1` = 主 REALITY yaml 节点也带 `support-x25519mlkem768: true`（mihomo 默认会剥掉 MLKEM，ClientHello 与真实 Chrome 不一致；sing-box json 不支持，不变）。节点名不变 | 改 state 后重新生成客户端；OpenClash 需重导 yaml |
-  | `CLASH_LAYOUT` | `classic` | `plain` = 仅 yaml：节点名去前缀、组名 `AUTO` 含全部节点（HY2→HOP→REALITY→PQ）、PQ 名 `-PQ`；json/链接不变 | 想要简洁 yaml 命名时 |
-  | `CLASH_REALITY_NAME` | 空 | plain 布局下 yaml 的 REALITY 节点名（空 = `VLESS-REALITY-EDGE`），PQ 节点 = `<此名>-PQ` | 按地区命名，如 `VLESS-REALITY-LA` |
+  | `CLASH_LAYOUT` | `classic` | `plain` = yaml：节点名去前缀、组名 `AUTO` 含全部节点（HOP→PQ→HY2→REALITY）、PQ 名 `-PQ`；REALITY 基名仍与 json/链接共用 `CLASH_REALITY_NAME` | 想要简洁 yaml 命名时 |
+  | `CLASH_REALITY_NAME` | 空 | **yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`；带 `--provider` 时 json/链接为 `<Provider>-<此名>`，plain yaml 无前缀）。PQ = `<此名>-PQ`（plain）或 `<此名>-PQ-TEST`（classic） | 按地区命名，如 `VLESS-REALITY-LA`。**以后生成订阅必须规范命名，禁止无故出现 EDGE**（除非用户把 EDGE 显式写进本变量或 `--node-name`） |
   | `--route-monitor --monitor-targets A[,B]`（`ROUTE_MONITOR`、`MONITOR_TARGETS`、`MONITOR_CALENDAR`、`MONITOR_KEEP_DAYS`） | 关 | 每晚（默认 `*-*-* 21:00:00 Asia/Shanghai`）nexttrace（sha256 钉死）路由 + MTR 报告 + ping 60 次 + fq/UDP 计数快照 + warp-svc RSS/PSS/Swap（`warp-mem.tsv`，只记录不重启）；Nice 10 + idle IO；日志 `/root/edge/monitor/<北京日期>.log`（600）+ `summary.tsv`，保留 30 天 | `tools/route-monitor.sh --status` / `--enable --targets A[,B]` / `--run-now` / `--disable` |
 - 规则：
   - 监测目标用用户所在城市运营商的**稳定** DNS/骨干 IP（ICMP 要能回）；**不要用用户家宽 IP**；目标只写进 VPS 的 state.env，不进仓库、不进报告。

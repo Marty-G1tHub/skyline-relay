@@ -2,7 +2,7 @@
 # skyline-relay 一键部署
 #   一条命令装全套（全新 Ubuntu 上 `./deploy-edge.sh --ssh-port <端口>` 即可，全部默认值 = 作者线上状态）：
 #   Xray HY2（UDP 443 + 备用 UDP 24443，masquerade 反代真实 HTTP/3 站点，LE 证书 <IP>.sslip.io + 续期/到期告警）
-#   + 端口跳跃（UDP 25000-29999 → 443，nft inet edge_nat）+ sing-box REALITY（TCP 443，伪装 addons.mozilla.org，uuid/密钥/shortId 自动生成）
+#   + 端口跳跃（UDP 25000-29999 → 443，nft inet edge_nat）+ 独立普通 TLS/WS 备用（默认 quick 临时测试；REALITY 仅明确选择）
 #   + WARP 本地代理 127.0.0.1:40000（AI 域名 TCP→WARP / UDP 丢弃，Xray 与 sing-box 都 fail-closed；可选 --google-via-warp 把 Google 全家也这样处理）
 #   + nftables 默认拒绝 + Fail2ban + SSH 加固 + sysctl 调优 + unattended-upgrades
 #   结束时自动：verify-edge.sh（含 REALITY 与 HY2 的回环客户端端到端）→ gen-clients.sh（客户端文件写到 /root/edge/clients，权限 600）
@@ -36,8 +36,10 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
   --extra-udp-ports L     额外放行的入站 UDP 端口（逗号分隔）
   --no-extra-ports        清空额外放行端口
   --no-subscription       停用并关闭已启用的订阅端点（切到 REALITY 前用）
-  --with-reality          在 TCP 443 上开 VLESS+REALITY（由 sing-box 提供，sb-reality.service）。全新部署默认已开启；与 --with-subscription 互斥
-  --no-reality            全新部署时不开 REALITY
+  --with-reality          在 TCP 443 上开 VLESS+REALITY（由 sing-box 提供，sb-reality.service）。全新部署默认关闭，仅用户明确要求时启用；与 --with-subscription 互斥
+  --no-reality            不新增 REALITY（已有状态不因新默认自动改变）
+  --ws-backup MODE        新装备用：quick（默认，临时）|domain|off；不卸载已有备用
+  --ws-hostname HOST      domain 模式已配置的 HTTPS/CDN 入口域名
   --reality-port N        REALITY 的 TCP 监听端口（默认 443；例如 443 被运营商 SYN-ACK 干扰时换 8443）；非 443 时 nft 自动放行该端口，443/tcp 仍保持放行（证书签发/续期用），并记入 state.env
   --reality-dest HOST     REALITY 伪装目标（默认 addons.mozilla.org，须支持 TLS1.3+h2）
   --google-via-warp       Google 全家域名（config/google-domains.txt：google.* / googleapis / gstatic / YouTube / Play / Firebase 等）也走 WARP：
@@ -110,6 +112,8 @@ while [ $# -gt 0 ]; do
     --masq-url) MASQ_URL="$2"; shift 2;;
     --access-log) ACCESS_LOG="$2"; shift 2;;
     --hop-range) HOP_RANGE="$2"; shift 2;;
+    --ws-backup) WS_BACKUP_MODE="$2"; shift 2;;
+    --ws-hostname) WS_HOSTNAME="$2"; shift 2;;
     --with-reality) REALITY_ENABLE=1; shift;;
     --no-reality) REALITY_ENABLE=0; shift;;
     --extra-tcp-ports) EXTRA_TCP_PORTS="$2"; shift 2;;
@@ -174,12 +178,13 @@ done
 [ "$DRY_RUN" = 1 ] && EDGE_DIR="${EDGE_DIR_DRY:-$(mktemp -d)}" && STATE_FILE="$EDGE_DIR/state.env" && SECRETS_FILE="$EDGE_DIR/secrets"
 load_state
 # 一键默认值（只在“全新部署”= 还没有 state.env 时生效；已部署的机器保持 state 里记录的选择，所以用过 drop-fallback / 关过跳跃的不会被重新打开）：
-#   备用端口 24443、端口跳跃 25000-29999、REALITY 开（若用了 --with-subscription 则 REALITY 默认关，二者都要占 TCP 443）。
+#   HY2 主力：备用端口 24443、端口跳跃 25000-29999；REALITY 仅显式开启；普通 TLS/WS 备用默认 quick 临时模式。
 #   显式传了对应参数/--no-* 的以参数为准（用 ${VAR+x} 区分“没设”与“设成空”）。
 if [ ! -r "$STATE_FILE" ]; then
   [ -z "${FALLBACK_PORT+x}" ] && FALLBACK_PORT=24443
   [ -z "${HOP_RANGE+x}" ] && HOP_RANGE=25000-29999
-  if [ -z "${REALITY_ENABLE+x}" ]; then if [ "${WITH_SUB:-0}" = 1 ]; then REALITY_ENABLE=0; else REALITY_ENABLE=1; fi; fi
+  [ -n "${REALITY_ENABLE+x}" ] || REALITY_ENABLE=0
+  [ -n "${WS_BACKUP_MODE+x}" ] || WS_BACKUP_MODE=quick
 fi
 
 # ---------- 预检 ----------
@@ -200,9 +205,10 @@ if [ -z "${SERVER_IP:-}" ] && [ "$DRY_RUN" = 1 ]; then SERVER_IP=203.0.113.10; f
 if [ "$DRY_RUN" = 1 ]; then command -v openssl >/dev/null || die "需要 openssl"; fi
 if [ "$DRY_RUN" = 0 ]; then
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl openssl jq ca-certificates iproute2 >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl openssl jq ca-certificates iproute2 python3 >/dev/null
 fi
 resolve_params
+log "Policy: HY2 primary; TLS/WS backup=$WS_BACKUP_MODE; REALITY=$REALITY_ENABLE"
 if [ -z "${SSH_PORT:-}" ]; then SSH_PORT=$(pick_random_ssh_port); log "SSH 端口随机选定: $SSH_PORT"; fi
 is_valid_port "$SSH_PORT" || die "SSH_PORT 非法: $SSH_PORT"
 case "$SSH_PORT" in 22) die "SSH_PORT 不能是 22";; "$HY2_PORT") die "SSH_PORT 不能等于 HY2_PORT";; 443) die "SSH_PORT 不能是 443";; esac
@@ -332,8 +338,8 @@ if [ "$need_xray" = 1 ]; then
   install -m 644 -o xray -g xray "$T/x/geosite.dat" /usr/local/share/xray/geosite.dat
   rm -rf "$T"; log "  已安装 xray $XRAY_VERSION（sha256 已校验）"; CHANGED=1
 else log "  xray 已是钉死版本"; fi
-if [ "$REALITY_ENABLE" = 1 ]; then
-  step "3b/10 sing-box $SINGBOX_VERSION（REALITY 服务端）"
+if [ "$REALITY_ENABLE" = 1 ] || [ "$WS_BACKUP_MODE" != off ]; then
+  step "3b/10 sing-box $SINGBOX_VERSION（REALITY 可选服务端 / WS 验证客户端）"
   if [ -x /usr/local/bin/sing-box ] && [ "$(sha256sum /usr/local/bin/sing-box | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ]; then log "  sing-box 已是钉死版本"
   else
     T=$(mktemp -d)
@@ -698,6 +704,24 @@ echo >&2
 log "SERVER_IP=$SERVER_IP DOMAIN=$DOMAIN HY2_PORT=$HY2_PORT/udp SSH_PORT=$SSH_PORT/tcp"
 REALITY_PORT_NOTE=""; [ "$REALITY_ENABLE" = 1 ] && [ "$REALITY_PORT" != 443 ] && REALITY_PORT_NOTE=", TCP $REALITY_PORT(REALITY)"
 log "云厂商安全组 / 面板防火墙务必放行: TCP $SSH_PORT, TCP 443${REALITY_PORT_NOTE:-}, UDP $HY2_PORT${FALLBACK_PORT:+, UDP $FALLBACK_PORT}${EXTRA_TCP_PORTS:+, 额外 TCP $EXTRA_TCP_PORTS}${EXTRA_UDP_PORTS:+, 额外 UDP $EXTRA_UDP_PORTS}"
+# 新增备用与既有栈独立；升级不因缺少新字段而新增/重启任何备用。
+if [ "$WS_BACKUP_MODE" != off ]; then
+  if [ -e /etc/systemd/system/skyline-ws.service ]; then
+    log "WS 备用已存在：不重装、不重启；生成订阅时重新核对就绪状态"
+  elif ! "$KIT_DIR/tools/ws-backup.sh" --mode "$WS_BACKUP_MODE" ${WS_HOSTNAME:+--hostname "$WS_HOSTNAME"}; then
+    warn "WS 备用未就绪；HY2 保留，不能宣称备用已验收"; rc=1
+  fi
+fi
+
+# 首次发布早于独立备用验收；在最终地址确认后刷新文件，不重启订阅服务。
+if [ "$WS_BACKUP_MODE" != off ] && [ "${WITH_SUB:-0}" = 1 ]; then
+  if "$KIT_DIR/gen-clients.sh" --publish "$SUB_ROOT" --quiet; then
+    chown -R root:xray "$SUB_ROOT"; chmod 750 "$SUB_ROOT"; chmod 640 "$SUB_ROOT"/*
+  else
+    warn "WS 后的订阅文件刷新失败；不得宣称端点已包含备用"; rc=1
+  fi
+fi
+
 # 自动生成客户端文件（OpenClash yaml / NetProxy sing-box json / hy2 分享链接 / base64；含密码，目录 700、文件 600，不要提交）
 install -d -m 700 "$EDGE_DIR/clients"
 if "$KIT_DIR/gen-clients.sh" --out "$EDGE_DIR/clients" --quiet >"$EDGE_DIR/clients.log" 2>&1; then

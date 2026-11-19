@@ -16,6 +16,8 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
+# shellcheck source=lib/ws.sh
+. ./lib/ws.sh
 
 OUT="./out/clients"; PUBLISH=""; QUIET=0; VALIDATE=1
 while [ $# -gt 0 ]; do
@@ -141,6 +143,19 @@ if [ "$PQ_ON" = 1 ]; then
 "
   CLASH_EXTRA_NAMES+="      - ${PQ_NAME}"$'\n'
 fi
+# Only include an authenticated, current service invocation. Never silently publish an old tunnel.
+WS_ON=0
+if ws_ready; then
+  WS_ON=1; WS_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}VLESS-WS"
+  [ "$WS_MODE" != quick ] || WS_NAME+="-QUICK-TEMP"
+  Y_WS="$WS_NAME"; [ "$CLASH_LAYOUT" != plain ] || Y_WS="${WS_NAME#"${PROVIDER_NAME:+${PROVIDER_NAME}-}"}"
+  CLASH_EXTRA_PROXIES+="  - $(WS_NAME="$Y_WS" ws_mihomo)"$'\n'
+  CLASH_EXTRA_NAMES+="      - ${Y_WS}"$'\n'
+  ws_path_encoded=$(printf '%s' "$WS_PATH" | jq -sRr @uri)
+  EXTRA_LINKS+="vless://${WS_UUID}@${WS_HOST}:443?encryption=none&security=tls&sni=${WS_HOST}&type=ws&host=${WS_HOST}&path=${ws_path_encoded}#${WS_NAME}"$'\n'
+elif [ -e "$WS_DIR/state.json" ]; then
+  warn "WS backup not ready/current: omitted. Run tools/ws-backup.sh --verify, then regenerate subscriptions."
+fi
 CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_EXTRA_NAMES%$'\n'}"
 # 自动切换组（CLIENT_AUTO_GROUP=1，默认）：mihomo fallback 组按顺序 HOP → HY2 → REALITY，挂了自动切下一个、恢复后切回；
 # 放在 PROXY 选择组首位（新导入默认选它），原节点与手选不变。lazy=只在组被使用时测；全挂时 mihomo 退回第一个。
@@ -152,6 +167,12 @@ if [ "$CLASH_LAYOUT" = plain ]; then
   [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); [ "$PQ_ON" = 1 ] && AUTO_MEMBERS+=("$Y_PQ"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
 else
   [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
+fi
+if [ "$WS_ON" = 1 ]; then
+  AUTO_MEMBERS=(); [ -z "${HOP_RANGE:-}" ] || AUTO_MEMBERS+=("$Y_HOP")
+  AUTO_MEMBERS+=("$Y_NODE" "$Y_WS")
+  [ "${REALITY_ENABLE:-0}" != 1 ] || AUTO_MEMBERS+=("$Y_REALITY")
+  [ "$PQ_ON" != 1 ] || AUTO_MEMBERS+=("$Y_PQ")
 fi
 if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 2 ]; then
   CLASH_AUTO_NAME_LINE="      - ${AUTO_NAME}"
@@ -177,7 +198,7 @@ if [ "${RITHMIC_PIN:-0}" = 1 ]; then
   while read -r c; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - IP-CIDR,${c},PROXY,no-resolve"; done < <(domains_list config/direct-pin-cidrs.txt)
 fi
 CLASH_RITHMIC_RULES=""
-CLASH_OBFS=""; CLASH_OBFS_PW=""; CLASH_HEADER_NOTE=""; export CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE
+CLASH_OBFS=""; CLASH_OBFS_PW=""; CLASH_HEADER_NOTE=""; [ "$WS_ON" = 0 ] || [ "$WS_MODE" != quick ] || CLASH_HEADER_NOTE="# TEMP: test tunnel; no uptime guarantee; restart requires re-verification and new subscription."; export CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE
 export CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
@@ -201,6 +222,11 @@ if [ -n "${HOP_RANGE:-}" ] || [ "${REALITY_ENABLE:-0}" = 1 ]; then
     | .outbounds += (if $re == 1 then [{type:"vless",tag:$rname,server:$ip,server_port:$rport,uuid:$uuid,flow:"xtls-rprx-vision",
         tls:{enabled:true,server_name:$dest,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pbk,short_id:$sid}}}] else [] end)' \
      "$dest/singbox.json" > "$dest/singbox.json.new" && mv "$dest/singbox.json.new" "$dest/singbox.json"
+fi
+if [ "$WS_ON" = 1 ]; then
+  ws_outbound > "$dest/.ws-outbound.json"
+  jq --slurpfile ws "$dest/.ws-outbound.json" '.outbounds += $ws' "$dest/singbox.json" > "$dest/singbox.json.new"
+  mv "$dest/singbox.json.new" "$dest/singbox.json"; rm -f "$dest/.ws-outbound.json"
 fi
 # HY2 + Salamander 冷备节点（只在本地交付目录生成；订阅端点 --publish 不发布）。服务端默认不启用：
 # 先在 VPS 上 tools/salamander.sh --enable，再导入这些文件。单节点、不带跳跃（跳跃段只重定向到主 HY2 端口）。

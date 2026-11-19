@@ -20,7 +20,7 @@ echo "== 渲染矩阵 (deploy-edge.sh --dry-run: 含 xray -test 与 nft -c)"
 i=0
 while IFS='|' read -r name args; do
   i=$((i+1))
-  # 一键默认值=全栈(REALITY+跳跃+备用端口)；矩阵里没显式指定这些选项的行，加 --no-* 以保持“只测该选项”的语义
+  # 一键新装默认=HY2+临时WS备用，REALITY opt-in；主栈矩阵另测显式REALITY；矩阵里没显式指定这些选项的行，加 --no-* 以保持“只测该选项”的语义
   case " $args " in *" --with-reality "*|*" --with-subscription "*) ;; *) args="$args --no-reality";; esac
   case " $args " in *" --hop-range "*) ;; *) args="$args --no-hop";; esac
   case " $args " in *" --fallback-port "*) ;; *) args="$args --no-fallback";; esac
@@ -134,16 +134,14 @@ for bad_args in "--reality-port abc" "--reality-port 40022" "--reality-port 4000
   ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "REALITY 端口校验拒绝: $bad_args"
 done
 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/edge-sub.service" ] && [ -f "$T/rps/etc/sing-box-reality/config.json" ] && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
-# ---- 一键默认(全栈)：./deploy-edge.sh --ssh-port N 不带任何其它开关 ----
+# ---- 一键新装默认(REALITY关闭)：./deploy-edge.sh --ssh-port N 不带任何其它开关 ----
 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/full" >"$T/ofull" 2>&1 && ok "dry-run: 一键默认(全栈)" || { bad "dry-run: 一键默认(全栈)"; tail -8 "$T/ofull"; }
 FX="$T/full/usr/local/etc/xray/config.json"; FS="$T/full/etc/sing-box-reality/config.json"
 jq -e '[.inbounds[].port]|sort==[443,24443]' "$FX" >/dev/null && ok "一键默认: HY2 UDP 443 + 24443" || bad "一键默认: HY2 端口"
 jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$FX" >/dev/null && ok "一键默认: masquerade=proxy" || bad "一键默认: masquerade"
 grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/full/etc/nftables.conf" && ok "一键默认: 端口跳跃 25000-29999→443" || bad "一键默认: 端口跳跃"
-[ -f "$FS" ] && jq -e '.inbounds[0].listen_port==443 and .inbounds[0].tls.server_name=="addons.mozilla.org" and (.inbounds[0].users[0].uuid|length==36) and (.inbounds[0].tls.reality.private_key|length>=40) and (.inbounds[0].tls.reality.short_id[0]|length==16)' "$FS" >/dev/null && ok "一键默认: REALITY 自动生成 uuid/密钥/shortId, 伪装 addons.mozilla.org, TCP 443" || bad "一键默认: REALITY"
-[ -f "$T/full/etc/systemd/system/sb-reality.service" ] && [ ! -f "$T/full/etc/systemd/system/edge-sub.service" ] && ok "一键默认: sb-reality 有、订阅端点无" || bad "一键默认: 服务组合"
-jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==1' "$FX" >/dev/null && jq -e '[.route.rules[]|select(.outbound=="warp-official")]|length==1' "$FS" >/dev/null && ok "一键默认: Xray 与 sing-box 都有 AI→WARP 规则" || bad "一键默认: AI 路由"
-command -v sing-box >/dev/null && { sing-box check -c "$FS" >/dev/null 2>&1 && ok "一键默认: sing-box check" || bad "一键默认: sing-box check"; }
+[ ! -f "$FS" ] && [ ! -f "$T/full/etc/systemd/system/sb-reality.service" ] && ok "新装默认不部署 REALITY" || bad "新装 REALITY 应 opt-in"
+jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==1' "$FX" >/dev/null && ok "默认 HY2 AI→WARP" || bad "默认 HY2 AI 路由"
 # 只给 --with-subscription：REALITY 自动关闭而不是报冲突
 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && [ ! -f "$T/fsub/etc/sing-box-reality/config.json" ] && [ -f "$T/fsub/etc/systemd/system/edge-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
 # 显式 --no-* 生效
@@ -151,7 +149,7 @@ command -v sing-box >/dev/null && { sing-box check -c "$FS" >/dev/null 2>&1 && o
 # 随机 SSH 端口不落在跳跃段
 okr=1; for _ in $(seq 1 30); do p=$(HOP_RANGE=25000-29999 bash -c '. ./lib/common.sh; pick_random_ssh_port' 2>/dev/null); [ "${p:-0}" -ge 25000 ] && [ "${p:-0}" -le 29999 ] && okr=0; done; [ $okr = 1 ] && ok "随机 SSH 端口避开跳跃段" || bad "随机 SSH 端口落进跳跃段"
 # ---- --google-via-warp：Google 全家（config/google-domains.txt）在 Xray 与 sing-box 都 UDP 丢弃 + TCP→WARP；默认关闭时渲染不变 ----
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
+./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
 GX="$T/gw/usr/local/etc/xray/config.json"; GS="$T/gw/etc/sing-box-reality/config.json"
 GL() { grep -vE '^\s*(#|$)' config/google-domains.txt | sed 's/[[:space:]]*#.*$//; s/[[:space:]]//g'; }
 [ "$(GL | sort | uniq -d | wc -l)" = 0 ] && ok "google-domains.txt 无重复" || bad "google-domains.txt 有重复"
@@ -167,7 +165,7 @@ HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.1
 diff -r "$T/gw0" "$T/gw1" >/dev/null && ok "--no-google-via-warp = 默认渲染（逐字节一致）" || bad "--no-google-via-warp 渲染与默认不同"
 GOOGLE_VIA_WARP=2 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
 # ---- 三个可选调优（默认全关、互相独立）：--stream-tune 通用 keepalive / --tcp-tune 通用 TCP sysctl / --rithmic-pin Rithmic/ATAS 钉死 direct ----
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
 SX="$T/st/usr/local/etc/xray/config.json"; SBX="$T/st/etc/sing-box-reality/config.json"
 jq -e '.policy.levels["0"].connIdle==1800 and ([.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt]==[{"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}]) and ([.outbounds[].tag]==["direct","warp-official","block"])' "$SX" >/dev/null && ok "--stream-tune: Xray connIdle 1800 + direct keepalive，无新增出站" || bad "--stream-tune: Xray policy/sockopt"
 C1=$(grep -vE '^\s*(#|$)' config/direct-pin-cidrs.txt | sed 's/[[:space:]]*#.*$//' | head -1)

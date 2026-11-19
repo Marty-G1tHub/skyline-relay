@@ -73,7 +73,7 @@ fi
 CE apt-get update >/tmp/edge-apt.log 2>&1 && ok "容器内 apt-get update" || { bad "容器内 apt 不通（见 /tmp/edge-apt.log）"; exit 1; }
 
 SUBARG="--with-subscription"
-D() { CE env https_proxy="$PXY" HTTPS_PROXY="$PXY" REALITY_SKIP_DEST_CHECK="${REALITY_SKIP_DEST_CHECK:-0}" bash -c "cd /opt/skyline-relay && ./deploy-edge.sh --server-ip 203.0.113.10 --ssh-port 40022 --skip-cert --fallback-port 24443 --hop-range 25000-29999 $SUBARG $*" ; }
+D() { CE env https_proxy="$PXY" HTTPS_PROXY="$PXY" REALITY_SKIP_DEST_CHECK="${REALITY_SKIP_DEST_CHECK:-0}" bash -c "cd /opt/skyline-relay && ./deploy-edge.sh --ws-backup off --server-ip 203.0.113.10 --ssh-port 40022 --skip-cert --fallback-port 24443 --hop-range 25000-29999 $SUBARG $*" ; }
 echo "== 阶段1: 首次部署 (--skip-cert --skip-warp)"
 D --skip-warp >/tmp/edge-run1.log 2>&1 && ok "首次部署退出码 0 且内置 verify 全过" || { bad "首次部署失败"; tail -25 /tmp/edge-run1.log; }
 echo "== 阶段2: 重跑（幂等）"

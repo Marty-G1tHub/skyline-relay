@@ -1,3 +1,5 @@
+> 历史记录，不是本次发布验收，也不代表任何现行主机状态。新装默认与自动化政策以根 AGENTS.md / README.md 为准；代码更新不授权线上同步。
+
 # 线上部署 vs 工具包：差异清单
 
 比对方式：`scripts/test-live-diff.sh <ssh别名>`（只读，`verify-edge.sh --host <别名> --infer`）。最近一次结果：**PASS=45 FAIL=0 WARN=2**。

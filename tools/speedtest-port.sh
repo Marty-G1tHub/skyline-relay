@@ -32,11 +32,12 @@ done
 [ -r "$STATE_FILE" ] || die "没有 $STATE_FILE"
 need_cmd nft
 load_state
+require_managed_install
 SSH_TRANSITION=0; grep -q 'dport 22 ' /etc/nftables.conf 2>/dev/null && SSH_TRANSITION=1; export SSH_TRANSITION
 TAG="speedtest-window (tools/speedtest-port.sh; runtime only)"
-TIMER=edge-speedtest-close
-runtime_handles() { nft -a list chain inet edge input 2>/dev/null | grep -F "speedtest-window" | sed -nE 's/.*# handle ([0-9]+)$/\1/p'; }
-ssh_ok() { nft list table inet edge | grep -q "tcp dport $SSH_PORT ct state new accept"; }
+TIMER=skyline-speedtest-close
+runtime_handles() { nft -a list chain inet skyline input 2>/dev/null | grep -F "speedtest-window" | sed -nE 's/.*# handle ([0-9]+)$/\1/p'; }
+ssh_ok() { nft list table inet skyline | grep -q "tcp dport $SSH_PORT ct state new accept"; }
 listening() { ss -Hltnu "sport = :$1" 2>/dev/null | grep -q .; }
 status() {
   echo "SPEEDTEST_PORT=${SPEEDTEST_PORT:-未设} SPEEDTEST_SERVICE=${SPEEDTEST_SERVICE:-tracewing}"
@@ -51,10 +52,10 @@ case "$MODE" in
   --status) status; exit 0;;
   --close)
     [ -n "${SPEEDTEST_PORT:-}" ] || die "未接管（先 --setup --port N）"
-    for h in $(runtime_handles); do nft delete rule inet edge input handle "$h"; done
+    for h in $(runtime_handles); do nft delete rule inet skyline input handle "$h"; done
     systemctl disable --now "$SPEEDTEST_SERVICE" >/dev/null 2>&1 || true
-    [ "${EDGE_SPEEDTEST_FROM_TIMER:-0}" = 1 ] || systemctl stop "$TIMER.timer" >/dev/null 2>&1 || true
-    [ -z "$(runtime_handles)" ] || die "运行时规则仍在，请检查: nft -a list chain inet edge input"
+    [ "${SKYLINE_SPEEDTEST_FROM_TIMER:-0}" = 1 ] || systemctl stop "$TIMER.timer" >/dev/null 2>&1 || true
+    [ -z "$(runtime_handles)" ] || die "运行时规则仍在，请检查: nft -a list chain inet skyline input"
     ! systemctl is-active --quiet "$SPEEDTEST_SERVICE" || die "$SPEEDTEST_SERVICE 仍在运行"
     ssh_ok || warn "找不到 SSH 放行规则（本工具未改动它）"
     log "测速窗口已关闭：$SPEEDTEST_SERVICE 已停用，端口 $SPEEDTEST_PORT 不再放行"; exit 0;;
@@ -66,13 +67,13 @@ case "$MODE" in
     systemctl start "$SPEEDTEST_SERVICE"; sleep 2
     systemctl is-active --quiet "$SPEEDTEST_SERVICE" || die "$SPEEDTEST_SERVICE 启动失败（journalctl -u $SPEEDTEST_SERVICE）"
     if [ -z "$(runtime_handles)" ]; then
-      nft add rule inet edge input tcp dport "$SPEEDTEST_PORT" ct state new accept comment "\"$TAG\""
-      nft add rule inet edge input udp dport "$SPEEDTEST_PORT" accept comment "\"$TAG\""
+      nft add rule inet skyline input tcp dport "$SPEEDTEST_PORT" ct state new accept comment "\"$TAG\""
+      nft add rule inet skyline input udp dport "$SPEEDTEST_PORT" accept comment "\"$TAG\""
     fi
-    ssh_ok || { EDGE_SPEEDTEST_FROM_TIMER=1 "$SELF" --close || true; die "加规则后找不到 SSH 放行规则，已关闭窗口"; }
+    ssh_ok || { SKYLINE_SPEEDTEST_FROM_TIMER=1 "$SELF" --close || true; die "加规则后找不到 SSH 放行规则，已关闭窗口"; }
     systemd-run --quiet --unit="$TIMER" --on-active="${MIN}m" --timer-property=AccuracySec=30s \
-      --setenv=EDGE_SPEEDTEST_FROM_TIMER=1 /bin/bash "$SELF" --close \
-      || { EDGE_SPEEDTEST_FROM_TIMER=1 "$SELF" --close || true; die "systemd-run 定时关闭失败，已立即关闭窗口"; }
+      --setenv=SKYLINE_SPEEDTEST_FROM_TIMER=1 /bin/bash "$SELF" --close \
+      || { SKYLINE_SPEEDTEST_FROM_TIMER=1 "$SELF" --close || true; die "systemd-run 定时关闭失败，已立即关闭窗口"; }
     log "测速窗口已打开：$SPEEDTEST_SERVICE 运行中，TCP/UDP $SPEEDTEST_PORT 放行；${MIN} 分钟后自动关闭（立即关: $0 --close）"
     exit 0;;
 esac
@@ -87,7 +88,7 @@ resolve_params
 render_nftables > "$T/nft.cur"
 if ! cmp -s "$T/nft.cur" /etc/nftables.conf; then
   diff -u /etc/nftables.conf "$T/nft.cur" | grep -E '^[-+][^-+]' | head -20 >&2 || true
-  die "线上 /etc/nftables.conf 与工具包渲染不一致（见上），拒绝改动；先跑 verify-edge.sh 查漂移"
+  die "线上 /etc/nftables.conf 与工具包渲染不一致（见上），拒绝改动；先跑 verify-skyline.sh 查漂移"
 fi
 OLD_TCP="${EXTRA_TCP_PORTS:-}"; OLD_UDP="${EXTRA_UDP_PORTS:-}"; OLD_ACTIVE=0; OLD_ENABLED=0
 systemctl is-active --quiet "$W_S" && OLD_ACTIVE=1; systemctl is-enabled --quiet "$W_S" 2>/dev/null && OLD_ENABLED=1
@@ -96,7 +97,7 @@ resolve_params
 render_nftables > "$T/nft.new"
 grep -qE "dport $W_P( |$)" "$T/nft.new" && die "渲染结果仍放行 $W_P（未改动线上）"
 nft -c -f "$T/nft.new" || die "nft -c 失败（未改动线上）"
-B="/root/edge-backup-speedtest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
+B="/root/skyline-backup-speedtest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$STATE_FILE" "$B/state.env"; cp -a /etc/nftables.conf "$B/nftables.conf"; nft list ruleset > "$B/ruleset.live" 2>/dev/null || true
 log "备份: $B"
 rollback() {
@@ -109,7 +110,7 @@ rollback() {
 }
 install -m 644 "$T/nft.new" /etc/nftables.conf; nft -f /etc/nftables.conf || rollback "nft -f 失败"
 ssh_ok || rollback "nft 加载后找不到 SSH 放行规则"
-nft list chain inet edge input | grep -qE "dport $W_P " && rollback "nft 仍放行 $W_P"
+nft list chain inet skyline input | grep -qE "dport $W_P " && rollback "nft 仍放行 $W_P"
 systemctl disable --now "$W_S" >/dev/null 2>&1 || true
 ! systemctl is-active --quiet "$W_S" || rollback "$W_S 仍在运行"
 save_state

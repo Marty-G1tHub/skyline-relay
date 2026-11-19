@@ -3,9 +3,9 @@
 #   HY2 密码（Xray）、REALITY UUID + x25519 密钥对 + shortId（sing-box）、订阅 token（若启用了订阅）。
 #   tools/rotate-secrets.sh                 备份 → 生成新凭据 → 幂等部署(含 verify、重新生成客户端文件) → 失败自动回滚
 #   tools/rotate-secrets.sh --prune         同上，成功后删除其它旧备份（只留本次这一个回滚点；旧备份里也含旧凭据）
-#   tools/rotate-secrets.sh --rollback DIR  把某次轮换前的备份（/root/edge-backup-*）整体还原并重启服务
-# 备份目录 /root/edge-backup-<时间>（700）：secrets、state.env、xray/sing-box 配置、clients。里面是“旧凭据”，确认新的没问题后可手动删除。
-# 轮换后：客户端必须重新导入 /root/edge/clients/ 里新生成的文件；旧凭据在服务端不再被接受。
+#   tools/rotate-secrets.sh --rollback DIR  把某次轮换前的备份（/root/skyline-backup-*）整体还原并重启服务
+# 备份目录 /root/skyline-backup-<时间>（700）：secrets、state.env、xray/sing-box 配置、clients。里面是“旧凭据”，确认新的没问题后可手动删除。
+# 轮换后：客户端必须重新导入 /root/skyline/clients/ 里新生成的文件；旧凭据在服务端不再被接受。
 set -euo pipefail
 # shellcheck source=lib/common.sh
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/common.sh"
@@ -22,13 +22,14 @@ restart_services() {
 
 restore_from() { # $1=备份目录
   local B="$1"
+  grep -qx 'SKYLINE_SCHEMA=2' "$B/state.env" || die "拒绝还原未验收的旧版本状态"
   [ -s "$B/manifest" ] || die "不是有效的轮换备份: $B"
   install -m 600 "$B/secrets" "$SECRETS_FILE"
   install -m 600 "$B/state.env" "$STATE_FILE"
-  if [ -f "$B/sub.env" ]; then install -m 600 "$B/sub.env" "$EDGE_DIR/sub.env"; fi
+  if [ -f "$B/sub.env" ]; then install -m 600 "$B/sub.env" "$SKYLINE_DIR/sub.env"; fi
   if [ -f "$B/xray-config.json" ]; then install -m 640 -o root -g xray "$B/xray-config.json" "$XRAY_CFG"; fi
   if [ -f "$B/sb-config.json" ]; then install -D -m 600 "$B/sb-config.json" "$SB_CFG"; fi
-  if [ -d "$B/clients" ]; then rm -rf "$EDGE_DIR/clients"; cp -a "$B/clients" "$EDGE_DIR/clients"; fi
+  if [ -d "$B/clients" ]; then rm -rf "$SKYLINE_DIR/clients"; cp -a "$B/clients" "$SKYLINE_DIR/clients"; fi
   restart_services
 }
 
@@ -42,29 +43,31 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+require_managed_install
 if [ -n "$ROLLBACK" ]; then
   step "还原 $ROLLBACK"
   restore_from "$ROLLBACK"
-  "$KIT_DIR/verify-edge.sh" --local | tail -1
+  "$KIT_DIR/verify-skyline.sh" --local | tail -1
   log "已还原到该备份对应的凭据与配置"; exit 0
 fi
 
 [ -r "$STATE_FILE" ] && [ -r "$SECRETS_FILE" ] || die "没有 $STATE_FILE / $SECRETS_FILE：不是用本工具包部署的机器"
 need_cmd openssl; need_cmd jq
 load_state
+require_managed_install
 
 # ---- 1. 备份 ----
-BK="$BACKUP_ROOT/edge-backup-$(date +%Y%m%d-%H%M%S)"
+BK="$BACKUP_ROOT/skyline-backup-$(date +%Y%m%d-%H%M%S)"
 step "1/4 备份当前凭据与配置 → $BK"
 (umask 077; mkdir -p "$BK")
 cp -p "$SECRETS_FILE" "$BK/secrets"; cp -p "$STATE_FILE" "$BK/state.env"
-if [ -f "$EDGE_DIR/sub.env" ]; then cp -p "$EDGE_DIR/sub.env" "$BK/sub.env"; fi
+if [ -f "$SKYLINE_DIR/sub.env" ]; then cp -p "$SKYLINE_DIR/sub.env" "$BK/sub.env"; fi
 if [ -f "$XRAY_CFG" ]; then cp -p "$XRAY_CFG" "$BK/xray-config.json"; fi
 if [ -f "$SB_CFG" ]; then cp -p "$SB_CFG" "$BK/sb-config.json"; fi
-if [ -d "$EDGE_DIR/clients" ]; then cp -a "$EDGE_DIR/clients" "$BK/clients"; fi
+if [ -d "$SKYLINE_DIR/clients" ]; then cp -a "$SKYLINE_DIR/clients" "$BK/clients"; fi
 echo "rotate-secrets $(date -u +%FT%TZ)" > "$BK/manifest"
 chmod -R go-rwx "$BK"
-ls -1 "$EDGE_DIR/backup" 2>/dev/null | sort > "$BK/.deploy-backups-before" || true
+ls -1 "$SKYLINE_DIR/backup" 2>/dev/null | sort > "$BK/.deploy-backups-before" || true
 
 # ---- 2. 生成新凭据（旧值全部丢弃）----
 step "2/4 生成新凭据"
@@ -82,23 +85,23 @@ log "  HY2 密码 / REALITY UUID / x25519 密钥对 / shortId${SUB_TOKEN:+ / 订
 
 # ---- 3. 部署（幂等：只会改 xray/sing-box 配置与客户端文件；内含 verify）----
 step "3/4 部署并验证"
-if ! "$KIT_DIR/deploy-edge.sh"; then
+if ! "$KIT_DIR/deploy-skyline.sh"; then
   warn "部署/验证失败 → 自动回滚到 $BK"
   restore_from "$BK"
-  "$KIT_DIR/verify-edge.sh" --local | tail -1 || true
+  "$KIT_DIR/verify-skyline.sh" --local | tail -1 || true
   die "轮换失败，已回滚（旧凭据继续有效）"
 fi
 
 # ---- 4. 收尾：本次部署产生的回滚备份已被 $BK 覆盖，删掉（它们含旧凭据）----
 step "4/4 清理"
 while read -r d; do
-  if [ -n "$d" ] && ! grep -qxF "$d" "$BK/.deploy-backups-before"; then rm -rf "${EDGE_DIR:?}/backup/$d"; fi
-done < <(ls -1 "$EDGE_DIR/backup" 2>/dev/null || true)
+  if [ -n "$d" ] && ! grep -qxF "$d" "$BK/.deploy-backups-before"; then rm -rf "${SKYLINE_DIR:?}/backup/$d"; fi
+done < <(ls -1 "$SKYLINE_DIR/backup" 2>/dev/null || true)
 rm -f "$BK/.deploy-backups-before"
 if [ "$PRUNE" = 1 ]; then
-  for d in "$BACKUP_ROOT"/edge-backup-*; do
+  for d in "$BACKUP_ROOT"/skyline-backup-*; do
     if [ -d "$d" ] && [ "$d" != "$BK" ]; then rm -rf "$d"; log "  已删除旧备份 $d"; fi
   done
-  rm -rf "${EDGE_DIR:?}/backup"/* 2>/dev/null || true
+  rm -rf "${SKYLINE_DIR:?}/backup"/* 2>/dev/null || true
 fi
-log "完成。新客户端文件: $EDGE_DIR/clients/ ；回滚点: $BK （还原: tools/rotate-secrets.sh --rollback $BK）"
+log "完成。新客户端文件: $SKYLINE_DIR/clients/ ；回滚点: $BK （还原: tools/rotate-secrets.sh --rollback $BK）"

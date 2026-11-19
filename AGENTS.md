@@ -9,7 +9,7 @@
 3. Quick Tunnel 仅测试/开发用途、无可用性保证，最多 200 个在途请求；重建隧道域名会改变。服务默认不开机启动、不自动重启、不新增例行监控。**不能把临时入口交付成长期稳定订阅。** 不允许循环申请域名规避限制。
 4. CDN 终止外层 TLS，是额外信任方；客户端必须验证证书。WS 不设置 Vision flow。本机后端只监听回环地址，不新增公网防火墙端口。
 5. **旧机 state 优先：不因新默认自动新增、删除、停止或轮换既有 REALITY/WS/HY2。** 更新源码不等于获准部署。不要对健康旧机运行全量安装器来添加备用；使用独立工具并先核对授权范围。
-6. 内部旧路径/服务标识属于升级兼容界面，不得批量替换或迁移。新 WS 使用独立命名和状态。完整维护选项见 [兼容维护参考](docs/compatibility-maintenance.md)，其中旧默认已被本文件覆盖。
+6. v2源码与新安装统一skyline命名，状态必须带`SKYLINE_SCHEMA=2`。旧安装不能直接覆盖：新版全量部署与维护写入入口会拒绝未迁移的状态；不自动删除、迁移或停用旧服务。先读[迁移安全边界](docs/migration-v2.md)。已有旧栈继续用原已验收版本，禁止伪造标记绕过安全闸。
 
 ## 当前真实命令
 
@@ -17,7 +17,7 @@
 - `./deploy.sh --ssh-port 40022`：仅用于获准的全新主机；新装 HY2 主力、临时 WS 备用，不开启 REALITY。
 - `./deploy.sh --ssh-port 40022 --ws-backup off`：明确只装主力；不能宣称已有 VLESS 备用。
 - `./deploy.sh --ssh-port 40022 --with-reality`：只有用户明确要求 REALITY 时使用。
-- `tools/ws-backup.sh --mode quick`：为已有主力新增独立临时备用；需要已安装的 Xray、sing-box、python3、systemd 和主栈状态；不重启旧服务、不修改 SSH/防火墙/WARP。
+- `tools/ws-backup.sh --mode quick`：为已有v2主力新增独立临时备用；需要已安装的 Xray、sing-box、python3、systemd 和主栈状态；不重启旧服务、不修改 SSH/防火墙/WARP。
 - `tools/ws-backup.sh --mode domain --hostname proxy.example.com`：已配置外部 HTTPS 入口时增加后端；不负责创建该入口。
 - `tools/ws-backup.sh --mode quick --render-dir ./out/ws`：仅渲染，不下载、不启动服务。
 - `tools/ws-backup.sh --verify`：仅验证现有备用与当前隧道，不启动/重启服务；实际公网 TLS/WS/VLESS/HTTPS 正确凭据成功、错误凭据失败后才写就绪状态。
@@ -27,7 +27,7 @@
 ## 稳定、安全与验收
 
 - 修改前核对工作树和 AGENTS；不得覆盖他人未提交内容。项目只使用占位符、文档保留地址；真实 IP、域名、凭据、订阅不得进入仓库、提交信息或报告。
-- 新 clone 安装 `scripts/install-hooks.sh`。提交前跑 `scripts/test-local.sh`、`scripts/test-ws.sh`、`python3 scripts/test-ws-auth.py` 和 `scripts/scan-secrets.sh`；扫描含工作树、全历史和 outgoing 提交，禁止跳钩子、强推或改写已推送历史。
+- 新 clone 安装 `scripts/install-hooks.sh`。提交前跑 `scripts/test-local.sh`、`scripts/test-ws.sh`、`python3 scripts/test-ws-auth.py` 、`scripts/test-namespace.sh`、`scripts/test-rootless.sh` 和 `scripts/scan-secrets.sh`；扫描含工作树、全历史和待推送提交，禁止跳钩子、强推或改写已推送历史。
 - `scripts/test-container.sh` 会构建隔离 systemd 容器，环境不具备时明确 SKIP，不能把渲染通过说成全新主机部署通过。`scripts/test-live-diff.sh` 需要 SSH，本地代码任务不能擅自执行。
 - 新备用保留 AI/Google 的 WARP fail-closed、私网保护、固定 SOCKS 路由；不复制另一主机整份配置。WARP 故障注入会影响主力，必须另获授权。
 - HY2 客户端默认 0/0 或省略带宽，采用 BBR；不凭标称带宽强设 Brutal。Rithmic 在用户端应 DIRECT；不为代理备用修改行情规则或路由器。

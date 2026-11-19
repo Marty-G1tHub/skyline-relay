@@ -1,5 +1,5 @@
 [Unit]
-Description=skyline-relay TEMP test tunnel (no uptime guarantee)
+Description=skyline-relay临时测试隧道（无可用性保证）
 After=network-online.target skyline-ws.service
 [Service]
 DynamicUser=true

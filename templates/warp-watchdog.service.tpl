@@ -1,5 +1,5 @@
 [Unit]
-Description=WARP local proxy egress watchdog
+Description=WARP本机代理出口看门狗
 After=warp-svc.service
 [Service]
 Type=oneshot

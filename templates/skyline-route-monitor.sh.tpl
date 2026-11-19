@@ -1,18 +1,18 @@
 #!/bin/bash
 # skyline-relay: 每晚回程监测（ROUTE_MONITOR）。由工具包渲染，勿手改。
 # 对每个目标: nexttrace 路由表(3 次/跳) + nexttrace MTR 报告(20 次/跳) + ping 60 次(0.5s 间隔)；末尾记 fq flows_plimit / UDP 错误计数快照。
-# 日志: /root/edge/monitor/<日期>.log（600）+ summary.tsv（每目标每次一行）+ warp-mem.tsv（warp-svc RSS/PSS/Swap，每次一行）；保留 @@MONITOR_KEEP_DAYS@@ 天。
+# 日志: /root/skyline/monitor/<日期>.log（600）+ summary.tsv（每目标每次一行）+ warp-mem.tsv（warp-svc RSS/PSS/Swap，每次一行）；保留 @@MONITOR_KEEP_DAYS@@ 天。
 set -u
 TARGETS="@@MONITOR_TARGETS_SP@@"
 KEEP=@@MONITOR_KEEP_DAYS@@
-DIR=/root/edge/monitor
+DIR=/root/skyline/monitor
 NT=/usr/local/bin/nexttrace
 umask 077
 mkdir -p "$DIR"; chmod 700 "$DIR"
 day=$(TZ=Asia/Shanghai date +%F)
 LOG="$DIR/$day.log"; SUM="$DIR/summary.tsv"
 [ -e "$SUM" ] || printf 'time_cst\ttarget\tsent\tloss_pct\tmin_ms\tavg_ms\tmax_ms\tmdev_ms\thops\n' > "$SUM"
-exec 9>/run/edge-route-monitor.lock; flock -n 9 || { echo "already running" >&2; exit 0; }
+exec 9>/run/skyline-route-monitor.lock; flock -n 9 || { echo "already running" >&2; exit 0; }
 for t in $TARGETS; do
   ts=$(TZ=Asia/Shanghai date '+%F %T')
   {

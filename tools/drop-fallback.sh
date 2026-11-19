@@ -8,6 +8,7 @@ cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 [ "$(id -u)" -eq 0 ] || die "需要 root"
 CFG=/usr/local/etc/xray/config.json
 load_state
+require_managed_install
 [ -n "${FALLBACK_PORT:-}" ] || { log "没有备用端口，无需操作"; exit 0; }
 old="$FALLBACK_PORT"
 T=$(mktemp --suffix=.json)

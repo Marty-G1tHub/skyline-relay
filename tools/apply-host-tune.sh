@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 已部署机器上单独套用「主机稳定性 / 精简」项（默认全关，见 deploy-edge.sh --help），不动 sshd / nftables / fail2ban / 证书 / WARP / 代理配置，
+# 已部署机器上单独套用「主机稳定性 / 精简」项（默认全关，见 deploy-skyline.sh --help），不动 sshd / nftables / fail2ban / 证书 / WARP / 代理配置，
 # 也不重启 xray / sb-reality：
 #   OOMScoreAdjust  xray / sb-reality / xray-salamander 的 unit 加 OOMScoreAdjust=-500（工具包模板自带）；只 daemon-reload，
 #                   并把已在运行的进程的 oom_score_adj 直接改成 -500（不重启）
 #   CERT_RENEW_AT   证书续期 cron 改为每天一次、北京时间 HH:MM（默认 04:07）
-#   SWAP_MB         >0 建 /swapfile-edge + vm.swappiness=10；0 = 删除本工具建的 swap
+#   SWAP_MB         >0 建 /swapfile-skyline + vm.swappiness=10；0 = 删除本工具建的 swap
 #   JOURNAL_MAX     journald 上限（如 50M；会重启 systemd-journald 并清理到上限）；空 = 删除 drop-in
 #   LEAN_SERVICES   1 = 停用 multipathd / apport（有多路径设备时保留 multipathd）；0 = 恢复本工具停用过的
 # 用法：
@@ -32,6 +32,7 @@ done
 [ "$(id -u)" -eq 0 ] || die "需要 root"
 [ -r "$STATE_FILE" ] || die "没有 $STATE_FILE"
 load_state
+require_managed_install
 [ -n "$W_SW" ] && SWAP_MB="$W_SW"
 [ -n "$W_JM" ] && { [ "$W_JM" = none ] && JOURNAL_MAX="" || JOURNAL_MAX="$W_JM"; }
 [ -n "$W_LN" ] && LEAN_SERVICES="$W_LN"
@@ -42,20 +43,20 @@ render_all "$T/r" >/dev/null
 UNITS=""; for u in xray.service sb-reality.service xray-salamander.service; do
   [ -e "$T/r/etc/systemd/system/$u" ] && [ -e "/etc/systemd/system/$u" ] && ! cmp -s "$T/r/etc/systemd/system/$u" "/etc/systemd/system/$u" && UNITS+="$u "
 done
-CRON_WANT="$(cert_renew_cron_line "$EDGE_DIR")"
+CRON_WANT="$(cert_renew_cron_line "$SKYLINE_DIR")"
 CRON_CUR="$(crontab -l 2>/dev/null | grep -F renew-cert.sh || true)"
 echo "== 计划（SWAP_MB=$SWAP_MB JOURNAL_MAX=${JOURNAL_MAX:-不动} LEAN_SERVICES=$LEAN_SERVICES CERT_RENEW_AT=$CERT_RENEW_AT 北京时间）"
 [ -n "$UNITS" ] && echo "  unit 更新（只 daemon-reload + 运行中进程 oom_score_adj，不重启）: $UNITS" || echo "  unit: 已是最新"
 [ "$CRON_CUR" = "$CRON_WANT" ] && echo "  续期 cron: 已是目标" || echo "  续期 cron: '$CRON_CUR' → '$CRON_WANT'"
-echo "  swap: 当前 $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr '\n' ' ' || true)→ 目标 $([ "$SWAP_MB" = 0 ] && echo 不由本工具管理 || echo "$EDGE_SWAPFILE ${SWAP_MB}MB")"
+echo "  swap: 当前 $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr '\n' ' ' || true)→ 目标 $([ "$SWAP_MB" = 0 ] && echo 不由本工具管理 || echo "$SKYLINE_SWAPFILE ${SWAP_MB}MB")"
 echo "  journald: 当前 $(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMG]' | head -1) → 上限 ${JOURNAL_MAX:-不动}"
 echo "  lean: $([ "$LEAN_SERVICES" = 1 ] && echo "停用 $LEAN_UNITS（若存在）" || echo 不动)"
 [ "$MODE" = --apply ] || { echo "（--check：未改动任何东西）"; exit 0; }
 
-B="/root/edge-backup-hosttune-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
+B="/root/skyline-backup-hosttune-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$STATE_FILE" "$B/state.env"; crontab -l > "$B/crontab" 2>/dev/null || true; cp -a /etc/fstab "$B/fstab"
 for f in /etc/systemd/system/xray.service /etc/systemd/system/sb-reality.service /etc/systemd/system/xray-salamander.service \
-         /etc/sysctl.d/99-edge-swap.conf /etc/systemd/journald.conf.d/50-edge.conf; do [ -e "$f" ] && cp -a "$f" "$B/"; done
+         /etc/sysctl.d/99-skyline-swap.conf /etc/systemd/journald.conf.d/50-skyline.conf; do [ -e "$f" ] && cp -a "$f" "$B/"; done
 log "备份: $B"
 rollback() {
   warn "失败，回滚 unit / cron / state（swap/journald/lean 状态见上方输出）"

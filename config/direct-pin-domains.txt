@@ -1,6 +1,6 @@
 # 仅 RITHMIC_PIN=1（--rithmic-pin，默认关闭）时使用：服务端两核钉死 direct（本机 IPv4 直出，永不走 WARP，排在 AI/Google→WARP 之前）；
 #   客户端（gen-clients.sh）另出电脑优化版 openclash-rithmic.yaml，这些域名后缀直接指向主组 PROXY（不另建分组）；普通版与手机 json 不含。
-# 依据与置信度见独立项目 RithmExpress 的 lists/SOURCES.md（2026-10 公开资料 + ARIN/rwhois 核对）。
+# 依据与置信度见公开登记资料（2026-10公开资料及ARIN/rwhois核对，原始来源变更记录保留于Git历史）。
 # Rithmic（R|API / R|Protocol / R|Trader Pro 连接参数文件里的四个域名，ritpz*/rituz*/rprotocol 都在其下）
 rithmic.com
 rithmic.net

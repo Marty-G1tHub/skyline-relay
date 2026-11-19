@@ -2,7 +2,7 @@
 
 **HY2 主力首选，VLESS＋WebSocket＋普通 TLS/CDN 备用。REALITY 仅在明确要求时部署。**
 
-面向获授权全新 Ubuntu/Debian VPS 的部署与维护工具包。已有主机保留 state、凭据与内部安装路径；源码更新不自动部署，不为命名统一重装健康服务。自动化代理先读 [AGENTS.md](AGENTS.md)。
+面向获授权全新 Ubuntu/Debian VPS 的部署与维护工具包。现行源码与新装统一skyline命名；旧主机保留原状态、凭据与安装路径，新版拒绝未迁移的旧栈，不为命名统一重装健康服务。自动化代理先读 [AGENTS.md](AGENTS.md)。
 
 ## 新装
 
@@ -26,7 +26,7 @@ scripts/install-hooks.sh
 
 ## 现有主力的独立备用
 
-先只读盘点，取得新增独立服务授权，确认已安装固定版本的 Xray/sing-box、python3 及主栈状态：
+只对已验收的v2主力使用以下工具。旧安装先读[迁移边界](docs/migration-v2.md)，不能把新版覆盖进去。先只读盘点，取得新增独立服务授权，确认已安装固定版本的 Xray/sing-box、python3 及主栈状态：
 
 ```bash
 tools/ws-backup.sh --mode quick --render-dir ./out/ws
@@ -55,9 +55,11 @@ tools/ws-backup.sh --verify
 scripts/test-local.sh
 scripts/test-ws.sh
 python3 scripts/test-ws-auth.py
+scripts/test-namespace.sh
+scripts/test-rootless.sh
 scripts/scan-secrets.sh
 ```
 
 本轮测试与未覆盖范围见 [变更验收说明](docs/policy-ws-tests.md)。主安装器 dry-run 渲染主栈，WS阶段用独立工具的 `--render-dir` 检查。
 
-本地测试不等于用户国内网络可用。AI/WARP出口、旧主力回归及实际手机网络验收需部署授权后单独执行。内部安装名称与深层维护选项暂保留兼容，详见 [兼容维护参考](docs/compatibility-maintenance.md)；不要批量改线上路径。该参考中的旧默认与历史验收不能覆盖本页政策。没有删除任何许可或归属声明；仓库未提供顶层 LICENSE，不代表依赖没有许可义务。
+本地测试不等于用户国内网络可用。AI/WARP出口、旧主力回归及实际手机网络验收需部署授权后单独执行。现行内部命名已经统一；深层维护选项详见[维护参考](docs/compatibility-maintenance.md)。旧安装必须按[迁移边界](docs/migration-v2.md)单独审查，不得批量修改线上路径。该参考中的旧默认与历史验收不能覆盖本页政策。没有删除任何许可或归属声明；仓库未提供顶层 LICENSE，不代表依赖没有许可义务。

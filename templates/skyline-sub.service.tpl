@@ -1,12 +1,12 @@
 [Unit]
-Description=skyline-relay subscription endpoint (HTTPS on TCP 443, secret token path)
+Description=skyline-relay订阅端点（HTTPS TCP443与私密令牌路径）
 After=network.target
 
 [Service]
 User=xray
 Group=xray
-EnvironmentFile=/root/edge/sub.env
-ExecStart=/usr/bin/python3 /usr/local/lib/edge-sub/server.py --root @@SUB_ROOT@@ --cert /etc/xray/certs/@@DOMAIN@@/fullchain.pem --key /etc/xray/certs/@@DOMAIN@@/key.pem --port 443
+EnvironmentFile=/root/skyline/sub.env
+ExecStart=/usr/bin/python3 /usr/local/lib/skyline-sub/server.py --root @@SUB_ROOT@@ --cert /etc/xray/certs/@@DOMAIN@@/fullchain.pem --key /etc/xray/certs/@@DOMAIN@@/key.pem --port 443
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes

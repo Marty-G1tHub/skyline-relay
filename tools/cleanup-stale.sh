@@ -2,10 +2,13 @@
 # 找出/销毁 /root 与 xray 配置目录里含凭据的陈旧备份副本（*.bak *.old *.orig *.debug 等）。
 #   tools/cleanup-stale.sh           只列出（含是否含疑似凭据）
 #   tools/cleanup-stale.sh --apply   shred 覆写后删除这些陈旧副本（含凭据的，以及空/极小的占位文件；其余不含凭据的只提示）
-# 不碰：/root/edge/backup/*（deploy-edge.sh 的回滚备份，700 权限，有意保留）、/root/.acme.sh。
+# 不碰：/root/skyline/backup/*（deploy-skyline.sh 的回滚备份，700 权限，有意保留）、/root/.acme.sh。
 set -uo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "需要 root" >&2; exit 1; }
+# shellcheck source=lib/common.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/common.sh"
 APPLY=0; [ "${1:-}" = "--apply" ] && APPLY=1
+[ "$APPLY" != 1 ] || require_managed_install
 n=0
 while IFS= read -r f; do
   [ -f "$f" ] || continue

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# skyline-relay 公共库：日志、状态、模板渲染、校验。被 deploy-edge.sh / gen-clients.sh / verify-edge.sh / tools/* source。
+# skyline-relay 公共库：日志、状态、模板渲染、校验。被 deploy-skyline.sh / gen-clients.sh / verify-skyline.sh / tools/* source。
 # shellcheck shell=bash disable=SC2034
-[ -n "${EDGE_COMMON_LOADED:-}" ] && return 0
-EDGE_COMMON_LOADED=1
+[ -n "${SKYLINE_COMMON_LOADED:-}" ] && return 0
+SKYLINE_COMMON_LOADED=1
 
 KIT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 TPL_DIR="$KIT_DIR/templates"
-EDGE_DIR="${EDGE_DIR:-/root/edge}"
-STATE_FILE="$EDGE_DIR/state.env"       # 非秘密参数（端口/域名/IP）
-SECRETS_FILE="$EDGE_DIR/secrets"       # 秘密（600）：HY2_PASSWORD / SUB_TOKEN / STATIC_SOCKS_PASS
+SKYLINE_DIR="${SKYLINE_DIR:-/root/skyline}"
+STATE_FILE="$SKYLINE_DIR/state.env"       # 非秘密参数（端口/域名/IP）
+SECRETS_FILE="$SKYLINE_DIR/secrets"       # 秘密（600）：HY2_PASSWORD / SUB_TOKEN / STATIC_SOCKS_PASS
 
 # shellcheck source=/dev/null
 . "$KIT_DIR/config/versions.env"
@@ -21,7 +21,7 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME"
+STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME"
 SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD"
 
 load_state() {
@@ -45,15 +45,36 @@ load_state() {
 _write_kv() { # file mode var...
   local f="$1" mode="$2"; shift 2
   local tmp; tmp=$(mktemp "$f.XXXXXX")
-  { echo "# managed by skyline-relay; do not commit"; for v in "$@"; do printf '%s=%q\n' "$v" "${!v-}"; done; } > "$tmp"
+  { echo "# 由skyline-relay管理，禁止提交真实状态"; for v in "$@"; do printf '%s=%q\n' "$v" "${!v-}"; done; } > "$tmp"
   chmod "$mode" "$tmp"; mv -f "$tmp" "$f"
 }
 save_state() {
-  mkdir -p "$EDGE_DIR"; chmod 755 "$EDGE_DIR"
+  SKYLINE_SCHEMA=2
+  mkdir -p "$SKYLINE_DIR"; chmod 700 "$SKYLINE_DIR"
   # shellcheck disable=SC2086
   _write_kv "$STATE_FILE" 600 $STATE_VARS
   # shellcheck disable=SC2086
   _write_kv "$SECRETS_FILE" 600 $SECRET_VARS
+}
+
+# v2采用独立命名空间；不猜测或原地接管早期版本。只读渲染可读取旧字段。
+require_managed_install() {
+  [ -r "$STATE_FILE" ] && grep -qx 'SKYLINE_SCHEMA=2' "$STATE_FILE" \
+    || die "此操作只支持已验收的v2安装；旧安装保持运行，请先按迁移说明离线审查，不会自动接管"
+}
+install_target_guard() {
+  if [ -e "$STATE_FILE" ]; then
+    require_managed_install
+    return 0
+  fi
+  local root="${1:-}" f
+  for f in "$root/usr/local/etc/xray/config.json" "$root/etc/sing-box-reality/config.json" "$root/usr/local/etc/xray/reality.json"; do
+    [ ! -e "$f" ] || die "检测到已有代理配置：拒绝在未迁移的主机执行全量新装"
+  done
+  # 这里只检查状态文件存在，不读取未知目录内的秘密，也不修改/删除它们。
+  for f in "$root"/root/*/state.env; do
+    [ ! -e "$f" ] || die "检测到既有安装状态：请先离线迁移评审；新安装器不会覆盖或停服务"
+  done
 }
 
 # ---------- 小工具 ----------
@@ -95,9 +116,9 @@ render_tpl() { # template-file ; reads variables from environment
   for v in $TPL_VARS; do
     [[ "$c" == *"@@$v@@"* ]] || continue
     val="${!v-}"
-    if [ -z "$val" ]; then c=${c//@@$v@@/__EDGE_DELETE_LINE__}; else c=${c//@@$v@@/$val}; fi
+    if [ -z "$val" ]; then c=${c//@@$v@@/__SKYLINE_DELETE_LINE__}; else c=${c//@@$v@@/$val}; fi
   done
-  c=$(printf '%s' "$c" | grep -v '^[[:space:]]*__EDGE_DELETE_LINE__[[:space:]]*$' || true)
+  c=$(printf '%s' "$c" | grep -v '^[[:space:]]*__SKYLINE_DELETE_LINE__[[:space:]]*$' || true)
   if printf '%s' "$c" | grep -q '@@[A-Z_0-9]*@@' && [ "${RENDER_KEEP_PLACEHOLDERS:-0}" != 1 ]; then
     die "模板 $f 渲染后仍有未替换占位符: $(printf '%s' "$c" | grep -o '@@[A-Z_0-9]*@@' | sort -u | tr '\n' ' ')"
   fi
@@ -119,7 +140,7 @@ google_domains_json() { # $1 = xray|plain
 # 三个互相独立、默认全部关闭的可选项（不用 Rithmic / 不在意长连接的部署什么都不用开，渲染与原来逐字节一致）：
 #   STREAM_TUNE=1（--stream-tune）通用长连接保活：Xray policy connIdle 300s→1800s、direct 出站 TCP keepalive 30s/15s；
 #                 sing-box 入站 TCP keepalive 60s/15s（跨境段，空闲 60s 才探测，降低周期性空包特征）、direct 出站 30s/15s。与任何具体服务/线路无关。需要重启 xray + sb-reality。
-#   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-edge-tcp.conf：slow_start_after_idle=0、mtu_probing、keepalive、
+#   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf：slow_start_after_idle=0、mtu_probing、keepalive、
 #                 notsent_lowat、16MB rmem/wmem 上限）。只需 sysctl -p；关闭时删文件并恢复启用前的值。
 #   RITHMIC_PIN=1（--rithmic-pin）Rithmic/ATAS 专用：两核把 config/direct-pin-domains.txt + direct-pin-cidrs.txt 钉死 direct，
 #                 排在 AI/Google→WARP 规则之前；gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml。需要重启 xray + sb-reality。
@@ -143,9 +164,9 @@ masq_json() {
     *) die "MASQ_MODE 非法: ${MASQ_MODE}（proxy|string|none）";;
   esac
 }
-# AI 目的 IP 兜底(可选，AI_IP_RULES=1 且 $EDGE_DIR/ai-ips.txt 非空；由 tools/gen-ai-ips.sh 生成，不入库)：域名规则被绕过(如直连 IP / DoH 解析出的 IP)时仍走 WARP / 阻断 UDP
+# AI 目的 IP 兜底(可选，AI_IP_RULES=1 且 $SKYLINE_DIR/ai-ips.txt 非空；由 tools/gen-ai-ips.sh 生成，不入库)：域名规则被绕过(如直连 IP / DoH 解析出的 IP)时仍走 WARP / 阻断 UDP
 ai_ips_json() {
-  local f="${AI_IPS_FILE:-$EDGE_DIR/ai-ips.txt}"
+  local f="${AI_IPS_FILE:-$SKYLINE_DIR/ai-ips.txt}"
   if [ "${AI_IP_RULES:-0}" = 1 ]; then
     [ -s "$f" ] || die "AI_IP_RULES=1 但 $f 不存在/为空；先运行 tools/gen-ai-ips.sh"
     domains_list "$f" | jq -R . | jq -s .
@@ -290,7 +311,7 @@ render_nftables() {
   local rules fb=""
   rules="    tcp dport $SSH_PORT ct state new accept comment \"ssh\""
   if [ "${SSH_TRANSITION:-0}" = 1 ]; then
-    rules+=$'\n'"    tcp dport 22 ct state new accept comment \"ssh-legacy-22 (TRANSITION; removed by deploy-edge.sh --close-ssh22)\""
+    rules+=$'\n'"    tcp dport 22 ct state new accept comment \"ssh-legacy-22 (TRANSITION; removed by deploy-skyline.sh --close-ssh22)\""
   fi
   if [ -n "${FALLBACK_PORT:-}" ]; then
     fb="    udp dport $FALLBACK_PORT accept comment \"TEMP hysteria2 fallback - remove after 443 verified from client\""
@@ -313,16 +334,16 @@ render_nftables() {
   local hop=""
   if [ -n "${HOP_RANGE:-}" ]; then
     local lo=${HOP_RANGE%-*} hi=${HOP_RANGE#*-}
-    hop=$'table inet edge_nat {\n  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n'
+    hop=$'table inet skyline_nat {\n  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n'
     hop+="    udp dport $lo-$hi counter redirect to :$HY2_PORT comment \"hysteria2 port hopping -> $HY2_PORT\""$'\n  }\n}'
     # 跳跃段内的包被 NAT 改成 HY2_PORT 后，由 input 链的 "udp dport HY2_PORT accept" 放行（dstnat 先于 input）
   fi
   NFT_SSH_RULES="$rules" NFT_FALLBACK_RULE="$fb" NFT_EXTRA_RULES="$extra" NFT_HOP_BLOCK="$hop" render_tpl "$TPL_DIR/nftables.conf.tpl"
 }
-render_fail2ban() { SSH_PORTS_CSV="$(ssh_ports_csv)" render_tpl "$TPL_DIR/fail2ban-edge.local.tpl"; }
+render_fail2ban() { SSH_PORTS_CSV="$(ssh_ports_csv)" render_tpl "$TPL_DIR/fail2ban-skyline.local.tpl"; }
 render_sshd_dropin() {
   local legacy=""; [ "${SSH_TRANSITION:-0}" = 1 ] && legacy="Port 22"
-  SSH_LEGACY_LINE="$legacy" render_tpl "$TPL_DIR/sshd-10-edge-port.conf.tpl"
+  SSH_LEGACY_LINE="$legacy" render_tpl "$TPL_DIR/sshd-10-skyline-port.conf.tpl"
 }
 
 # ---------- --key-only 安全闸：root 的 authorized_keys 必须至少含一条有效公钥，否则拒绝关闭密码登录 ----------
@@ -336,41 +357,41 @@ keyonly_guard() {
 # 输出树根: $1。需要变量: DOMAIN SSH_PORT HY2_PORT HY2_PASSWORD [FALLBACK_PORT] [SSH_TRANSITION] [WITH_SUB] ...
 render_all() {
   local out="$1"
-  rm -rf "$out"; mkdir -p "$out"/{usr/local/etc/xray,etc/fail2ban/jail.d,etc/ssh/sshd_config.d,etc/systemd/system,etc/logrotate.d,etc/sysctl.d,usr/local/sbin,root/edge}
+  rm -rf "$out"; mkdir -p "$out"/{usr/local/etc/xray,etc/fail2ban/jail.d,etc/ssh/sshd_config.d,etc/systemd/system,etc/logrotate.d,etc/sysctl.d,usr/local/sbin,root/skyline}
   render_xray_config                           > "$out/usr/local/etc/xray/config.json"
   render_nftables                              > "$out/etc/nftables.conf"
-  render_fail2ban                              > "$out/etc/fail2ban/jail.d/edge.local"
-  render_sshd_dropin                           > "$out/etc/ssh/sshd_config.d/10-edge-port.conf"
+  render_fail2ban                              > "$out/etc/fail2ban/jail.d/skyline.local"
+  render_sshd_dropin                           > "$out/etc/ssh/sshd_config.d/10-skyline-port.conf"
   render_tpl "$TPL_DIR/xray.service.tpl"       > "$out/etc/systemd/system/xray.service"
-  render_tpl "$TPL_DIR/logrotate-xray-edge.tpl" > "$out/etc/logrotate.d/xray-edge"
+  render_tpl "$TPL_DIR/logrotate-xray-skyline.tpl" > "$out/etc/logrotate.d/xray-skyline"
   render_tpl "$TPL_DIR/sysctl-99-bbr.conf.tpl" > "$out/etc/sysctl.d/99-bbr.conf"
-  render_tpl "$TPL_DIR/sysctl-99-edge-net.conf.tpl" > "$out/etc/sysctl.d/99-edge-net.conf"
-  if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-edge-tcp.conf.tpl" > "$out/etc/sysctl.d/99-edge-tcp.conf"; fi
+  render_tpl "$TPL_DIR/sysctl-99-skyline-net.conf.tpl" > "$out/etc/sysctl.d/99-skyline-net.conf"
+  if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-skyline-tcp.conf.tpl" > "$out/etc/sysctl.d/99-skyline-tcp.conf"; fi
   if [ "${FQ_FLOW_LIMIT:-0}" != 0 ]; then
-    render_tpl "$TPL_DIR/edge-fq-tune.sh.tpl"      > "$out/usr/local/sbin/edge-fq-tune.sh"
-    render_tpl "$TPL_DIR/edge-fq-tune.service.tpl" > "$out/etc/systemd/system/edge-fq-tune.service"
-    chmod 700 "$out/usr/local/sbin/edge-fq-tune.sh"
+    render_tpl "$TPL_DIR/skyline-fq-tune.sh.tpl"      > "$out/usr/local/sbin/skyline-fq-tune.sh"
+    render_tpl "$TPL_DIR/skyline-fq-tune.service.tpl" > "$out/etc/systemd/system/skyline-fq-tune.service"
+    chmod 700 "$out/usr/local/sbin/skyline-fq-tune.sh"
   fi
   if [ -n "${SALAMANDER_PORT:-}" ]; then   # 配置与服务单元总是装上；SALAMANDER_ENABLE 只决定服务是否启用 + nft 是否放行
     render_salamander_config                          > "$out/usr/local/etc/xray/salamander.json"
     render_tpl "$TPL_DIR/xray-salamander.service.tpl" > "$out/etc/systemd/system/xray-salamander.service"
   fi
   if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
-    render_route_monitor "$out/usr/local/sbin/edge-route-monitor.sh" "$out/etc/systemd/system"
-    chmod 700 "$out/usr/local/sbin/edge-route-monitor.sh"
+    render_route_monitor "$out/usr/local/sbin/skyline-route-monitor.sh" "$out/etc/systemd/system"
+    chmod 700 "$out/usr/local/sbin/skyline-route-monitor.sh"
   fi
-  if [ "${SWAP_MB:-0}" != 0 ]; then render_tpl "$TPL_DIR/sysctl-99-edge-swap.conf.tpl" > "$out/etc/sysctl.d/99-edge-swap.conf"; fi
-  if [ -n "${JOURNAL_MAX:-}" ]; then mkdir -p "$out/etc/systemd/journald.conf.d"; render_tpl "$TPL_DIR/journald-edge.conf.tpl" > "$out/etc/systemd/journald.conf.d/50-edge.conf"; fi
-  mkdir -p "$out/etc/modules-load.d"; render_tpl "$TPL_DIR/modules-load-edge.conf.tpl" > "$out/etc/modules-load.d/edge-conntrack.conf"
-  render_tpl "$TPL_DIR/sshd-20-edge-hardening.conf.tpl" > "$out/etc/ssh/sshd_config.d/20-edge-hardening.conf"
+  if [ "${SWAP_MB:-0}" != 0 ]; then render_tpl "$TPL_DIR/sysctl-99-skyline-swap.conf.tpl" > "$out/etc/sysctl.d/99-skyline-swap.conf"; fi
+  if [ -n "${JOURNAL_MAX:-}" ]; then mkdir -p "$out/etc/systemd/journald.conf.d"; render_tpl "$TPL_DIR/journald-skyline.conf.tpl" > "$out/etc/systemd/journald.conf.d/50-skyline.conf"; fi
+  mkdir -p "$out/etc/modules-load.d"; render_tpl "$TPL_DIR/modules-load-skyline.conf.tpl" > "$out/etc/modules-load.d/skyline-conntrack.conf"
+  render_tpl "$TPL_DIR/sshd-20-skyline-hardening.conf.tpl" > "$out/etc/ssh/sshd_config.d/20-skyline-hardening.conf"
   if [ "${KEY_ONLY:-0}" = 1 ]; then render_tpl "$TPL_DIR/sshd-05-key-only.conf.tpl" > "$out/etc/ssh/sshd_config.d/05-key-only.conf"; fi
-  render_tpl "$TPL_DIR/edge-cert-check.sh.tpl"     > "$out/usr/local/sbin/edge-cert-check.sh"
-  render_tpl "$TPL_DIR/edge-cert-check.service.tpl" > "$out/etc/systemd/system/edge-cert-check.service"
-  render_tpl "$TPL_DIR/edge-cert-check.timer.tpl"   > "$out/etc/systemd/system/edge-cert-check.timer"
+  render_tpl "$TPL_DIR/skyline-cert-check.sh.tpl"     > "$out/usr/local/sbin/skyline-cert-check.sh"
+  render_tpl "$TPL_DIR/skyline-cert-check.service.tpl" > "$out/etc/systemd/system/skyline-cert-check.service"
+  render_tpl "$TPL_DIR/skyline-cert-check.timer.tpl"   > "$out/etc/systemd/system/skyline-cert-check.timer"
   if [ "${AUTO_UPDATES:-1}" = 1 ]; then
     mkdir -p "$out/etc/apt/apt.conf.d"
     render_tpl "$TPL_DIR/apt-20auto-upgrades.tpl"    > "$out/etc/apt/apt.conf.d/20auto-upgrades"
-    render_tpl "$TPL_DIR/apt-52edge-unattended.tpl"  > "$out/etc/apt/apt.conf.d/52edge-unattended"
+    render_tpl "$TPL_DIR/apt-52skyline-unattended.tpl"  > "$out/etc/apt/apt.conf.d/52skyline-unattended"
   fi
   if [ "${REALITY_ENABLE:-0}" = 1 ]; then
     mkdir -p "$out/etc/sing-box-reality"
@@ -380,27 +401,27 @@ render_all() {
   render_tpl "$TPL_DIR/warp-watchdog.sh.tpl"   > "$out/usr/local/sbin/warp-watchdog.sh"
   render_tpl "$TPL_DIR/warp-watchdog.service.tpl" > "$out/etc/systemd/system/warp-watchdog.service"
   render_tpl "$TPL_DIR/warp-watchdog.timer.tpl"   > "$out/etc/systemd/system/warp-watchdog.timer"
-  render_tpl "$TPL_DIR/cert-reload.sh.tpl"     > "$out/root/edge/cert-reload.sh"
-  render_tpl "$TPL_DIR/renew-cert.sh.tpl"       > "$out/root/edge/renew-cert.sh"
+  render_tpl "$TPL_DIR/cert-reload.sh.tpl"     > "$out/root/skyline/cert-reload.sh"
+  render_tpl "$TPL_DIR/renew-cert.sh.tpl"       > "$out/root/skyline/renew-cert.sh"
   if [ "${WITH_SUB:-0}" = 1 ]; then
-    mkdir -p "$out/usr/local/lib/edge-sub"
-    render_tpl "$TPL_DIR/edge-sub.service.tpl"  > "$out/etc/systemd/system/edge-sub.service"
-    cp "$TPL_DIR/edge-sub-server.py"              "$out/usr/local/lib/edge-sub/server.py"
+    mkdir -p "$out/usr/local/lib/skyline-sub"
+    render_tpl "$TPL_DIR/skyline-sub.service.tpl"  > "$out/etc/systemd/system/skyline-sub.service"
+    cp "$TPL_DIR/skyline-sub-server.py"              "$out/usr/local/lib/skyline-sub/server.py"
   fi
-  chmod 700 "$out/root/edge/"*.sh "$out/usr/local/sbin/warp-watchdog.sh" "$out/usr/local/sbin/edge-cert-check.sh"
+  chmod 700 "$out/root/skyline/"*.sh "$out/usr/local/sbin/warp-watchdog.sh" "$out/usr/local/sbin/skyline-cert-check.sh"
 }
 
 # ---------- 回程监测渲染（render_all 与 tools/route-monitor.sh 共用）----------
 render_route_monitor() { # $1 = 脚本输出路径  $2 = unit 输出目录
   local geo="-g en"; [ "${MONITOR_GEOIP:-1}" = 0 ] && geo="-d disable-geoip"
   local rd=""; [ "${MONITOR_RANDOM_DELAY:-0}" != 0 ] && rd="RandomizedDelaySec=$MONITOR_RANDOM_DELAY"
-  MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" MONITOR_NT_GEO="$geo" render_tpl "$TPL_DIR/edge-route-monitor.sh.tpl" > "$1"
-  render_tpl "$TPL_DIR/edge-route-monitor.service.tpl" > "$2/edge-route-monitor.service"
-  MONITOR_RANDOM_DELAY_LINE="$rd" render_tpl "$TPL_DIR/edge-route-monitor.timer.tpl" > "$2/edge-route-monitor.timer"
+  MONITOR_TARGETS_SP="${MONITOR_TARGETS//,/ }" MONITOR_NT_GEO="$geo" render_tpl "$TPL_DIR/skyline-route-monitor.sh.tpl" > "$1"
+  render_tpl "$TPL_DIR/skyline-route-monitor.service.tpl" > "$2/skyline-route-monitor.service"
+  MONITOR_RANDOM_DELAY_LINE="$rd" render_tpl "$TPL_DIR/skyline-route-monitor.timer.tpl" > "$2/skyline-route-monitor.timer"
 }
 
 # ---------- 证书续期 cron：CERT_RENEW_AT（北京时间 HH:MM）→ 服务器本地时区的 cron 行（每天一次）----------
-cert_renew_cron_line() { # $1 = EDGE_DIR
+cert_renew_cron_line() { # $1 = SKYLINE_DIR
   local hh=${CERT_RENEW_AT%:*} mm=${CERT_RENEW_AT#*:} lh lm
   # 用 date 把「今天北京时间 HH:MM」换算成服务器本地时间（服务器多为 UTC；两地都无夏令时问题时结果每天相同）
   read -r lh lm < <(date -d "TZ=\"Asia/Shanghai\" $(TZ=Asia/Shanghai date +%F) $hh:$mm" +'%-H %-M')
@@ -430,7 +451,7 @@ resolve_params() { # 在 load_state 之后调用
   : "${REALITY_PORT:=443}"          # REALITY 入站 TCP 端口（可选 --reality-port；默认 443）
   : "${AI_IP_RULES:=0}"
   : "${STREAM_TUNE:=0}"             # 1 = 通用长连接保活（connIdle/keepalive）；需重启 xray+sb-reality
-  : "${TCP_TUNE:=0}"                # 1 = 通用 TCP sysctl（99-edge-tcp.conf）
+  : "${TCP_TUNE:=0}"                # 1 = 通用 TCP sysctl（99-skyline-tcp.conf）
   : "${RITHMIC_PIN:=0}"             # 1 = Rithmic/ATAS 钉死 direct + 电脑优化版订阅；需重启 xray+sb-reality
   : "${GOOGLE_VIA_WARP:=0}"         # 1 = Google 全家域名(config/google-domains.txt)也走 WARP（TCP，fail-closed）+ UDP 丢弃
   : "${AUTO_UPDATES:=1}"
@@ -448,7 +469,7 @@ resolve_params() { # 在 load_state 之后调用
   : "${SPEEDTEST_SERVICE:=tracewing}" # 测速端 systemd 服务名（--open 只 start 不 enable；--close disable --now）
   : "${CLIENT_AUTO_GROUP:=1}"       # 1 = OpenClash yaml 多出 fallback 自动切换组（HOP → HY2 → REALITY），放在 PROXY 首位
   : "${CLIENT_HEALTH_URL:=https://cp.cloudflare.com/generate_204}"  # 自动切换组健康检查 URL（别用 Google：GOOGLE_VIA_WARP=1 时测的是 WARP 而不是节点）
-  : "${CLASH_REALITY_NAME:=}"       # REALITY 基名（yaml/json/链接共用；空 = VLESS-REALITY，禁止无故 EDGE）；PQ = <此名>-PQ / classic 下 -PQ-TEST
+  : "${CLASH_REALITY_NAME:=}"       # REALITY 基名（yaml/json/链接共用；空 = VLESS-REALITY，禁止无故 SKYLINE）；PQ = <此名>-PQ / classic 下 -PQ-TEST
   : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO=HOP→HY2→REALITY）| plain（yaml 无前缀、AUTO 含全部、PQ 名 -PQ；REALITY 基名仍与 json/链接共用 CLASH_REALITY_NAME）
   : "${REALITY_PQ_TEST:=0}"         # 1 = OpenClash yaml 另加一个 REALITY 测试节点（X25519MLKEM768 混合密钥交换），原节点不变
   : "${REALITY_CLIENT_PQ:=0}"       # 1 = OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（ClientHello 与真 Chrome 一致）；json/链接不变
@@ -457,7 +478,7 @@ resolve_params() { # 在 load_state 之后调用
   : "${CERT_RENEW_AT:=04:07}"       # 证书续期 cron 时刻（北京时间 HH:MM，每天一次；续期到期时会短暂停 REALITY，放在凌晨低峰）
   : "${MONITOR_GEOIP:=1}"           # 回程监测 nexttrace 是否查 GeoIP（1 = 走 nexttrace 在线 API；0 = -d disable-geoip，不把跳点/目标发给第三方）
   : "${MONITOR_RANDOM_DELAY:=0}"    # 回程监测 timer RandomizedDelaySec（秒）；0 = 准点（推荐 1800，避免固定时刻的可识别行为）
-  : "${SWAP_MB:=0}"                 # >0 = 建 /swapfile-edge（MB）+ vm.swappiness=10 防 OOM；0 = 不动
+  : "${SWAP_MB:=0}"                 # >0 = 建 /swapfile-skyline（MB）+ vm.swappiness=10 防 OOM；0 = 不动
   : "${JOURNAL_MAX:=}"              # 非空(如 50M) = journald SystemMaxUse/RuntimeMaxUse 上限；空 = 不动
   : "${LEAN_SERVICES:=0}"           # 1 = 停用 VPS 用不到的 multipathd/apport（省内存；无多路径设备时才停）
   if [ -z "${SERVER_IP:-}" ]; then SERVER_IP=$(detect_server_ip) || die "无法自动探测公网 IP，请用 --server-ip 指定"; fi
@@ -477,7 +498,7 @@ resolve_params() { # 在 load_state 之后调用
       [ -n "$pp" ] && [ "$pp" -ge "$hlo" ] && [ "$pp" -le "$hhi" ] && die "HOP_RANGE $HOP_RANGE 覆盖了已用端口 $pp"
     done
     # 不得与内核临时端口范围重叠，否则本机出站连接会被劫持
-    if [ -r /proc/sys/net/ipv4/ip_local_port_range ] && [ "${EDGE_DRY:-0}" != 1 ]; then
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ] && [ "${SKYLINE_DRY:-0}" != 1 ]; then
       read -r elo ehi < /proc/sys/net/ipv4/ip_local_port_range
       [ "$hlo" -le "$ehi" ] && [ "$hhi" -ge "$elo" ] && die "HOP_RANGE $HOP_RANGE 与临时端口范围 $elo-$ehi 重叠"
     fi
@@ -525,7 +546,7 @@ resolve_params() { # 在 load_state 之后调用
     [ "$REALITY_PORT" != 22 ] && [ "$REALITY_PORT" != "${SSH_PORT:-}" ] || die "REALITY_PORT 不能是 22 或 SSH 端口"
     [ "$REALITY_PORT" != "${WARP_SOCKS_PORT:-40000}" ] || die "REALITY_PORT 不能等于 WARP 本地 SOCKS 端口"
     for xp in $(echo "${EXTRA_TCP_PORTS:-}" | tr ',' ' '); do [ "$xp" != "$REALITY_PORT" ] || die "REALITY_PORT 与 EXTRA_TCP_PORTS 的 $xp 重复"; done
-    if [ "$WITH_SUB" = 1 ] && [ "$REALITY_PORT" = 443 ]; then die "REALITY(TCP 443) 与订阅端点 edge-sub(TCP 443) 冲突：二者只能选一个，或用 --reality-port 把 REALITY 换到别的端口"; fi
+    if [ "$WITH_SUB" = 1 ] && [ "$REALITY_PORT" = 443 ]; then die "REALITY(TCP 443) 与订阅端点 skyline-sub(TCP 443) 冲突：二者只能选一个，或用 --reality-port 把 REALITY 换到别的端口"; fi
   fi
   [[ "$REALITY_DEST" =~ ^[A-Za-z0-9.-]+$ ]] || die "REALITY_DEST 必须是域名(不含端口)"
   [[ "$CERT_ALERT_DAYS" =~ ^[0-9]+$ ]] || die "CERT_ALERT_DAYS 非法"
@@ -548,7 +569,7 @@ resolve_params() { # 在 load_state 之后调用
       [ -n "$xp" ] && [ "$xp" = "$SALAMANDER_PORT" ] && die "SALAMANDER_PORT $SALAMANDER_PORT 与已用端口冲突"
     done
     if [ -n "$HOP_RANGE" ] && [ "$SALAMANDER_PORT" -ge "${HOP_RANGE%-*}" ] && [ "$SALAMANDER_PORT" -le "${HOP_RANGE#*-}" ]; then die "SALAMANDER_PORT 落在端口跳跃段 $HOP_RANGE 内"; fi
-    if [ -r /proc/sys/net/ipv4/ip_local_port_range ] && [ "${EDGE_DRY:-0}" != 1 ]; then
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ] && [ "${SKYLINE_DRY:-0}" != 1 ]; then
       read -r elo ehi < /proc/sys/net/ipv4/ip_local_port_range
       [ "$SALAMANDER_PORT" -ge "$elo" ] && [ "$SALAMANDER_PORT" -le "$ehi" ] && die "SALAMANDER_PORT 落在临时端口范围 $elo-$ehi 内"
     fi
@@ -563,22 +584,22 @@ resolve_params() { # 在 load_state 之后调用
   if [ -n "${STATIC_SOCKS_HOST:-}" ]; then is_valid_port "${STATIC_SOCKS_PORT:-x}" || die "STATIC_SOCKS_PORT 缺失/非法"; fi
 }
 
-# ---------- 可选 TCP sysctl（TCP_TUNE）安装 / 移除（启用前的值存到 $EDGE_DIR/tcp-tune.orig，关闭时恢复） ----------
+# ---------- 可选 TCP sysctl（TCP_TUNE）安装 / 移除（启用前的值存到 $SKYLINE_DIR/tcp-tune.orig，关闭时恢复） ----------
 TCP_TUNE_KEYS="net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes net.ipv4.tcp_notsent_lowat net.ipv4.tcp_rmem net.ipv4.tcp_wmem"
-tcp_tune_install() { # $1 = 渲染好的 99-edge-tcp.conf
-  local k orig="$EDGE_DIR/tcp-tune.orig"
-  # 只在“尚未调优”时记录原值（旧版把这些行放在 99-edge-net.conf，运行值已是调优值时不记录，关闭时回落到内核默认值）
-  if [ ! -e /etc/sysctl.d/99-edge-tcp.conf ] && [ ! -e "$orig" ] && [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" != 0 ]; then
-    mkdir -p "$EDGE_DIR"; for k in $TCP_TUNE_KEYS; do printf '%s=%s\n' "$k" "$(sysctl -n "$k" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/ $//')"; done > "$orig"; chmod 600 "$orig"
+tcp_tune_install() { # $1 = 渲染好的 99-skyline-tcp.conf
+  local k orig="$SKYLINE_DIR/tcp-tune.orig"
+  # 只在“尚未调优”时记录原值（旧版把这些行放在 99-skyline-net.conf，运行值已是调优值时不记录，关闭时回落到内核默认值）
+  if [ ! -e /etc/sysctl.d/99-skyline-tcp.conf ] && [ ! -e "$orig" ] && [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" != 0 ]; then
+    mkdir -p "$SKYLINE_DIR"; for k in $TCP_TUNE_KEYS; do printf '%s=%s\n' "$k" "$(sysctl -n "$k" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/ $//')"; done > "$orig"; chmod 600 "$orig"
   fi
-  install -m 644 "$1" /etc/sysctl.d/99-edge-tcp.conf
-  sysctl -p /etc/sysctl.d/99-edge-tcp.conf >/dev/null 2>&1 || warn "  部分 TCP sysctl 未能立即生效（容器内常见）"
+  install -m 644 "$1" /etc/sysctl.d/99-skyline-tcp.conf
+  sysctl -p /etc/sysctl.d/99-skyline-tcp.conf >/dev/null 2>&1 || warn "  部分 TCP sysctl 未能立即生效（容器内常见）"
 }
-tcp_tune_remove() { # 删除 99-edge-tcp.conf 并恢复启用前的值（没有记录时用内核默认值）
-  local k v orig="$EDGE_DIR/tcp-tune.orig"
-  [ -e /etc/sysctl.d/99-edge-tcp.conf ] || [ -e "$orig" ] || [ "${1:-}" = force ] \
+tcp_tune_remove() { # 删除 99-skyline-tcp.conf 并恢复启用前的值（没有记录时用内核默认值）
+  local k v orig="$SKYLINE_DIR/tcp-tune.orig"
+  [ -e /etc/sysctl.d/99-skyline-tcp.conf ] || [ -e "$orig" ] || [ "${1:-}" = force ] \
     || [ "$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null)" = 0 ] || return 0   # 最后一项：旧版残留的运行值
-  rm -f /etc/sysctl.d/99-edge-tcp.conf
+  rm -f /etc/sysctl.d/99-skyline-tcp.conf
   declare -A def=([net.ipv4.tcp_slow_start_after_idle]=1 [net.ipv4.tcp_mtu_probing]=0 [net.ipv4.tcp_keepalive_time]=7200
     [net.ipv4.tcp_keepalive_intvl]=75 [net.ipv4.tcp_keepalive_probes]=9 [net.ipv4.tcp_notsent_lowat]=4294967295
     [net.ipv4.tcp_rmem]="4096 131072 6291456" [net.ipv4.tcp_wmem]="4096 16384 4194304")
@@ -587,7 +608,7 @@ tcp_tune_remove() { # 删除 99-edge-tcp.conf 并恢复启用前的值（没有�
     sysctl -w "$k=$v" >/dev/null 2>&1 || warn "  无法恢复 $k"
   done
   rm -f "$orig"
-  # 其它 sysctl.d 文件里若有同名键（例如旧版 99-edge-net.conf），以文件为准重新加载
+  # 其它 sysctl.d 文件里若有同名键（例如旧版 99-skyline-net.conf），以文件为准重新加载
   sysctl --system >/dev/null 2>&1 || true
 }
 
@@ -606,18 +627,18 @@ fq_qdisc_summary() {
        END{ flush() }' \
   | sed -E 's/ (quantum|initial_quantum|refill_delay|timer_slack|horizon|low_rate_threshold|ce_threshold)[^ ]* [^ ]*//g'
 }
-# 安装/移除 edge-fq-tune（oneshot，开机 network-online 之后跑一次；ExecStop 恢复内核默认 100）
+# 安装/移除 skyline-fq-tune（oneshot，开机 network-online 之后跑一次；ExecStop 恢复内核默认 100）
 fq_tune_install() { # $1 = 渲染树根
-  install -m 700 "$1/usr/local/sbin/edge-fq-tune.sh" /usr/local/sbin/edge-fq-tune.sh
-  install -m 644 "$1/etc/systemd/system/edge-fq-tune.service" /etc/systemd/system/edge-fq-tune.service
+  install -m 700 "$1/usr/local/sbin/skyline-fq-tune.sh" /usr/local/sbin/skyline-fq-tune.sh
+  install -m 644 "$1/etc/systemd/system/skyline-fq-tune.service" /etc/systemd/system/skyline-fq-tune.service
   systemctl daemon-reload
-  systemctl enable edge-fq-tune.service >/dev/null 2>&1
-  systemctl restart edge-fq-tune.service || { warn "  edge-fq-tune 应用失败（容器/虚拟网卡无 fq 时常见）"; return 1; }
+  systemctl enable skyline-fq-tune.service >/dev/null 2>&1
+  systemctl restart skyline-fq-tune.service || { warn "  skyline-fq-tune 应用失败（容器/虚拟网卡无 fq 时常见）"; return 1; }
 }
 fq_tune_remove() {
-  if [ -e /etc/systemd/system/edge-fq-tune.service ]; then
-    systemctl disable --now edge-fq-tune.service >/dev/null 2>&1 || true   # ExecStop = reset → flow_limit 100
-    rm -f /etc/systemd/system/edge-fq-tune.service /usr/local/sbin/edge-fq-tune.sh
+  if [ -e /etc/systemd/system/skyline-fq-tune.service ]; then
+    systemctl disable --now skyline-fq-tune.service >/dev/null 2>&1 || true   # ExecStop = reset → flow_limit 100
+    rm -f /etc/systemd/system/skyline-fq-tune.service /usr/local/sbin/skyline-fq-tune.sh
     systemctl daemon-reload
   fi
 }
@@ -634,31 +655,31 @@ nexttrace_install() {
 }
 
 # ---------- 主机精简 / 稳定性（SWAP_MB / JOURNAL_MAX / LEAN_SERVICES / OOMScoreAdjust）----------
-# deploy-edge.sh 与 tools/apply-host-tune.sh 共用。全部幂等；变量为默认值时什么都不做（不会撤销用户自己建的 swap 等）。
-EDGE_SWAPFILE=/swapfile-edge
+# deploy-skyline.sh 与 tools/apply-host-tune.sh 共用。全部幂等；变量为默认值时什么都不做（不会撤销用户自己建的 swap 等）。
+SKYLINE_SWAPFILE=/swapfile-skyline
 swap_apply() { # $1 = 渲染树根
   if [ "${SWAP_MB:-0}" != 0 ]; then
-    local cur=0; [ -e "$EDGE_SWAPFILE" ] && cur=$(( $(stat -c %s "$EDGE_SWAPFILE") / 1048576 ))
+    local cur=0; [ -e "$SKYLINE_SWAPFILE" ] && cur=$(( $(stat -c %s "$SKYLINE_SWAPFILE") / 1048576 ))
     if [ "$cur" != "$SWAP_MB" ]; then
-      swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" && swapoff "$EDGE_SWAPFILE"
-      rm -f "$EDGE_SWAPFILE"
+      swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SKYLINE_SWAPFILE" && swapoff "$SKYLINE_SWAPFILE"
+      rm -f "$SKYLINE_SWAPFILE"
       local avail; avail=$(df -Pm / | awk 'NR==2{print $4}')
       [ "$avail" -gt $((SWAP_MB + 2048)) ] || { warn "  磁盘剩余 ${avail}MB 不足，未创建 swap"; return 0; }
-      fallocate -l "${SWAP_MB}M" "$EDGE_SWAPFILE" 2>/dev/null || dd if=/dev/zero of="$EDGE_SWAPFILE" bs=1M count="$SWAP_MB" status=none
-      chmod 600 "$EDGE_SWAPFILE"; mkswap "$EDGE_SWAPFILE" >/dev/null
+      fallocate -l "${SWAP_MB}M" "$SKYLINE_SWAPFILE" 2>/dev/null || dd if=/dev/zero of="$SKYLINE_SWAPFILE" bs=1M count="$SWAP_MB" status=none
+      chmod 600 "$SKYLINE_SWAPFILE"; mkswap "$SKYLINE_SWAPFILE" >/dev/null
     fi
-    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" || swapon "$EDGE_SWAPFILE" || warn "  swapon 失败（容器/特殊文件系统？）"
-    grep -qE "^${EDGE_SWAPFILE}[[:space:]]" /etc/fstab || echo "$EDGE_SWAPFILE none swap sw 0 0" >> /etc/fstab
-    install -m 644 "$1/etc/sysctl.d/99-edge-swap.conf" /etc/sysctl.d/99-edge-swap.conf
-    sysctl -p /etc/sysctl.d/99-edge-swap.conf >/dev/null 2>&1 || true
-  elif [ -e "$EDGE_SWAPFILE" ] || [ -e /etc/sysctl.d/99-edge-swap.conf ]; then   # 只撤销本工具包建的 swap
-    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EDGE_SWAPFILE" && swapoff "$EDGE_SWAPFILE"
-    sed -i "\#^${EDGE_SWAPFILE}[[:space:]]#d" /etc/fstab; rm -f "$EDGE_SWAPFILE" /etc/sysctl.d/99-edge-swap.conf
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SKYLINE_SWAPFILE" || swapon "$SKYLINE_SWAPFILE" || warn "  swapon 失败（容器/特殊文件系统？）"
+    grep -qE "^${SKYLINE_SWAPFILE}[[:space:]]" /etc/fstab || echo "$SKYLINE_SWAPFILE none swap sw 0 0" >> /etc/fstab
+    install -m 644 "$1/etc/sysctl.d/99-skyline-swap.conf" /etc/sysctl.d/99-skyline-swap.conf
+    sysctl -p /etc/sysctl.d/99-skyline-swap.conf >/dev/null 2>&1 || true
+  elif [ -e "$SKYLINE_SWAPFILE" ] || [ -e /etc/sysctl.d/99-skyline-swap.conf ]; then   # 只撤销本工具包建的 swap
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SKYLINE_SWAPFILE" && swapoff "$SKYLINE_SWAPFILE"
+    sed -i "\#^${SKYLINE_SWAPFILE}[[:space:]]#d" /etc/fstab; rm -f "$SKYLINE_SWAPFILE" /etc/sysctl.d/99-skyline-swap.conf
     sysctl -w vm.swappiness=60 >/dev/null 2>&1; sysctl --system >/dev/null 2>&1 || true
   fi
 }
 journald_apply() { # $1 = 渲染树根；内容变化时才重启 journald 并按上限清理
-  local dst=/etc/systemd/journald.conf.d/50-edge.conf
+  local dst=/etc/systemd/journald.conf.d/50-skyline.conf
   if [ -n "${JOURNAL_MAX:-}" ]; then
     mkdir -p /etc/systemd/journald.conf.d
     cmp -s "$1$dst" "$dst" && return 0
@@ -671,7 +692,7 @@ journald_apply() { # $1 = 渲染树根；内容变化时才重启 journald 并�
 }
 LEAN_UNITS="multipathd.service multipathd.socket apport.service"
 lean_apply() { # LEAN_SERVICES=1：停用 VPS 用不到的服务（有多路径设备时保留 multipathd）；=0 且曾由本工具停用 → 恢复
-  local mark="$EDGE_DIR/lean-services.disabled" u
+  local mark="$SKYLINE_DIR/lean-services.disabled" u
   if [ "${LEAN_SERVICES:-0}" = 1 ]; then
     : > "$mark.tmp"
     for u in $LEAN_UNITS; do

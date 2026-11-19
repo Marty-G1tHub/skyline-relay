@@ -1,4 +1,4 @@
-# skyline-relay 可选 TCP_TUNE=1（--tcp-tune）。关闭：tools/apply-stream-tune.sh --disable 或 deploy-edge.sh --no-tcp-tune（删文件并恢复启用前的值）
+# skyline-relay 可选 TCP_TUNE=1（--tcp-tune）。关闭：tools/apply-stream-tune.sh --disable 或 deploy-skyline.sh --no-tcp-tune（删文件并恢复启用前的值）
 # TCP 长连接稳定性（行情/WebSocket 这类长时间挂着、时忙时闲的流；改动只需 sysctl -p，不需重启任何服务）
 #   空闲后不重新慢启动（行情突发时不被压回小窗口）
 net.ipv4.tcp_slow_start_after_idle=0

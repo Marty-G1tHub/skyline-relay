@@ -3,7 +3,7 @@
 #       set-static-socks.sh --remove                 (撤销，Claude 回到走 WARP)
 # 作用: 添加 static-socks 出站，并让 Claude/Anthropic 域名(tcp+udp) 固定走它（config/static-socks-domains.txt）。
 #       fail-closed: 只有这一条规则，没有 fallback，上游挂了连接直接失败，不会回落 direct/WARP。
-# 写入 /root/edge/state.env + secrets，所以之后重跑 deploy-edge.sh 结果一致。校验/启动失败自动回滚。
+# 写入 /root/skyline/state.env + secrets，所以之后重跑 deploy-skyline.sh 结果一致。校验/启动失败自动回滚。
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 # shellcheck source=lib/common.sh
@@ -11,6 +11,7 @@ cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 [ "$(id -u)" -eq 0 ] || die "需要 root"
 CFG=/usr/local/etc/xray/config.json
 load_state
+require_managed_install
 if [ "${1:-}" = "--remove" ]; then
   STATIC_SOCKS_HOST=""; STATIC_SOCKS_PORT=""; STATIC_SOCKS_USER=""; STATIC_SOCKS_PASS=""
 else

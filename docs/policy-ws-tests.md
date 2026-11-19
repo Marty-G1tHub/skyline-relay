@@ -1,42 +1,28 @@
-# Policy / WS change verification
+# 策略、命名与WS验收说明
 
-Local verification on 2026-11-19 (Asia/Shanghai). No production server, SSH session,
-public test tunnel, account registration, domain purchase or host service installation
-was used in this code task.
+本次为自有工作区内的代码验收，没有SSH、没有部署VPS、没有创建公网隧道，也没有注册账号或购买域名。
 
-- `scripts/test-local.sh`: PASS=326, FAIL=0, SKIP=0. Existing primary-stack render,
-  syntax, client, Google/WARP, optional-feature and secret-scanner regressions.
-- `scripts/test-ws.sh`: passed. Real installer dry-run confirms new defaults
-  (HY2 primary, temporary WS selected, REALITY off); old state keeps REALITY and
-  disabled hop/fallback settings. Standalone WS config check and route parity;
-  client JSON/YAML checks; mocked systemd InvocationID change rejects stale
-  subscriptions; domain/temporary modes; render-only causes no primary state writes.
-- `python3 scripts/test-ws-auth.py`: passed. Actual local TLS terminator, WS backend
-  and sing-box client; correct UUID succeeds, wrong UUID fails, wrong TLS hostname
-  fails. A fixture-only allow rule permits exactly the dummy local HTTP target;
-  production private-address protections are not relaxed.
-- Xray 26.10.21 and sing-box 1.14.4 binaries verified against repository SHA256 pins;
-  Mihomo v1.19.33 used for client validation. Cloudflared 2026.11.1 official asset
-  checksum and CLI flags verified, without creating a tunnel.
-- No systemd-container integration run: current execution is non-root and lacks
-  debootstrap/systemd-nspawn. Do not interpret the local PASS count as a fresh-VPS
-  installation acceptance result.
-- No real CDN/domain data plane, real Quick Tunnel, production AI/WARP egress,
-  fail-closed fault injection, old live HY2 regression, or mobile-network test here.
-  Those require separate deployment authorization and acceptance.
+## 自动测试
 
-## Deliberate limits
+- `scripts/test-local.sh`：主栈语法、渲染矩阵、客户端校验、Google/WARP、可选功能与秘密扫描回归。历史基线只在临时副本中归一化命名后比较功能，不改写Git历史，也不用于在线迁移。
+- `scripts/test-ws.sh`：WS配置、主栈路由与出站一致性、正式及临时模式、证书严格校验、旧REALITY开关保持、过期/停止服务实例过滤、缺域名与非法模式拒绝。
+- `python3 scripts/test-ws-auth.py`：真实回环TLS终止、WS后端、VLESS与sing-box客户端。正确UUID成功，错误UUID和错误TLS主机名失败。只在测试配置中放行精确的本机假站点端口，生产私网防护不放宽。
+- `scripts/test-namespace.sh`：当前源码及文件去词、v2状态安全闸、未知旧安装拒绝且文件不变。
+- `scripts/test-rootless.sh`：在独立用户、挂载、PID及网络命名空间中再次执行回环认证；源码只读，临时文件系统与本机回环隔离。
+- 工作树、完整Git历史和待推送范围秘密扫描必须通过；保留提交及推送钩子。
 
-The root README/AGENTS and new public entry points use project-independent wording.
-Installed internal paths, service/table identifiers and legacy entry points remain
-compatible; a repository-wide runtime rename is NOT completed by this PR. Historical
-source/provenance references remain in maintenance/config material rather than being
-silently erased. No license, NOTICE, copyright or attribution statement was removed.
-A broad cleanup/migration needs a separately reviewed compatibility and provenance
-plan, not blind replacement.
+Xray 26.10.21与sing-box 1.14.4按仓库固定SHA256校验；Mihomo v1.19.33用于客户端解析。cloudflared 2026.11.1官方文件校验及命令参数已检查，但没有在本轮创建公网入口。
 
-The main installer dry-run renders the existing primary-stack phase; inspect the new
-independent WS phase separately with `tools/ws-backup.sh --mode quick --render-dir
-./out/ws`. Domain mode does not provision a domain, certificate, CDN account or named
-tunnel. Neither mode enables boot startup or automatic restart. A cached ready flag
-is not a stability guarantee: generation also checks the active service invocation.
+## 不冒充已完成的项目
+
+当前无真实CDN/正式域名/Quick Tunnel公网验收、主机AI出口、WARP故障注入、生产HY2回归或手机网络测试。WS工具只有实际公网正负认证及再次正确认证通过，才会写入就绪状态；本地测试不会伪造生产就绪。
+
+本轮用户命名空间可用，已实际执行源码只读、网络与临时目录隔离的认证测试；独立cgroup2挂载实际被权限拒绝，因此没有执行完整systemd容器部署。不能用隔离回环测试冒充整机部署成功。具体测试结果以本轮实际日志为准。
+
+## 运行边界
+
+正式域名模式要求预先配置获授权的HTTPS入口，不代办域名、证书或云账号。Quick Tunnel仅测试/开发用途，无可用性保证，重建地址会变化。两个模式均不默认开机启动或自动重启。
+
+WS创建时继承当前主栈路由，后续主栈变更不会自动重启或同步WS；需要独立评审。主安装器只读渲染覆盖主栈，WS另用其`--render-dir`检查。
+
+现行源码已统一命名，旧安装则通过[迁移安全边界](migration-v2.md)明确拒绝盲目覆盖。没有删除许可、NOTICE或作者版权声明；非许可性的外部项目交叉引用改为公开登记资料说明，原始来源记录仍在Git历史。

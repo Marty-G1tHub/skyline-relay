@@ -11,12 +11,12 @@ SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && sudo -n true 2>/d
 
 echo "== shellcheck"
 if command -v shellcheck >/dev/null; then
-  if shellcheck -x -S warning deploy-edge.sh gen-clients.sh verify-edge.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
+  if shellcheck -x -S warning deploy-skyline.sh gen-clients.sh verify-skyline.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
   # 渲染出来的服务器端脚本也检查
-  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh edge-cert-check.sh edge-fq-tune.sh edge-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
+  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh skyline-cert-check.sh skyline-fq-tune.sh skyline-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
 else skip "shellcheck 未安装"; fi
 
-echo "== 渲染矩阵 (deploy-edge.sh --dry-run: 含 xray -test 与 nft -c)"
+echo "== 渲染矩阵 (deploy-skyline.sh --dry-run: 含 xray -test 与 nft -c)"
 i=0
 while IFS='|' read -r name args; do
   i=$((i+1))
@@ -25,10 +25,10 @@ while IFS='|' read -r name args; do
   case " $args " in *" --hop-range "*) ;; *) args="$args --no-hop";; esac
   case " $args " in *" --fallback-port "*) ;; *) args="$args --no-fallback";; esac
   # shellcheck disable=SC2086
-  if ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --render-dir "$T/r$i" $args >"$T/o$i" 2>&1; then ok "dry-run: $name"; else bad "dry-run: $name"; tail -8 "$T/o$i"; fi
+  if ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --render-dir "$T/r$i" $args >"$T/o$i" 2>&1; then ok "dry-run: $name"; else bad "dry-run: $name"; tail -8 "$T/o$i"; fi
 done <<'M'
 默认|--ssh-port 40022
-指定域名+HY2端口|--ssh-port 40022 --domain edge.example.com --hy2-port 8443
+指定域名+HY2端口|--ssh-port 40022 --domain skyline.example.com --hy2-port 8443
 备用端口|--ssh-port 40022 --fallback-port 24443
 静态SOCKS|--ssh-port 40022 --static-socks 198.51.100.7:1080:user:pass
 订阅端点|--ssh-port 40022 --with-subscription
@@ -45,7 +45,7 @@ if command -v nft >/dev/null && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; the
 else skip "nft -c（需要 root/sudo 与 nft）"; fi
 grep -q 'dport 22 ' "$T/r1/etc/nftables.conf" && ok "默认(过渡): nftables 同时放行 22" || bad "过渡态应放行 22"
 grep -q 'dport 22 ' "$T/r6/etc/nftables.conf" && bad "--close-ssh22: 不应放行 22" || ok "--close-ssh22: nftables 不含 22"
-grep -q '^Port 22$' "$T/r6/etc/ssh/sshd_config.d/10-edge-port.conf" && bad "--close-ssh22: sshd drop-in 仍含 Port 22" || ok "--close-ssh22: sshd drop-in 不含 Port 22"
+grep -q '^Port 22$' "$T/r6/etc/ssh/sshd_config.d/10-skyline-port.conf" && bad "--close-ssh22: sshd drop-in 仍含 Port 22" || ok "--close-ssh22: sshd drop-in 不含 Port 22"
 jq -e '[.inbounds[].tag]==["hy2-xr","hy2-xr-tmp"]' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 两个入站 tag 都进了所有路由规则" && \
   jq -e '[.routing.rules[].inboundTag]|all(.==["hy2-xr","hy2-xr-tmp"])' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 路由规则 inboundTag 完整" || bad "备用端口渲染"
 jq -e '.routing.rules|map(select(.outboundTag=="static-socks"))|length==1' "$T/r4/usr/local/etc/xray/config.json" >/dev/null && ok "静态SOCKS: 规则 + 出站齐全, 无 fallback" || bad "静态SOCKS 渲染"
@@ -59,7 +59,7 @@ jq -e '.log.access=="none"' "$(X 1)" >/dev/null && ok "默认: 访问日志关�
 jq -e '.log.access=="/var/log/xray/access.log"' "$(X 12)" >/dev/null && ok "--access-log on 生效" || bad "--access-log on"
 grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/r8/etc/nftables.conf" && ok "跳跃: nft redirect 25000-29999→443" || bad "跳跃 nft 规则缺失"
 grep -q 'redirect' "$T/r1/etc/nftables.conf" && bad "默认不应有 redirect" || ok "默认: 无端口跳跃规则"
-grep -q 'delete table inet edge_nat' "$T/r1/etc/nftables.conf" && ok "nft 每次先 delete edge_nat（幂等/可关闭跳跃）" || bad "缺少 delete table inet edge_nat"
+grep -q 'delete table inet skyline_nat' "$T/r1/etc/nftables.conf" && ok "nft 每次先 delete skyline_nat（幂等/可关闭跳跃）" || bad "缺少 delete table inet skyline_nat"
 # REALITY 由 sing-box 提供（Xray 26.10.21 的 REALITY 服务端会拒绝 sing-box 1.14.4 客户端；不要改回 xray@reality）
 SB9="$T/r9/etc/sing-box-reality/config.json"; SB10="$T/r10/etc/sing-box-reality/config.json"
 [ -f "$SB9" ] && ok "REALITY: sing-box config.json 已渲染" || bad "REALITY: 缺 sing-box config.json"
@@ -72,27 +72,27 @@ diff <(jq -r '.route.rules[]|select(.outbound=="warp-official")|.domain_suffix[]
 jq -e '[.route.rules[]|select(.action=="reject" and .network=="udp")]|length==1' "$SB9" >/dev/null && ok "REALITY: AI 域名 UDP reject" || bad "REALITY UDP reject"
 jq -e '([.route.rules[]|select(.outbound=="static-socks")]|length==1) and (([.outbounds[].tag]|index("static-socks"))!=null)' "$SB10" >/dev/null && ok "REALITY: 继承 static-socks 规则与出站" || bad "REALITY static-socks"
 if command -v sing-box >/dev/null; then for n in 9 10; do sing-box check -c "$T/r$n/etc/sing-box-reality/config.json" >"$T/sbc$n" 2>&1 && ok "sing-box check: REALITY 矩阵 $n" || { bad "sing-box check: REALITY 矩阵 $n"; head -5 "$T/sbc$n"; }; done; else skip "sing-box 未安装"; fi
-grep -q 'xray@reality' templates/renew-cert.sh.tpl && grep -q 'for u in sb-reality xray@reality edge-sub' templates/renew-cert.sh.tpl && ok "renew-cert 模板重启 sb-reality" || bad "renew-cert 模板未包含 sb-reality"
+! grep -q 'xray@reality' templates/renew-cert.sh.tpl && grep -q 'for u in sb-reality skyline-sub' templates/renew-cert.sh.tpl && ok "renew-cert 模板重启 sb-reality" || bad "renew-cert 模板未包含 sb-reality"
 grep -q '^ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box-reality/config.json$' "$T/r9/etc/systemd/system/sb-reality.service" && grep -q '^User=xray$' "$T/r9/etc/systemd/system/sb-reality.service" && ok "sb-reality.service: ExecStart/User 正确" || bad "sb-reality.service 内容"
 grep -q '^SINGBOX_TGZ_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^SINGBOX_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && ok "versions.env: sing-box 版本+sha256 已钉死" || bad "versions.env 缺 sing-box 钉死"
 jq -e '[.inbounds[].port]|index(443)!=null and (map(select(.==443))|length==1)' "$(X 10)" >/dev/null && ok "HY2 配置不含 TCP 443 REALITY 入站" || bad "HY2 配置含 REALITY"
 jq -e '[.inbounds[].port]|sort==[443,24443]' "$(X 10)" >/dev/null && ok "组合: HY2 主入站+备用入站不变" || bad "组合 HY2 入站变化"
-[ -f "$T/r7/etc/systemd/system/edge-sub.service" ] && [ ! -f "$T/r7/etc/sing-box-reality/config.json" ] && ok "订阅端点与 REALITY 不同时渲染" || bad "订阅/REALITY 互斥渲染"
+[ -f "$T/r7/etc/systemd/system/skyline-sub.service" ] && [ ! -f "$T/r7/etc/sing-box-reality/config.json" ] && ok "订阅端点与 REALITY 不同时渲染" || bad "订阅/REALITY 互斥渲染"
 # REALITY+订阅必须被拒绝
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --with-subscription --render-dir "$T/x" >/dev/null 2>&1 && bad "REALITY+订阅应被拒绝" || ok "REALITY 与订阅端点互斥(拒绝)"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --with-subscription --render-dir "$T/x" >/dev/null 2>&1 && bad "REALITY+订阅应被拒绝" || ok "REALITY 与订阅端点互斥(拒绝)"
 # 跳跃段与已用端口冲突必须被拒绝
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --hop-range 20000-30000 --fallback-port 24443 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 24443 应被拒绝" || ok "跳跃段覆盖已用端口被拒绝"
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 27000 --hop-range 25000-29999 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 SSH 端口应被拒绝" || ok "跳跃段覆盖 SSH 端口被拒绝"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --hop-range 20000-30000 --fallback-port 24443 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 24443 应被拒绝" || ok "跳跃段覆盖已用端口被拒绝"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 27000 --hop-range 25000-29999 --render-dir "$T/x" >/dev/null 2>&1 && bad "跳跃段覆盖 SSH 端口应被拒绝" || ok "跳跃段覆盖 SSH 端口被拒绝"
 # AI IP 兜底
 printf '198.51.100.1/32\n2001:db8::1/128\n' > "$T/aiips.txt"
-AI_IPS_FILE="$T/aiips.txt" ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --ai-ip-rules --render-dir "$T/ai" >/dev/null 2>&1
+AI_IPS_FILE="$T/aiips.txt" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --ai-ip-rules --render-dir "$T/ai" >/dev/null 2>&1
 jq -e '[.routing.rules[]|select(has("ip") and .outboundTag!="block" or (has("ip") and .network=="udp"))]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: UDP→block + TCP→warp 规则生成" || bad "AI IP 规则"
 jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: 域名规则仍在、顺序在后" || bad "AI IP 规则结构"
 # sshd 加固 / sysctl / 自动更新
-grep -q '^AllowTcpForwarding no' "$T/r1/etc/ssh/sshd_config.d/20-edge-hardening.conf" && grep -q '^MaxAuthTries 3' "$T/r1/etc/ssh/sshd_config.d/20-edge-hardening.conf" && ok "sshd 加固 drop-in" || bad "sshd 加固 drop-in"
+grep -q '^AllowTcpForwarding no' "$T/r1/etc/ssh/sshd_config.d/20-skyline-hardening.conf" && grep -q '^MaxAuthTries 3' "$T/r1/etc/ssh/sshd_config.d/20-skyline-hardening.conf" && ok "sshd 加固 drop-in" || bad "sshd 加固 drop-in"
 # --key-only：渲染、默认不渲染、安全闸、持久化
 [ ! -e "$T/r1/etc/ssh/sshd_config.d/05-key-only.conf" ] && ok "默认不渲染 05-key-only.conf（不动密码登录）" || bad "默认不应渲染 05-key-only.conf"
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --key-only --render-dir "$T/ko" >/dev/null 2>&1
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --key-only --render-dir "$T/ko" >/dev/null 2>&1
 KO="$T/ko/etc/ssh/sshd_config.d/05-key-only.conf"
 [ -f "$KO" ] && grep -qx 'PasswordAuthentication no' "$KO" && grep -qx 'KbdInteractiveAuthentication no' "$KO" && grep -qx 'PermitRootLogin prohibit-password' "$KO" && ok "--key-only 渲染 05-key-only.conf" || bad "--key-only 渲染"
 grep -qE 'key-only|KEY_ONLY' lib/common.sh && grep -qE '^STATE_VARS=.* KEY_ONLY( |")' lib/common.sh && ok "KEY_ONLY 在 STATE_VARS（state.env 持久化）" || bad "KEY_ONLY 未持久化"
@@ -103,27 +103,27 @@ grep -qE 'key-only|KEY_ONLY' lib/common.sh && grep -qE '^STATE_VARS=.* KEY_ONLY(
   ssh-keygen -q -t ed25519 -N '' -f "$T/gk" && cp "$T/gk.pub" "$AUTH_KEYS"; keyonly_guard || exit 4
   AUTH_KEYS="$T/nonexistent"; keyonly_guard && exit 5
   exit 0 ) && ok "--key-only 安全闸: 空/注释/无效/缺失 authorized_keys 拒绝，有效公钥放行" || bad "--key-only 安全闸 (exit $?)"
-grep -q 'systemd-run' deploy-edge.sh && grep -q 'KEYONLY_UNIT.timer' deploy-edge.sh && grep -q 'keyonly_fail' deploy-edge.sh && ok "--key-only: 自动回滚定时器 + 失败回滚路径存在" || bad "--key-only 回滚路径缺失"
+grep -q 'systemd-run' deploy-skyline.sh && grep -q 'KEYONLY_UNIT.timer' deploy-skyline.sh && grep -q 'keyonly_fail' deploy-skyline.sh && ok "--key-only: 自动回滚定时器 + 失败回滚路径存在" || bad "--key-only 回滚路径缺失"
 # rotate-secrets：密钥再生逻辑（每次不同、长度合法）与脚本结构
 ( . lib/common.sh
   unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID; reality_keygen; a="$REALITY_UUID$REALITY_PRIVATE_KEY$REALITY_SHORT_ID"
   unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID; reality_keygen; b="$REALITY_UUID$REALITY_PRIVATE_KEY$REALITY_SHORT_ID"
   [ "$a" != "$b" ] && [ ${#REALITY_PRIVATE_KEY} -eq 43 ] && [ ${#REALITY_PUBLIC_KEY} -eq 43 ] && [ ${#REALITY_SHORT_ID} -eq 16 ] ) && ok "rotate-secrets: 新 UUID/x25519/shortId 每次不同且格式合法" || bad "rotate-secrets 密钥再生"
 grep -q 'unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID' tools/rotate-secrets.sh && grep -q 'restore_from "\$BK"' tools/rotate-secrets.sh && grep -q -- '--rollback' tools/rotate-secrets.sh && ok "rotate-secrets: 备份+失败回滚+--rollback 存在" || bad "rotate-secrets 结构"
-grep -q 'rmem_max=16777216' "$T/r1/etc/sysctl.d/99-edge-net.conf" && ok "sysctl UDP 缓冲文件" || bad "sysctl 文件"
-grep -q 'cloudflare-warp' "$T/r1/etc/apt/apt.conf.d/52edge-unattended" && grep -q 'Automatic-Reboot "false"' "$T/r1/etc/apt/apt.conf.d/52edge-unattended" && ok "unattended-upgrades: 仅安全+不重启+排除 warp" || bad "unattended-upgrades 配置"
+grep -q 'rmem_max=16777216' "$T/r1/etc/sysctl.d/99-skyline-net.conf" && ok "sysctl UDP 缓冲文件" || bad "sysctl 文件"
+grep -q 'cloudflare-warp' "$T/r1/etc/apt/apt.conf.d/52skyline-unattended" && grep -q 'Automatic-Reboot "false"' "$T/r1/etc/apt/apt.conf.d/52skyline-unattended" && ok "unattended-upgrades: 仅安全+不重启+排除 warp" || bad "unattended-upgrades 配置"
 # 额外放行端口 (--extra-tcp-ports / --extra-udp-ports)：渲染、持久化变量、非法值拒绝
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --extra-tcp-ports 9527,8080 --extra-udp-ports 9527 --render-dir "$T/xp" >/dev/null 2>&1
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --extra-tcp-ports 9527,8080 --extra-udp-ports 9527 --render-dir "$T/xp" >/dev/null 2>&1
 XN="$T/xp/etc/nftables.conf"
 grep -q 'tcp dport 9527 ct state new accept' "$XN" && grep -q 'tcp dport 8080 ct state new accept' "$XN" && grep -q 'udp dport 9527 accept' "$XN" && ok "额外端口: nft 渲染 TCP 9527,8080 + UDP 9527" || bad "额外端口 nft 渲染"
 grep -q 'tcp dport 9527' "$T/r1/etc/nftables.conf" && bad "默认不应有额外端口规则" || ok "默认: 无额外端口规则"
 grep -qE '^STATE_VARS=.* EXTRA_TCP_PORTS EXTRA_UDP_PORTS( |")' lib/common.sh && ok "EXTRA_*_PORTS 在 STATE_VARS（重跑保持）" || bad "EXTRA_*_PORTS 未持久化"
 for bad_args in "--extra-tcp-ports abc" "--extra-udp-ports 70000" "--extra-tcp-ports 40022" "--hop-range 25000-29999 --extra-udp-ports 26000"; do
   # shellcheck disable=SC2086
-  ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "额外端口校验拒绝: $bad_args"
+  ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "额外端口校验拒绝: $bad_args"
 done
 # REALITY 换端口 (--reality-port)：sing-box 监听新端口、回源仍 443、nft 额外放行新端口且 443/tcp 保留；非法值拒绝
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --extra-tcp-ports 9527 --render-dir "$T/rp" >"$T/orp" 2>&1 && ok "dry-run: --reality-port 8443" || { bad "dry-run: --reality-port 8443"; tail -5 "$T/orp"; }
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --extra-tcp-ports 9527 --render-dir "$T/rp" >"$T/orp" 2>&1 && ok "dry-run: --reality-port 8443" || { bad "dry-run: --reality-port 8443"; tail -5 "$T/orp"; }
 jq -e '.inbounds[0].listen_port==8443 and .inbounds[0].tls.reality.handshake.server_port==443' "$T/rp/etc/sing-box-reality/config.json" >/dev/null && ok "REALITY 端口: sing-box 监听 8443，回源目标仍 :443" || bad "REALITY 端口: sing-box 配置"
 grep -q 'tcp dport 8443 ct state new accept comment "reality (REALITY_PORT)"' "$T/rp/etc/nftables.conf" && grep -q 'tcp dport 443 accept' "$T/rp/etc/nftables.conf" && ok "REALITY 端口: nft 放行 TCP 8443，443/tcp 保留(证书)" || bad "REALITY 端口: nft"
 grep -q 'REALITY_PORT' "$T/r9/etc/nftables.conf" && bad "默认 REALITY(443) 不应有额外 REALITY_PORT 规则" || ok "默认 REALITY 443: 无额外 nft 规则"
@@ -131,11 +131,11 @@ grep -qE '^STATE_VARS=.* REALITY_PORT( |")' lib/common.sh && ok "REALITY_PORT �
 if command -v nft >/dev/null && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then $SUDO nft -c -f "$T/rp/etc/nftables.conf" >/dev/null 2>&1 && ok "nft -c: --reality-port 渲染" || bad "nft -c: --reality-port 渲染"; fi
 for bad_args in "--reality-port abc" "--reality-port 40022" "--reality-port 40000" "--reality-port 9527 --extra-tcp-ports 9527" "--reality-port 443 --with-subscription"; do
   # shellcheck disable=SC2086
-  ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "REALITY 端口校验拒绝: $bad_args"
+  ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "REALITY 端口校验拒绝: $bad_args"
 done
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/edge-sub.service" ] && [ -f "$T/rps/etc/sing-box-reality/config.json" ] && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
-# ---- 一键新装默认(REALITY关闭)：./deploy-edge.sh --ssh-port N 不带任何其它开关 ----
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/full" >"$T/ofull" 2>&1 && ok "dry-run: 一键默认(全栈)" || { bad "dry-run: 一键默认(全栈)"; tail -8 "$T/ofull"; }
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/skyline-sub.service" ] && [ -f "$T/rps/etc/sing-box-reality/config.json" ] && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
+# ---- 一键新装默认(REALITY关闭)：./deploy-skyline.sh --ssh-port N 不带任何其它开关 ----
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/full" >"$T/ofull" 2>&1 && ok "dry-run: 一键默认(全栈)" || { bad "dry-run: 一键默认(全栈)"; tail -8 "$T/ofull"; }
 FX="$T/full/usr/local/etc/xray/config.json"; FS="$T/full/etc/sing-box-reality/config.json"
 jq -e '[.inbounds[].port]|sort==[443,24443]' "$FX" >/dev/null && ok "一键默认: HY2 UDP 443 + 24443" || bad "一键默认: HY2 端口"
 jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$FX" >/dev/null && ok "一键默认: masquerade=proxy" || bad "一键默认: masquerade"
@@ -143,13 +143,13 @@ grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/full/etc/nftables.c
 [ ! -f "$FS" ] && [ ! -f "$T/full/etc/systemd/system/sb-reality.service" ] && ok "新装默认不部署 REALITY" || bad "新装 REALITY 应 opt-in"
 jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==1' "$FX" >/dev/null && ok "默认 HY2 AI→WARP" || bad "默认 HY2 AI 路由"
 # 只给 --with-subscription：REALITY 自动关闭而不是报冲突
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && [ ! -f "$T/fsub/etc/sing-box-reality/config.json" ] && [ -f "$T/fsub/etc/systemd/system/edge-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && [ ! -f "$T/fsub/etc/sing-box-reality/config.json" ] && [ -f "$T/fsub/etc/systemd/system/skyline-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
 # 显式 --no-* 生效
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --render-dir "$T/fno" >/dev/null 2>&1 && [ ! -f "$T/fno/etc/sing-box-reality/config.json" ] && ! grep -q redirect "$T/fno/etc/nftables.conf" && jq -e '[.inbounds[].port]==[443]' "$T/fno/usr/local/etc/xray/config.json" >/dev/null && ok "--no-reality/--no-hop/--no-fallback 生效" || bad "--no-* 开关"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --render-dir "$T/fno" >/dev/null 2>&1 && [ ! -f "$T/fno/etc/sing-box-reality/config.json" ] && ! grep -q redirect "$T/fno/etc/nftables.conf" && jq -e '[.inbounds[].port]==[443]' "$T/fno/usr/local/etc/xray/config.json" >/dev/null && ok "--no-reality/--no-hop/--no-fallback 生效" || bad "--no-* 开关"
 # 随机 SSH 端口不落在跳跃段
 okr=1; for _ in $(seq 1 30); do p=$(HOP_RANGE=25000-29999 bash -c '. ./lib/common.sh; pick_random_ssh_port' 2>/dev/null); [ "${p:-0}" -ge 25000 ] && [ "${p:-0}" -le 29999 ] && okr=0; done; [ $okr = 1 ] && ok "随机 SSH 端口避开跳跃段" || bad "随机 SSH 端口落进跳跃段"
 # ---- --google-via-warp：Google 全家（config/google-domains.txt）在 Xray 与 sing-box 都 UDP 丢弃 + TCP→WARP；默认关闭时渲染不变 ----
-./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
 GX="$T/gw/usr/local/etc/xray/config.json"; GS="$T/gw/etc/sing-box-reality/config.json"
 GL() { grep -vE '^\s*(#|$)' config/google-domains.txt | sed 's/[[:space:]]*#.*$//; s/[[:space:]]//g'; }
 [ "$(GL | sort | uniq -d | wc -l)" = 0 ] && ok "google-domains.txt 无重复" || bad "google-domains.txt 有重复"
@@ -160,12 +160,12 @@ jq -e '[.outbounds[].tag]==["direct","warp-official","block"] and ((.routing.bal
 command -v sing-box >/dev/null && { sing-box check -c "$GS" >/dev/null 2>&1 && ok "--google-via-warp: sing-box check" || bad "--google-via-warp: sing-box check"; }
 grep -qE '^STATE_VARS=.* GOOGLE_VIA_WARP( |")' lib/common.sh && ok "GOOGLE_VIA_WARP 在 STATE_VARS（重跑保持）" || bad "GOOGLE_VIA_WARP 未持久化"
 ! jq -e '[.routing.rules[]|select(has("domain"))|.domain[]]|index("domain:googleapis.com")' "$FX" >/dev/null && ! jq -e '[.route.rules[]|select(has("domain_suffix"))|.domain_suffix[]]|index("googleapis.com")' "$FS" >/dev/null && ok "默认(未开 --google-via-warp): 无 Google 规则" || bad "默认不应有 Google 规则"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/gw0" >/dev/null 2>&1
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/gw0" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
 diff -r "$T/gw0" "$T/gw1" >/dev/null && ok "--no-google-via-warp = 默认渲染（逐字节一致）" || bad "--no-google-via-warp 渲染与默认不同"
-GOOGLE_VIA_WARP=2 ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
+GOOGLE_VIA_WARP=2 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
 # ---- 三个可选调优（默认全关、互相独立）：--stream-tune 通用 keepalive / --tcp-tune 通用 TCP sysctl / --rithmic-pin Rithmic/ATAS 钉死 direct ----
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
 SX="$T/st/usr/local/etc/xray/config.json"; SBX="$T/st/etc/sing-box-reality/config.json"
 jq -e '.policy.levels["0"].connIdle==1800 and ([.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt]==[{"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}]) and ([.outbounds[].tag]==["direct","warp-official","block"])' "$SX" >/dev/null && ok "--stream-tune: Xray connIdle 1800 + direct keepalive，无新增出站" || bad "--stream-tune: Xray policy/sockopt"
 C1=$(grep -vE '^\s*(#|$)' config/direct-pin-cidrs.txt | sed 's/[[:space:]]*#.*$//' | head -1)
@@ -173,54 +173,55 @@ jq -e --arg c1 "$C1" '(.routing.rules[1].outboundTag=="direct" and (.routing.rul
 jq -e --arg c1 "$C1" '.inbounds[0].tcp_keep_alive=="60s" and .inbounds[0].tcp_keep_alive_interval=="15s" and ([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and (.route.rules[2].domain_suffix|index("theomne.com")) and .route.rules[2].outbound=="direct" and (.route.rules[3].ip_cidr|index($c1)) and .route.final=="direct"' "$SBX" >/dev/null && ok "三项全开: sing-box 入站 keepalive 60s / direct 30s + 钉死 direct（sniff/私网之后、WARP 之前）" || bad "三项全开: sing-box 规则"
 command -v sing-box >/dev/null && { sing-box check -c "$SBX" >/dev/null 2>&1 && ok "三项全开: sing-box check" || { bad "三项全开: sing-box check"; sing-box check -c "$SBX" 2>&1 | tail -3; }; }
 for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh && ok "$v 在 STATE_VARS（重跑保持）" || bad "$v 未持久化"; done
-TF="$T/st/etc/sysctl.d/99-edge-tcp.conf"
-grep -q '^net.ipv4.tcp_slow_start_after_idle=0' "$TF" && grep -q '^net.ipv4.tcp_mtu_probing=1' "$TF" && grep -q '^net.ipv4.tcp_keepalive_time=300' "$TF" && ! grep -q 'tcp_' "$T/st/etc/sysctl.d/99-edge-net.conf" && ok "--tcp-tune: TCP 调优只在独立的 99-edge-tcp.conf（99-edge-net.conf 不含）" || bad "--tcp-tune: sysctl 文件"
+TF="$T/st/etc/sysctl.d/99-skyline-tcp.conf"
+grep -q '^net.ipv4.tcp_slow_start_after_idle=0' "$TF" && grep -q '^net.ipv4.tcp_mtu_probing=1' "$TF" && grep -q '^net.ipv4.tcp_keepalive_time=300' "$TF" && ! grep -q 'tcp_' "$T/st/etc/sysctl.d/99-skyline-net.conf" && ok "--tcp-tune: TCP 调优只在独立的 99-skyline-tcp.conf（99-skyline-net.conf 不含）" || bad "--tcp-tune: sysctl 文件"
 # 单独开某一项不带出其它项
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --stream-tune --render-dir "$T/sto" >/dev/null 2>&1
-jq -e '.policy.levels["0"].connIdle==1800 and ([.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not)' "$T/sto/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/sto/etc/sysctl.d/99-edge-tcp.conf" ] && ok "只开 --stream-tune：无 Rithmic 钉死、无 TCP sysctl" || bad "--stream-tune 带出了其它项"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rithmic-pin --render-dir "$T/rpo" >/dev/null 2>&1
-jq -e '.policy==null and ([.outbounds[]|select(.tag=="direct")|has("streamSettings")]==[false]) and (.routing.rules[1].domain|index("domain:rithmic.com"))' "$T/rpo/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/rpo/etc/sysctl.d/99-edge-tcp.conf" ] && ok "只开 --rithmic-pin：只有钉死规则，无 connIdle/keepalive/sysctl" || bad "--rithmic-pin 带出了其它项"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --tcp-tune --render-dir "$T/tto" >/dev/null 2>&1
-[ "$(diff -r "$T/gw0" "$T/tto" 2>&1)" = "Only in $T/tto/etc/sysctl.d: 99-edge-tcp.conf" ] && ok "只开 --tcp-tune：与默认相比只多 99-edge-tcp.conf" || bad "--tcp-tune 改动了其它文件"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-stream-tune --no-tcp-tune --no-rithmic-pin --render-dir "$T/st0" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --stream-tune --render-dir "$T/sto" >/dev/null 2>&1
+jq -e '.policy.levels["0"].connIdle==1800 and ([.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not)' "$T/sto/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/sto/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --stream-tune：无 Rithmic 钉死、无 TCP sysctl" || bad "--stream-tune 带出了其它项"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rithmic-pin --render-dir "$T/rpo" >/dev/null 2>&1
+jq -e '.policy==null and ([.outbounds[]|select(.tag=="direct")|has("streamSettings")]==[false]) and (.routing.rules[1].domain|index("domain:rithmic.com"))' "$T/rpo/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/rpo/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --rithmic-pin：只有钉死规则，无 connIdle/keepalive/sysctl" || bad "--rithmic-pin 带出了其它项"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --tcp-tune --render-dir "$T/tto" >/dev/null 2>&1
+[ "$(diff -r "$T/gw0" "$T/tto" 2>&1)" = "Only in $T/tto/etc/sysctl.d: 99-skyline-tcp.conf" ] && ok "只开 --tcp-tune：与默认相比只多 99-skyline-tcp.conf" || bad "--tcp-tune 改动了其它文件"
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-stream-tune --no-tcp-tune --no-rithmic-pin --render-dir "$T/st0" >/dev/null 2>&1
 diff -r "$T/gw0" "$T/st0" >/dev/null && ok "--no-stream-tune --no-tcp-tune --no-rithmic-pin = 默认渲染（逐字节一致）" || bad "关闭三项的渲染与默认不同"
-for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do env "$v=2" ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "$v=2 应被拒绝" || ok "$v 非 0|1 被拒绝"; done
+for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do env "$v=2" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "$v=2 应被拒绝" || ok "$v 非 0|1 被拒绝"; done
 # 旧版 state.env（STREAM_TUNE=1，无 RITHMIC_PIN/TCP_TUNE 键）= 三项全开（已部署机器行为不变）；显式 --no-rithmic-pin 优先
 mkdir -p "$T/leg"; printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
-EDGE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --render-dir "$T/legr" >/dev/null 2>&1
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/allr" >/dev/null 2>&1
+SKYLINE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --render-dir "$T/legr" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/allr" >/dev/null 2>&1
 diff -r "$T/legr" "$T/allr" >/dev/null && ok "旧版 state.env(STREAM_TUNE=1) 迁移 = 三项全开（逐字节一致）" || bad "旧版 state 迁移渲染不同"
 printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
-EDGE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-rithmic-pin --render-dir "$T/legn" >/dev/null 2>&1
+SKYLINE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-rithmic-pin --render-dir "$T/legn" >/dev/null 2>&1
 jq -e '[.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not' "$T/legn/usr/local/etc/xray/config.json" >/dev/null && ok "旧版 state + --no-rithmic-pin：钉死被关闭" || bad "旧版 state 下 --no-rithmic-pin 无效"
 # 默认渲染与拆分前的基线版本逐字节一致（有基线提交时）
 BASE=2b385c2
 if git cat-file -e "$BASE^{commit}" 2>/dev/null && git worktree add -q --detach "$T/base" "$BASE" 2>/dev/null; then
+  python3 scripts/normalize-test-fixture.py "$T/base" || { bad "历史测试副本命名归一化"; exit 1; }
   for args in "--no-reality" "--no-reality --google-via-warp --hop-range 25000-29999"; do
     # shellcheck disable=SC2086
-    (cd "$T/base" && HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/b0" >/dev/null 2>&1); HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/n0" >/dev/null 2>&1
-    # 唯一预期差异：unit 新增 OOMScoreAdjust=-500（通用稳定性改动，对所有部署安全）
-    diff -r -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" >/dev/null && ok "默认渲染与基线 $BASE 逐字节一致（除 OOMScoreAdjust；$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" | head -5; }
+    (cd "$T/base" && HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/b0" >/dev/null 2>&1); HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/n0" >/dev/null 2>&1
+    # 历史副本已仅在临时目录归一化命名；保留的功能差异是OOMScoreAdjust，不是在线迁移
+    diff -r --exclude=renew-cert.sh -I '^Description=' -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" >/dev/null && ok "渲染与历史基线一致（命名归一化；除中文描述、OOM及单独验收的续期安全变更；$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r --exclude=renew-cert.sh -I '^Description=' -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" | head -5; }
   done
   git worktree remove --force "$T/base" >/dev/null 2>&1 || true
 else skip "基线 $BASE 不可用"; fi
 bash -n tools/apply-stream-tune.sh && ok "tools/apply-stream-tune.sh 语法" || bad "tools/apply-stream-tune.sh 语法"
 grep -q -- '--disable' tools/apply-stream-tune.sh && grep -q 'tcp_tune_remove' tools/apply-stream-tune.sh && ok "apply-stream-tune.sh 提供 --disable（含 TCP sysctl 恢复）" || bad "apply-stream-tune.sh 缺 --disable"
 # 幂等：同参数渲染两次必须字节一致（HY2 密码固定）
-for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
+for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
 diff -r "$T/idem1" "$T/idem2" >/dev/null && ok "渲染幂等（同参数两次输出一致）" || bad "渲染不幂等"
 # 模板里不应出现未替换占位符
 grep -rl '@@[A-Z_]*@@' "$T"/r*/ 2>/dev/null | grep -q . && bad "渲染结果仍含 @@占位符@@" || ok "无残留占位符"
 
 echo "== 调优/冷备/监测选项（tuning-research 2026-10：fq / BBR / 随机跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测）"
-DR() { HY2_PASSWORD=fixedfixedfixedfixed ./deploy-edge.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --hop-range 25000-29999 "$@"; }
+DR() { HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --hop-range 25000-29999 "$@"; }
 TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 xray -test salamander.json）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
 grep -q 'xray -test OK (salamander.json)' "$T/tun.o" && ok "dry-run 对 salamander.json 跑了 xray -test" || skip "xray 未安装，salamander.json 未 -test"
-for f in usr/local/sbin/edge-fq-tune.sh etc/systemd/system/edge-fq-tune.service usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service usr/local/sbin/edge-route-monitor.sh etc/systemd/system/edge-route-monitor.service etc/systemd/system/edge-route-monitor.timer; do
+for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service usr/local/sbin/skyline-route-monitor.sh etc/systemd/system/skyline-route-monitor.service etc/systemd/system/skyline-route-monitor.timer; do
   [ -f "$TA/$f" ] && ok "渲染: $f" || bad "缺少渲染: $f"
 done
-for f in edge-fq-tune.service xray-salamander.service edge-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
-grep -q '^LIMIT=1000$' "$TA/usr/local/sbin/edge-fq-tune.sh" && grep -q '^ExecStop=/usr/local/sbin/edge-fq-tune.sh reset$' "$TA/etc/systemd/system/edge-fq-tune.service" && grep -q '^After=network-online.target' "$TA/etc/systemd/system/edge-fq-tune.service" && ok "fq: LIMIT=1000、After=network-online、ExecStop 恢复 100" || bad "fq 渲染内容"
+for f in skyline-fq-tune.service xray-salamander.service skyline-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
+grep -q '^LIMIT=1000$' "$TA/usr/local/sbin/skyline-fq-tune.sh" && grep -q '^ExecStop=/usr/local/sbin/skyline-fq-tune.sh reset$' "$TA/etc/systemd/system/skyline-fq-tune.service" && grep -q '^After=network-online.target' "$TA/etc/systemd/system/skyline-fq-tune.service" && ok "fq: LIMIT=1000、After=network-online、ExecStop 恢复 100" || bad "fq 渲染内容"
 SJ="$TA/usr/local/etc/xray/salamander.json"
 jq -e '(.inbounds|length==1) and .inbounds[0].tag=="hy2-salamander" and .inbounds[0].port==20443 and .inbounds[0].streamSettings.finalmask.udp[0].type=="salamander" and (.inbounds[0].streamSettings.finalmask.udp[0].settings.password|length==40)' "$SJ" >/dev/null && ok "salamander.json: 单入站 hy2-salamander@20443 + finalmask salamander" || bad "salamander.json 入站"
 jq -e '[.routing.rules[]|select(has("inboundTag"))|.inboundTag]|all(.==["hy2-salamander"])' "$SJ" >/dev/null && jq -e '.log.error=="/var/log/xray/salamander-error.log"' "$SJ" >/dev/null && ok "salamander.json: 路由 inboundTag 改为 hy2-salamander、独立日志" || bad "salamander.json 路由/日志"
@@ -230,8 +231,8 @@ grep -q 'salamander.json' "$TA/etc/systemd/system/xray-salamander.service" && gr
 grep -q 'dport 20443' "$TA/etc/nftables.conf" && bad "SALAMANDER_ENABLE=0 时 nft 不应放行 20443" || ok "冷备默认: nft 不放行 UDP 20443"
 DR --salamander-port 20443 --salamander-enable --render-dir "$T/tun2" >"$T/tun2.o" 2>&1 && grep -q 'udp dport 20443 accept' "$T/tun2/etc/nftables.conf" && ok "--salamander-enable: nft 放行 UDP 20443" || bad "--salamander-enable nft"
 diff <(grep -v 'dport 20443' "$T/tun2/etc/nftables.conf") "$TA/etc/nftables.conf" >/dev/null && ok "启用冷备只多出一条 nft 规则（SSH 等其余规则不变）" || bad "启用冷备改动了其它 nft 规则"
-grep -q '^OnCalendar=\*-\*-\* 21:00:00 Asia/Shanghai$' "$TA/etc/systemd/system/edge-route-monitor.timer" && grep -q '^TARGETS="198.51.100.1 198.51.100.2"$' "$TA/usr/local/sbin/edge-route-monitor.sh" && grep -q '^KEEP=30$' "$TA/usr/local/sbin/edge-route-monitor.sh" && ok "回程监测: 21:00 北京时间、目标、保留 30 天" || bad "回程监测渲染"
-grep -q '^Nice=10' "$TA/etc/systemd/system/edge-route-monitor.service" && grep -q 'IOSchedulingClass=idle' "$TA/etc/systemd/system/edge-route-monitor.service" && ok "回程监测: 低优先级（Nice 10 + idle IO）" || bad "回程监测优先级"
+grep -q '^OnCalendar=\*-\*-\* 21:00:00 Asia/Shanghai$' "$TA/etc/systemd/system/skyline-route-monitor.timer" && grep -q '^TARGETS="198.51.100.1 198.51.100.2"$' "$TA/usr/local/sbin/skyline-route-monitor.sh" && grep -q '^KEEP=30$' "$TA/usr/local/sbin/skyline-route-monitor.sh" && ok "回程监测: 21:00 北京时间、目标、保留 30 天" || bad "回程监测渲染"
+grep -q '^Nice=10' "$TA/etc/systemd/system/skyline-route-monitor.service" && grep -q 'IOSchedulingClass=idle' "$TA/etc/systemd/system/skyline-route-monitor.service" && ok "回程监测: 低优先级（Nice 10 + idle IO）" || bad "回程监测优先级"
 grep -q '^NEXTTRACE_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^NEXTTRACE_URL_AMD64=https://github.com/nxtrace/NTrace-core/releases/download/v' config/versions.env && ok "versions.env: nexttrace 官方 release + sha256 钉死" || bad "versions.env 缺 nexttrace 钉死"
 while IFS='|' read -r name args; do
   # shellcheck disable=SC2086
@@ -262,7 +263,7 @@ grep -q 'ssh_ok' tools/salamander.sh && grep -q 'nft -c -f' tools/salamander.sh 
 grep -q -- '--yes' tools/switch-reality-dest.sh && grep -q 'X25519' tools/switch-reality-dest.sh && grep -q 'Cloudflare' tools/switch-reality-dest.sh && ok "switch-reality-dest.sh: --yes 才切换；检查 X25519/非 CF" || bad "switch-reality-dest.sh 检查缺失"
 
 echo "== gen-clients + mihomo -t"
-HY2_PASSWORD=TESTPASSWORD123 EDGE_DIR="$T/nostate" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl" >"$T/gc" 2>&1 && ok "gen-clients 运行" || { bad "gen-clients"; cat "$T/gc"; }
+HY2_PASSWORD=TESTPASSWORD123 SKYLINE_DIR="$T/nostate" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl" >"$T/gc" 2>&1 && ok "gen-clients 运行" || { bad "gen-clients"; cat "$T/gc"; }
 grep -q 'mihomo -t 校验通过' "$T/gc" && ok "mihomo -t 校验通过" || skip "mihomo 未安装/未校验"
 jq -e '.outbounds[0].type=="hysteria2"' "$T/cl/singbox.json" >/dev/null && ok "singbox.json: outbounds[0].type=hysteria2" || bad "singbox.json 结构"
 grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:443/' "$T/cl/hy2.txt" && ok "hy2 链接格式" || bad "hy2 链接格式"
@@ -276,26 +277,26 @@ n_yaml=$(grep 'REJECT' "$T/cl/openclash.yaml" | grep -o 'DOMAIN-SUFFIX,[^)]*' | 
 
 echo "== gen-clients: 跳跃 + REALITY 附加节点"
 # shellcheck disable=SC2034
-( export EDGE_DIR="$T/k"; . lib/common.sh; REALITY_ENABLE=1; reality_keygen; HOP_RANGE=25000-29999; HY2_PASSWORD=TESTPASSWORD123
+( export SKYLINE_DIR="$T/k"; . lib/common.sh; REALITY_ENABLE=1; reality_keygen; HOP_RANGE=25000-29999; HY2_PASSWORD=TESTPASSWORD123
   mkdir -p "$T/k"; save_state ) 2>"$T/kg" || { bad "reality_keygen"; cat "$T/kg"; }
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl2" >"$T/gc2" 2>&1 && ok "gen-clients(HOP+REALITY) 运行" || { bad "gen-clients(HOP+REALITY)"; cat "$T/gc2"; }
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl2" >"$T/gc2" 2>&1 && ok "gen-clients(HOP+REALITY) 运行" || { bad "gen-clients(HOP+REALITY)"; cat "$T/gc2"; }
 grep -q 'sing-box check 校验通过' "$T/gc2" && ok "sing-box check 校验通过(含 hop+reality 节点)" || skip "sing-box 未安装/未校验"
 jq -e '[.outbounds[].tag]|length==3' "$T/cl2/singbox.json" >/dev/null && jq -e '.outbounds[1].server_ports==["25000:29999"] and .outbounds[2].tls.reality.enabled==true' "$T/cl2/singbox.json" >/dev/null && ok "singbox.json: 主节点 + HOP + REALITY" || bad "singbox.json 附加节点"
 grep -q 'ports: 25000-29999' "$T/cl2/openclash.yaml" && grep -q 'reality-opts' "$T/cl2/openclash.yaml" && ok "openclash.yaml: HOP + REALITY 节点" || bad "openclash.yaml 附加节点"
 [ "$(grep -c '^hysteria2://' "$T/cl2/hy2.txt")" = 2 ] && grep -q 'mport=25000-29999' "$T/cl2/hy2.txt" && grep -q '^vless://.*security=reality' "$T/cl2/hy2.txt" && ok "分享链接: HY2 + HOP(mport) + vless-reality" || bad "分享链接附加节点"
 # 原节点在附加后仍然保持不变（与无附加时逐字节一致的那一行）
 head -1 "$T/cl2/hy2.txt" | cmp -s - <(head -1 "$T/cl/hy2.txt" | sed 's/TESTPASSWORD123/TESTPASSWORD123/') && ok "原 HY2 链接第一行不变" || bad "原 HY2 链接被改动"
-REALITY_PORT=8443 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl5" >"$T/gc5" 2>&1 && ok "gen-clients(REALITY_PORT=8443) 运行" || { bad "gen-clients(REALITY_PORT=8443)"; cat "$T/gc5"; }
+REALITY_PORT=8443 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl5" >"$T/gc5" 2>&1 && ok "gen-clients(REALITY_PORT=8443) 运行" || { bad "gen-clients(REALITY_PORT=8443)"; cat "$T/gc5"; }
 jq -e '[.outbounds[]|select(.type=="vless")|.server_port]==[8443]' "$T/cl5/singbox.json" >/dev/null && grep -A3 'type: vless' "$T/cl5/openclash.yaml" | grep -q 'port: 8443' && grep -q '^vless://[^@]*@203.0.113.10:8443?' "$T/cl5/hy2.txt" && ok "客户端: REALITY 节点端口 8443（json/yaml/链接）" || bad "客户端 REALITY 端口"
 echo "== gen-clients: 带宽 / --provider"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --up-mbps 300 --down-mbps 300 --out "$T/cl3" >"$T/gc3" 2>&1 && ok "gen-clients(--provider, 300/300) 运行" || { bad "gen-clients(--provider)"; cat "$T/gc3"; }
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --up-mbps 300 --down-mbps 300 --out "$T/cl3" >"$T/gc3" 2>&1 && ok "gen-clients(--provider, 300/300) 运行" || { bad "gen-clients(--provider)"; cat "$T/gc3"; }
 [ "$(grep -c '^    up: "300 Mbps"' "$T/cl3/openclash.yaml")" = 2 ] && jq -e '[.outbounds[]|select(.type=="hysteria2")|.up_mbps==300 and .down_mbps==300]|all' "$T/cl3/singbox.json" >/dev/null && ok "带宽 300/300 写入 yaml 与 json（含 HOP 节点）" || bad "带宽未写入"
 [ -f "$T/cl3/TestProv.yaml" ] && [ -f "$T/cl3/TestProv.json" ] && [ -f "$T/cl3/TestProv-hy2.txt" ] && cmp -s "$T/cl3/TestProv.yaml" "$T/cl3/openclash.yaml" && [ "$(stat -c %a "$T/cl3/TestProv.yaml")" = 600 ] && ok "交付副本 <Provider>.yaml/.json/-hy2.txt（600）" || bad "交付副本缺失/权限"
-jq -e 'all(.outbounds[]; .tag|startswith("TestProv-")) and ([.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY"])' "$T/cl3/singbox.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY$' "$T/cl3/hy2.txt" && ! grep -qE '#TestProv-VLESS-REALITY-EDGE' "$T/cl3/hy2.txt" && ok "节点名带 Provider 前缀（默认 REALITY=VLESS-REALITY，无 EDGE）" || bad "节点名前缀"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --up-mbps 0 --down-mbps 0 --out "$T/cl4" >"$T/gc4" 2>&1 && ok "gen-clients(带宽 0 = BBR) 运行" || { bad "gen-clients(带宽0)"; cat "$T/gc4"; }
+jq -e 'all(.outbounds[]; .tag|startswith("TestProv-")) and ([.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY"])' "$T/cl3/singbox.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY$' "$T/cl3/hy2.txt" && ! grep -qE '#TestProv-VLESS-REALITY-SKYLINE' "$T/cl3/hy2.txt" && ok "节点名带 Provider 前缀（默认 REALITY=VLESS-REALITY，无 SKYLINE）" || bad "节点名前缀"
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --up-mbps 0 --down-mbps 0 --out "$T/cl4" >"$T/gc4" 2>&1 && ok "gen-clients(带宽 0 = BBR) 运行" || { bad "gen-clients(带宽0)"; cat "$T/gc4"; }
 ! grep -qE '^\s+(up|down):' "$T/cl4/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl4/singbox.json" >/dev/null && [ ! -e "$T/cl4/TestProv.yaml" ] && ok "带宽 0：yaml/json 不写 up/down（客户端 BBR），无 provider 时不产副本" || bad "带宽 0 处理"
 echo "== gen-clients: RITHMIC_PIN=1 → 另出电脑行情优化版 openclash-rithmic.yaml（规则指向 PROXY，无单独分组）；普通版/手机 json 不含 Rithmic"
-RITHMIC_PIN=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc6" 2>&1 && ok "gen-clients(RITHMIC_PIN=1) 运行（mihomo -t / sing-box check 同步校验）" || { bad "gen-clients(RITHMIC_PIN=1)"; cat "$T/gc6"; }
+RITHMIC_PIN=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc6" 2>&1 && ok "gen-clients(RITHMIC_PIN=1) 运行（mihomo -t / sing-box check 同步校验）" || { bad "gen-clients(RITHMIC_PIN=1)"; cat "$T/gc6"; }
 nd=$(grep -cvE '^\s*(#|$)' config/direct-pin-domains.txt); nc=$(grep -cvE '^\s*(#|$)' config/direct-pin-cidrs.txt)
 Y6="$T/cl6/openclash-rithmic.yaml"
 [ -f "$Y6" ] && [ "$(stat -c %a "$Y6")" = 600 ] && [ -f "$T/cl6/TestProv-Rithmic.yaml" ] && cmp -s "$Y6" "$T/cl6/TestProv-Rithmic.yaml" && [ "$(stat -c %a "$T/cl6/TestProv-Rithmic.yaml")" = 600 ] && ok "优化版 openclash-rithmic.yaml + 交付副本 <Provider>-Rithmic.yaml（600）" || bad "优化版文件缺失/权限"
@@ -307,14 +308,14 @@ lr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$' "$Y6" | tai
 ! sed -n '/fake-ip-filter:/,/default-nameserver:/p' "$Y6" | grep -qE 'rithmic|theomne|atas|orderflow' && ok "优化版: Rithmic/ATAS 不在 fake-ip-filter" || bad "优化版 fake-ip-filter 含 Rithmic"
 diff <(grep -vE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$|^  # Rithmic / ATAS' "$Y6") "$T/cl6/openclash.yaml" >/dev/null && ok "优化版 = 普通版 + Rithmic/ATAS 规则（其余逐行一致）" || bad "优化版与普通版有其它差异"
 ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/openclash.yaml" && ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/singbox.json" && jq -e 'has("route")|not' "$T/cl6/singbox.json" >/dev/null && ok "RITHMIC_PIN=1: 普通版 yaml 与手机 singbox.json 不含 Rithmic/ATAS" || bad "普通版/手机 json 含 Rithmic"
-STREAM_TUNE=1 RITHMIC_PIN=0 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc7" 2>&1 && [ ! -e "$T/cl6/openclash-rithmic.yaml" ] && [ ! -e "$T/cl6/TestProv-Rithmic.yaml" ] && ok "RITHMIC_PIN=0 重跑（即使 STREAM_TUNE=1）：不出/清掉优化版文件" || bad "RITHMIC_PIN=0 残留优化版"
+STREAM_TUNE=1 RITHMIC_PIN=0 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc7" 2>&1 && [ ! -e "$T/cl6/openclash-rithmic.yaml" ] && [ ! -e "$T/cl6/TestProv-Rithmic.yaml" ] && ok "RITHMIC_PIN=0 重跑（即使 STREAM_TUNE=1）：不出/清掉优化版文件" || bad "RITHMIC_PIN=0 残留优化版"
 ! grep -qi 'RITHMIC' "$T/cl2/openclash.yaml" && [ ! -e "$T/cl2/openclash-rithmic.yaml" ] && jq -e 'has("route")|not' "$T/cl2/singbox.json" >/dev/null && ok "默认(RITHMIC_PIN=0)：无优化版、客户端无 Rithmic 规则（与原来一致）" || bad "默认出现 Rithmic"
 echo "== gen-clients: 随机跳跃间隔 / Salamander 冷备节点"
 grep -q '^    hop-interval: 30$' "$T/cl2/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="30s" and (.outbounds[1]|has("hop_interval_max")|not)' "$T/cl2/singbox.json" >/dev/null && ok "默认跳跃间隔 30（与旧版一致）" || bad "默认跳跃间隔"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 20-60 --out "$T/cl8" >"$T/gc8" 2>&1 && ok "gen-clients(--hop-interval 20-60) 运行（mihomo -t / sing-box check）" || { bad "gen-clients(--hop-interval 20-60)"; cat "$T/gc8"; }
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 20-60 --out "$T/cl8" >"$T/gc8" 2>&1 && ok "gen-clients(--hop-interval 20-60) 运行（mihomo -t / sing-box check）" || { bad "gen-clients(--hop-interval 20-60)"; cat "$T/gc8"; }
 grep -q '^    hop-interval: "20-60"$' "$T/cl8/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="20s" and .outbounds[1].hop_interval_max=="60s"' "$T/cl8/singbox.json" >/dev/null && ok "随机跳跃: yaml \"20-60\" / sing-box hop_interval 20s + hop_interval_max 60s" || bad "随机跳跃间隔输出"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 2 --out "$T/cl9" >/dev/null 2>&1 && bad "应拒绝 --hop-interval 2" || ok "拒绝 --hop-interval 2"
-SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >"$T/gc10" 2>&1 && ok "gen-clients(SALAMANDER_PORT) 运行" || { bad "gen-clients(SALAMANDER_PORT)"; cat "$T/gc10"; }
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 2 --out "$T/cl9" >/dev/null 2>&1 && bad "应拒绝 --hop-interval 2" || ok "拒绝 --hop-interval 2"
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >"$T/gc10" 2>&1 && ok "gen-clients(SALAMANDER_PORT) 运行" || { bad "gen-clients(SALAMANDER_PORT)"; cat "$T/gc10"; }
 for f in openclash-salamander.yaml singbox-salamander.json hy2-salamander.txt TestProv-hy2-salamander.yaml TestProv-hy2-salamander.json TestProv-hy2-salamander.txt; do [ -f "$T/cl10/$f" ] && [ "$(stat -c %a "$T/cl10/$f")" = 600 ] && ok "冷备文件 $f（600）" || bad "冷备文件 $f 缺失/权限"; done
 Y10="$T/cl10/openclash-salamander.yaml"
 grep -q '^    obfs: salamander$' "$Y10" && grep -q '^    obfs-password: "TESTSALAMANDERPW"$' "$Y10" && grep -q '^    port: 20443$' "$Y10" && grep -q 'name: TestProv-HY2-LA-WARP-SALAMANDER-STANDBY\|SALAMANDER-STANDBY' "$Y10" && grep -q 'STANDBY' <(head -3 "$Y10") && ok "冷备 yaml: obfs salamander + 端口 20443 + 标 STANDBY" || bad "冷备 yaml 内容"
@@ -324,8 +325,8 @@ grep -q 'sing-box check 校验通过: singbox-salamander.json' "$T/gc10" && ok "
 jq -e '(.outbounds|length==1) and .outbounds[0].server_port==20443 and .outbounds[0].obfs.type=="salamander" and (.outbounds[0].tag|endswith("SALAMANDER-STANDBY"))' "$T/cl10/singbox-salamander.json" >/dev/null && ok "冷备 json: obfs salamander @20443" || bad "冷备 json"
 grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:20443/?.*obfs=salamander&obfs-password=' "$T/cl10/hy2-salamander.txt" && ok "冷备分享链接 obfs=salamander" || bad "冷备分享链接"
 ! grep -q 'salamander' "$T/cl10/openclash.yaml" "$T/cl10/singbox.json" "$T/cl10/hy2.txt" && ok "主客户端文件不含冷备节点（不影响主配置）" || bad "主客户端文件混入冷备"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >/dev/null 2>&1 && [ ! -e "$T/cl10/openclash-salamander.yaml" ] && [ ! -e "$T/cl10/TestProv-hy2-salamander.yaml" ] && ok "无 SALAMANDER_PORT 重跑：清掉冷备文件" || bad "冷备文件残留"
-SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --publish "$T/pub" --quiet >/dev/null 2>&1 && [ ! -e "$T/pub/openclash-salamander.yaml" ] && ok "--publish 订阅端点不发布冷备节点" || bad "--publish 发布了冷备"
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >/dev/null 2>&1 && [ ! -e "$T/cl10/openclash-salamander.yaml" ] && [ ! -e "$T/cl10/TestProv-hy2-salamander.yaml" ] && ok "无 SALAMANDER_PORT 重跑：清掉冷备文件" || bad "冷备文件残留"
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --publish "$T/pub" --quiet >/dev/null 2>&1 && [ ! -e "$T/pub/openclash-salamander.yaml" ] && ok "--publish 订阅端点不发布冷备节点" || bad "--publish 发布了冷备"
 echo "== gen-clients: 自动切换组 AUTO（fallback）/ REALITY 后量子测试节点"
 Y2="$T/cl2/openclash.yaml"
 sed -n '/^proxy-groups:/,/^rules:/p' "$Y2" > "$T/pg2"
@@ -335,13 +336,13 @@ grep -q '^    type: fallback$' "$T/ag" && diff <(grep -E '^      - ' "$T/ag") <(
 grep -q '^    url: https://cp.cloudflare.com/generate_204$' "$T/ag" && grep -q '^    interval: 300$' "$T/ag" && grep -q '^    lazy: true$' "$T/ag" && grep -q '^    expected-status: 204$' "$T/ag" && ok "AUTO 健康检查: cp.cloudflare.com/generate_204, 300s, lazy, 204" || bad "AUTO 健康检查参数"
 grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - HY2-WARP$' && grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - VLESS-REALITY$' && grep -A7 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - DIRECT$' && ok "PROXY 手选组保留原节点 + DIRECT" || bad "PROXY 手选组缺原节点"
 jq -e '[.outbounds[].type]|all(.=="hysteria2" or .=="vless")' "$T/cl2/singbox.json" >/dev/null && ok "singbox.json 只含节点（NetProxy 订阅不接受 urltest/selector）" || bad "singbox.json 混入分组"
-CLIENT_AUTO_GROUP=0 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl11" --quiet >/dev/null 2>&1
+CLIENT_AUTO_GROUP=0 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl11" --quiet >/dev/null 2>&1
 ! grep -q 'AUTO' "$T/cl11/openclash.yaml" && diff <(grep -vE '^      - AUTO$' "$Y2" | sed '/^  - name: AUTO$/,/^    expected-status: 204$/d') "$T/cl11/openclash.yaml" >/dev/null && ok "CLIENT_AUTO_GROUP=0: 无 AUTO，其余与默认逐行一致" || bad "CLIENT_AUTO_GROUP=0 输出"
-SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl15" --quiet >/dev/null 2>&1
+SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl15" --quiet >/dev/null 2>&1
 [ -s "$T/cl15/openclash-salamander.yaml" ] && ! grep -q 'AUTO' "$T/cl15/openclash-salamander.yaml" && grep -q '^      - AUTO$' "$T/cl15/openclash.yaml" && ok "冷备单节点 yaml 不生成 AUTO 组（主 yaml 照常有）" || bad "冷备 yaml 的 AUTO 组"
-EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl12" --quiet >/dev/null 2>&1 && grep -q '^  - name: TestProv-AUTO$' "$T/cl12/openclash.yaml" && grep -q '^      - TestProv-AUTO$' "$T/cl12/openclash.yaml" && ok "--provider: 组名 <Provider>-AUTO" || bad "--provider AUTO 组名"
-CLIENT_HEALTH_URL='http://x" ;rm' EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl13" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLIENT_HEALTH_URL" || ok "拒绝非法 CLIENT_HEALTH_URL"
-REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl14" >"$T/gc14" 2>&1 && ok "gen-clients(REALITY_PQ_TEST=1) 运行" || { bad "gen-clients(REALITY_PQ_TEST=1)"; cat "$T/gc14"; }
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl12" --quiet >/dev/null 2>&1 && grep -q '^  - name: TestProv-AUTO$' "$T/cl12/openclash.yaml" && grep -q '^      - TestProv-AUTO$' "$T/cl12/openclash.yaml" && ok "--provider: 组名 <Provider>-AUTO" || bad "--provider AUTO 组名"
+CLIENT_HEALTH_URL='http://x" ;rm' SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl13" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLIENT_HEALTH_URL" || ok "拒绝非法 CLIENT_HEALTH_URL"
+REALITY_PQ_TEST=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl14" >"$T/gc14" 2>&1 && ok "gen-clients(REALITY_PQ_TEST=1) 运行" || { bad "gen-clients(REALITY_PQ_TEST=1)"; cat "$T/gc14"; }
 Y14="$T/cl14/openclash.yaml"
 grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc14" && ok "mihomo -t 校验通过（含 PQ 测试节点）" || skip "mihomo 未安装"
 [ "$(grep -c 'support-x25519mlkem768: true' "$Y14")" = 1 ] && grep -B16 'support-x25519mlkem768: true' "$Y14" | grep -q 'name: TestProv-VLESS-REALITY-PQ-TEST' && ok "PQ 测试节点: 独立节点 + support-x25519mlkem768" || bad "PQ 测试节点内容"
@@ -349,25 +350,25 @@ diff <(sed '/^  - name: TestProv-VLESS-REALITY-PQ-TEST$/,/support-x25519mlkem768
 ! sed -n '/^  - name: TestProv-AUTO$/,/expected-status/p' "$Y14" | grep -q 'PQ-TEST' && ok "PQ 测试节点不进 AUTO 自动切换" || bad "PQ 测试节点进了 AUTO"
 cmp -s "$T/cl14/singbox.json" "$T/cl12/singbox.json" && cmp -s "$T/cl14/hy2.txt" "$T/cl12/hy2.txt" && ok "PQ 测试节点不进 json / 分享链接" || bad "PQ 测试节点影响 json/链接"
 echo "== gen-clients: CLASH_LAYOUT=plain（yaml 无前缀命名 + AUTO 含全部节点）"
-CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl16" >"$T/gc16" 2>&1 && ok "gen-clients(CLASH_LAYOUT=plain) 运行" || { bad "gen-clients(CLASH_LAYOUT=plain)"; cat "$T/gc16"; }
+CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl16" >"$T/gc16" 2>&1 && ok "gen-clients(CLASH_LAYOUT=plain) 运行" || { bad "gen-clients(CLASH_LAYOUT=plain)"; cat "$T/gc16"; }
 Y16="$T/cl16/TestProv.yaml"
 grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc16" && ok "mihomo -t 校验通过（plain）" || skip "mihomo 未安装"
 diff <(grep -E '^  - name: ' <(sed -n '/^proxies:/,/^proxy-groups:/p' "$Y16")) <(printf '  - name: %s\n' HY2-WARP HY2-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ) >/dev/null && ok "plain: 节点名无前缀，REALITY 用 CLASH_REALITY_NAME，PQ 名 -PQ" || bad "plain 节点名"
 diff <(sed -n '/^  - name: PROXY$/,/^  - name: AUTO$/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' AUTO HY2-WARP HY2-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ DIRECT) >/dev/null && ok "plain: PROXY = AUTO, HY2, HOP, REALITY, PQ, DIRECT" || bad "plain PROXY 顺序"
 diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' HY2-WARP-HOP VLESS-REALITY-LA-PQ HY2-WARP VLESS-REALITY-LA) >/dev/null && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y16" | grep -q '^    type: fallback$' && ok "plain: AUTO(fallback) = HOP, PQ, HY2, REALITY" || bad "plain AUTO 顺序"
-! grep -q 'TestProv-' "$Y16" && jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-LA"]' "$T/cl16/TestProv.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY-LA$' "$T/cl16/TestProv-hy2.txt" && ! grep -qiE 'REALITY.*EDGE|EDGE.*REALITY' <(jq -r '.outbounds[].tag' "$T/cl16/TestProv.json"; grep -oE '#[^[:space:]]+$' "$T/cl16/TestProv-hy2.txt") && ok "plain: yaml 无前缀；json/链接 REALITY 也用 CLASH_REALITY_NAME（带 Provider 前缀，无 EDGE）" || bad "plain json/链接命名"
+! grep -q 'TestProv-' "$Y16" && jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-LA"]' "$T/cl16/TestProv.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY-LA$' "$T/cl16/TestProv-hy2.txt" && ! grep -qiE 'REALITY.*SKYLINE|SKYLINE.*REALITY' <(jq -r '.outbounds[].tag' "$T/cl16/TestProv.json"; grep -oE '#[^[:space:]]+$' "$T/cl16/TestProv-hy2.txt") && ok "plain: yaml 无前缀；json/链接 REALITY 也用 CLASH_REALITY_NAME（带 Provider 前缀，无 SKYLINE）" || bad "plain json/链接命名"
 diff <(sed -E 's/TestProv-//; s/VLESS-REALITY-PQ-TEST/__PQ__/g; s/VLESS-REALITY/VLESS-REALITY-LA/g; s/__PQ__/VLESS-REALITY-LA-PQ/g' "$Y14" | grep -vE '^      - (HY2-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$') <(grep -vE '^      - (HY2-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$' "$Y16") >/dev/null && ok "plain: 除改名与组成员顺序外与 classic 逐行一致（凭据/端口/规则不变）" || bad "plain 改动超出命名/分组"
-CLASH_LAYOUT=bogus EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_LAYOUT" || ok "拒绝非法 CLASH_LAYOUT"
-CLASH_LAYOUT=plain CLASH_REALITY_NAME='a b' EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_REALITY_NAME" || ok "拒绝非法 CLASH_REALITY_NAME"
+CLASH_LAYOUT=bogus SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_LAYOUT" || ok "拒绝非法 CLASH_LAYOUT"
+CLASH_LAYOUT=plain CLASH_REALITY_NAME='a b' SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_REALITY_NAME" || ok "拒绝非法 CLASH_REALITY_NAME"
 echo "== 测速端口（SPEEDTEST_PORT / tools/speedtest-port.sh）"
-( export EDGE_DIR="$T/stk"; mkdir -p "$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=8080; EXTRA_UDP_PORTS=""; SPEEDTEST_PORT=9527; resolve_params; render_nftables ) > "$T/st.nft" 2>"$T/st.err"
+( export SKYLINE_DIR="$T/stk"; mkdir -p "$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=8080; EXTRA_UDP_PORTS=""; SPEEDTEST_PORT=9527; resolve_params; render_nftables ) > "$T/st.nft" 2>"$T/st.err"
 ! grep -q 'dport 9527' "$T/st.nft" && grep -q 'tcp dport 8080 ct state new accept' "$T/st.nft" && ok "SPEEDTEST_PORT 不进 nftables.conf（默认关闭），EXTRA 端口照旧" || { bad "SPEEDTEST_PORT 渲染"; cat "$T/st.err"; }
-( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=9527; SPEEDTEST_PORT=9527; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT 与 EXTRA_TCP_PORTS 重复" || ok "拒绝 SPEEDTEST_PORT 与 EXTRA_*_PORTS 重复"
-( export EDGE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; SPEEDTEST_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT=SSH 端口" || ok "拒绝 SPEEDTEST_PORT=SSH 端口"
+( export SKYLINE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; EXTRA_TCP_PORTS=9527; SPEEDTEST_PORT=9527; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT 与 EXTRA_TCP_PORTS 重复" || ok "拒绝 SPEEDTEST_PORT 与 EXTRA_*_PORTS 重复"
+( export SKYLINE_DIR="$T/stk"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; SPEEDTEST_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 SPEEDTEST_PORT=SSH 端口" || ok "拒绝 SPEEDTEST_PORT=SSH 端口"
 grep -qE '^STATE_VARS=.* SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME ' lib/common.sh && ok "SPEEDTEST_* / CLIENT_AUTO_GROUP / CLIENT_HEALTH_URL / REALITY_PQ_TEST 在 STATE_VARS" || bad "新变量未持久化"
 bash -n tools/speedtest-port.sh && grep -q 'runtime only' tools/speedtest-port.sh && grep -q 'systemd-run' tools/speedtest-port.sh && ok "speedtest-port.sh: 窗口=运行时规则 + 定时自动关" || bad "speedtest-port.sh 结构"
 echo "== 回程监测: warp-svc 内存快照"
-( export EDGE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 MONITOR_NT_GEO="-g en" render_tpl templates/edge-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
+( export SKYLINE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 MONITOR_NT_GEO="-g en" render_tpl templates/skyline-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
 bash -n "$T/rm.sh" && grep -q 'smaps_rollup' "$T/rm.sh" && grep -q 'warp-mem.tsv' "$T/rm.sh" && ! grep -qE 'systemctl (restart|stop|kill).*warp' "$T/rm.sh" && ok "监测脚本记录 warp-svc RSS/PSS/Swap（只记录不重启）" || bad "warp-svc 内存快照"
 echo "== reality 密钥与 xray 一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
@@ -380,7 +381,7 @@ if command -v python3 >/dev/null; then
   mkdir -p "$T/sub"; cp "$T/cl/"* "$T/sub/"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=localhost" -keyout "$T/k.pem" -out "$T/c.pem" 2>/dev/null
   TOK=$(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=\n'); PORT=$(shuf -i 40000-49999 -n1)
-  EDGE_SUB_TOKEN="$TOK" python3 templates/edge-sub-server.py --root "$T/sub" --cert "$T/c.pem" --key "$T/k.pem" --port "$PORT" --bind 127.0.0.1 >"$T/sub.log" 2>&1 & SPID=$!
+  SKYLINE_SUB_TOKEN="$TOK" python3 templates/skyline-sub-server.py --root "$T/sub" --cert "$T/c.pem" --key "$T/k.pem" --port "$PORT" --bind 127.0.0.1 >"$T/sub.log" 2>&1 & SPID=$!
   sleep 1.5
   U="https://127.0.0.1:$PORT"
   c() { curl -ks -o "$T/body" -w '%{http_code}' --max-time 5 "$@"; }
@@ -396,41 +397,42 @@ if command -v python3 >/dev/null; then
 else skip "python3 缺失"; fi
 
 echo "== 审计修复项（REALITY_CLIENT_PQ / 健康检查参数 / 续期时刻 / 回程监测隐私 / 主机精简）"
-REALITY_CLIENT_PQ=1 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl20" >"$T/gc20" 2>&1 && ok "gen-clients(REALITY_CLIENT_PQ=1 + 健康参数) 运行" || { bad "gen-clients(REALITY_CLIENT_PQ=1)"; cat "$T/gc20"; }
+REALITY_CLIENT_PQ=1 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl20" >"$T/gc20" 2>&1 && ok "gen-clients(REALITY_CLIENT_PQ=1 + 健康参数) 运行" || { bad "gen-clients(REALITY_CLIENT_PQ=1)"; cat "$T/gc20"; }
 Y20="$T/cl20/TestProv.yaml"; [ -s "$Y20" ] || Y20="$T/cl20/openclash.yaml"
 grep -q 'mihomo -t 校验通过' "$T/gc20" && ok "mihomo -t 通过（REALITY_CLIENT_PQ=1）" || skip "mihomo 未安装"
 [ "$(grep -c 'support-x25519mlkem768: true' "$Y20")" = 2 ] && sed -n '/^  - name: VLESS-REALITY-LA$/,/^  - name: /p' "$Y20" | grep -q 'support-x25519mlkem768: true' && ok "REALITY_CLIENT_PQ=1: 主 REALITY 节点也带 support-x25519mlkem768（节点名不变）" || bad "REALITY_CLIENT_PQ=1 主节点"
 diff <(grep -v 'support-x25519mlkem768' "$Y20" | sed -E 's/^    interval: 120$/    interval: 300/; s/^    timeout: 1500$/    timeout: 3000/') <(grep -v 'support-x25519mlkem768' "$Y16") >/dev/null && ok "REALITY_CLIENT_PQ / 健康参数只改这几行（凭据/端口/规则不变）" || bad "REALITY_CLIENT_PQ / 健康参数改动超出预期"
 sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    interval: 120$' && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    timeout: 1500$' && ok "AUTO 健康检查 120s / 1500ms（CLIENT_HEALTH_*）" || bad "CLIENT_HEALTH_* 未生效"
 cmp -s "$T/cl20/TestProv.json" "$T/cl16/TestProv.json" && cmp -s "$T/cl20/TestProv-hy2.txt" "$T/cl16/TestProv-hy2.txt" && ok "REALITY_CLIENT_PQ / 健康参数不影响 json / 分享链接（手机无需重导）" || bad "REALITY_CLIENT_PQ 影响了 json/链接"
-REALITY_PQ_TEST=1 EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl21" --quiet >/dev/null 2>&1; cmp -s "$T/cl21/openclash.yaml" "$T/cl14/openclash.yaml" && ok "默认（REALITY_CLIENT_PQ=0、健康 300/3000）yaml 与之前逐字节一致" || bad "默认 yaml 变了"
-CLASH_LAYOUT=plain EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl22" --quiet >/dev/null 2>&1
-diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$T/cl22/openclash.yaml" | grep -E '^      - ') <(printf '      - %s\n' HY2-WARP-HOP HY2-WARP VLESS-REALITY) >/dev/null && ok "plain 无 PQ: AUTO = HOP, HY2, REALITY（默认无 EDGE）" || bad "plain 无 PQ AUTO 顺序"
-# 显式指定含 EDGE 的 REALITY 名时允许出现（用户主动写进 CLASH_REALITY_NAME）
-CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-EDGE EDGE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl23" --quiet >/dev/null 2>&1
-jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-EDGE"]' "$T/cl23/singbox.json" >/dev/null && grep -q '^  - name: VLESS-REALITY-EDGE$' "$T/cl23/openclash.yaml" && grep -q '#TestProv-VLESS-REALITY-EDGE$' "$T/cl23/hy2.txt" && ok "显式 CLASH_REALITY_NAME=...-EDGE 时三端一致带 EDGE" || bad "显式 EDGE 命名"
-( export EDGE_DIR="$T/k" CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 CERT_RENEW_AT=04:07 SWAP_MB=512 JOURNAL_MAX=50M LEAN_SERVICES=1 MONITOR_GEOIP=0 MONITOR_RANDOM_DELAY=1800 REALITY_CLIENT_PQ=1; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && ok "合法的审计修复参数通过校验（对照组）" || bad "合法审计参数被拒绝"
+REALITY_PQ_TEST=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl21" --quiet >/dev/null 2>&1; cmp -s "$T/cl21/openclash.yaml" "$T/cl14/openclash.yaml" && ok "默认（REALITY_CLIENT_PQ=0、健康 300/3000）yaml 与之前逐字节一致" || bad "默认 yaml 变了"
+CLASH_LAYOUT=plain SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl22" --quiet >/dev/null 2>&1
+diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$T/cl22/openclash.yaml" | grep -E '^      - ') <(printf '      - %s\n' HY2-WARP-HOP HY2-WARP VLESS-REALITY) >/dev/null && ok "plain 无 PQ: AUTO = HOP, HY2, REALITY（默认无 SKYLINE）" || bad "plain 无 PQ AUTO 顺序"
+# 显式指定含 SKYLINE 的 REALITY 名时允许出现（用户主动写进 CLASH_REALITY_NAME）
+CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-SKYLINE SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl23" --quiet >/dev/null 2>&1
+jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-SKYLINE"]' "$T/cl23/singbox.json" >/dev/null && grep -q '^  - name: VLESS-REALITY-SKYLINE$' "$T/cl23/openclash.yaml" && grep -q '#TestProv-VLESS-REALITY-SKYLINE$' "$T/cl23/hy2.txt" && ok "显式 CLASH_REALITY_NAME=...-SKYLINE 时三端一致带 SKYLINE" || bad "显式 SKYLINE 命名"
+( export SKYLINE_DIR="$T/k" CLIENT_HEALTH_INTERVAL=120 CLIENT_HEALTH_TIMEOUT=1500 CERT_RENEW_AT=04:07 SWAP_MB=512 JOURNAL_MAX=50M LEAN_SERVICES=1 MONITOR_GEOIP=0 MONITOR_RANDOM_DELAY=1800 REALITY_CLIENT_PQ=1; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && ok "合法的审计修复参数通过校验（对照组）" || bad "合法审计参数被拒绝"
 for bad_v in "CLIENT_HEALTH_INTERVAL=5" "CLIENT_HEALTH_TIMEOUT=99" "REALITY_CLIENT_PQ=2" "CERT_RENEW_AT=4:7" "SWAP_MB=abc" "JOURNAL_MAX=50" "LEAN_SERVICES=yes" "MONITOR_GEOIP=x" "MONITOR_RANDOM_DELAY=99999"; do
-  ( export EDGE_DIR="$T/k"; export "${bad_v?}"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 $bad_v" || ok "拒绝非法 $bad_v"
+  ( export SKYLINE_DIR="$T/k"; export "${bad_v?}"; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params ) >/dev/null 2>&1 && bad "应拒绝 $bad_v" || ok "拒绝非法 $bad_v"
 done
-( export EDGE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; cert_renew_cron_line /root/edge ) > "$T/cron1" 2>/dev/null
+( export SKYLINE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; cert_renew_cron_line /root/skyline ) > "$T/cron1" 2>/dev/null
 exp=$(date -d "TZ=\"Asia/Shanghai\" $(TZ=Asia/Shanghai date +%F) 04:07" +'%-M %-H')
-[ "$(cut -d' ' -f1,2 "$T/cron1")" = "$exp" ] && grep -q ' \* \* \* /root/edge/renew-cert.sh >> /var/log/acme-renew.log 2>&1$' "$T/cron1" && ok "续期 cron: 北京时间 04:07 换算为本机时区、每天一次" || bad "续期 cron 换算: $(cat "$T/cron1")"
-( export EDGE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; TZ=UTC cert_renew_cron_line /x ) | grep -q '^7 20 \* \* \* ' && ok "续期 cron: UTC 服务器 → 20:07 UTC（= 北京 04:07）" || bad "续期 cron UTC 换算"
-! grep -q '2,8,14,20' deploy-edge.sh && grep -q 'cert_renew_cron_line' deploy-edge.sh && ok "deploy-edge: 续期 cron 不再每天 4 次" || bad "deploy-edge 续期 cron"
+[ "$(cut -d' ' -f1,2 "$T/cron1")" = "$exp" ] && grep -q ' \* \* \* /root/skyline/renew-cert.sh >> /var/log/acme-renew.log 2>&1$' "$T/cron1" && ok "续期 cron: 北京时间 04:07 换算为本机时区、每天一次" || bad "续期 cron 换算: $(cat "$T/cron1")"
+( export SKYLINE_DIR="$T/k"; . lib/common.sh; CERT_RENEW_AT=04:07; TZ=UTC cert_renew_cron_line /x ) | grep -q '^7 20 \* \* \* ' && ok "续期 cron: UTC 服务器 → 20:07 UTC（= 北京 04:07）" || bad "续期 cron UTC 换算"
+! grep -q '2,8,14,20' deploy-skyline.sh && grep -q 'cert_renew_cron_line' deploy-skyline.sh && ok "deploy-skyline: 续期 cron 不再每天 4 次" || bad "deploy-skyline 续期 cron"
 TB="$T/tun2"; DR --route-monitor --monitor-targets 198.51.100.1 --monitor-geoip 0 --monitor-random-delay 1800 --swap-mb 512 --journal-max 50M --lean-services --cert-renew-at 03:30 --reality-client-pq --client-health 120,1500 --render-dir "$TB" >"$T/tun2.o" 2>&1 && ok "dry-run: 审计修复新选项" || { bad "dry-run: 审计修复新选项"; tail -8 "$T/tun2.o"; }
-grep -q -- '-d disable-geoip --table' "$TB/usr/local/sbin/edge-route-monitor.sh" && ! grep -q -- '-g en' "$TB/usr/local/sbin/edge-route-monitor.sh" && grep -q '^RandomizedDelaySec=1800$' "$TB/etc/systemd/system/edge-route-monitor.timer" && ok "回程监测: --monitor-geoip 0 → disable-geoip；随机延迟 1800s" || bad "回程监测隐私选项"
-grep -q -- '-g en --table' "$TA/usr/local/sbin/edge-route-monitor.sh" && ! grep -q 'RandomizedDelaySec' "$TA/etc/systemd/system/edge-route-monitor.timer" && ok "回程监测默认（GEOIP=1、无随机延迟）与旧版一致" || bad "回程监测默认变了"
-grep -qx 'vm.swappiness=10' "$TB/etc/sysctl.d/99-edge-swap.conf" && grep -qx 'SystemMaxUse=50M' "$TB/etc/systemd/journald.conf.d/50-edge.conf" && ok "SWAP_MB / JOURNAL_MAX 渲染" || bad "SWAP_MB / JOURNAL_MAX 渲染"
-[ ! -e "$T/r1/etc/sysctl.d/99-edge-swap.conf" ] && [ ! -e "$T/r1/etc/systemd/journald.conf.d/50-edge.conf" ] && ok "默认: 无 swap / journald 文件" || bad "默认渲染出现 swap/journald 文件"
+grep -q -- '-d disable-geoip --table' "$TB/usr/local/sbin/skyline-route-monitor.sh" && ! grep -q -- '-g en' "$TB/usr/local/sbin/skyline-route-monitor.sh" && grep -q '^RandomizedDelaySec=1800$' "$TB/etc/systemd/system/skyline-route-monitor.timer" && ok "回程监测: --monitor-geoip 0 → disable-geoip；随机延迟 1800s" || bad "回程监测隐私选项"
+grep -q -- '-g en --table' "$TA/usr/local/sbin/skyline-route-monitor.sh" && ! grep -q 'RandomizedDelaySec' "$TA/etc/systemd/system/skyline-route-monitor.timer" && ok "回程监测默认（GEOIP=1、无随机延迟）与旧版一致" || bad "回程监测默认变了"
+grep -qx 'vm.swappiness=10' "$TB/etc/sysctl.d/99-skyline-swap.conf" && grep -qx 'SystemMaxUse=50M' "$TB/etc/systemd/journald.conf.d/50-skyline.conf" && ok "SWAP_MB / JOURNAL_MAX 渲染" || bad "SWAP_MB / JOURNAL_MAX 渲染"
+[ ! -e "$T/r1/etc/sysctl.d/99-skyline-swap.conf" ] && [ ! -e "$T/r1/etc/systemd/journald.conf.d/50-skyline.conf" ] && ok "默认: 无 swap / journald 文件" || bad "默认渲染出现 swap/journald 文件"
 for u in xray.service sb-reality.service xray-salamander.service; do grep -qx 'OOMScoreAdjust=-500' "templates/$u.tpl" && ok "$u: OOMScoreAdjust=-500" || bad "$u 缺 OOMScoreAdjust"; done
 for v in REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh || bad "$v 未持久化"; done; ok "审计修复新变量都在 STATE_VARS"
 for t in apply-host-tune tidy-backups; do bash -n "tools/$t.sh" && "tools/$t.sh" --help >/dev/null 2>&1 && ok "tools/$t.sh 语法 + --help" || bad "tools/$t.sh"; done
-D="$T/tidy"; mkdir -p "$D/edge"; for h in 01 02 03 04; do mkdir "$D/edge-backup-routemon-20261030-${h}0000"; touch -d "2026-10-30 $h:00" "$D/edge-backup-routemon-20261030-${h}0000"; done
-mkdir "$D/edge-backup-audit-20261001-000000"; touch -d "2026-10-01" "$D/edge-backup-audit-20261001-000000"; for i in 1 2 3 4 5; do echo x > "$D/edge/kit-prev-$i.tgz"; chmod 644 "$D/edge/kit-prev-$i.tgz"; touch -d "2026-10-2$i" "$D/edge/kit-prev-$i.tgz"; done
-TIDY_ROOT="$D" TIDY_EDGE_DIR="$D/edge" tools/tidy-backups.sh --check >/dev/null 2>&1 && [ "$(ls -d "$D"/edge-backup-* | wc -l)" = 5 ] && ok "tidy-backups --check 不删除" || bad "tidy-backups --check 改动了文件"
-TIDY_ROOT="$D" TIDY_EDGE_DIR="$D/edge" tools/tidy-backups.sh --apply >/dev/null 2>&1
-[ ! -e "$D/edge-backup-routemon-20261030-010000" ] && [ -e "$D/edge-backup-routemon-20261030-040000" ] && [ -e "$D/edge-backup-audit-20261001-000000" ] && [ "$(ls "$D/edge" | wc -l)" = 3 ] && [ ! -e "$D/edge/kit-prev-1.tgz" ] && [ "$(stat -c %a "$D/edge/kit-prev-5.tgz")" = 600 ] && ok "tidy-backups: 每类留最新 3 份、audit 永远保留、权限收紧 600" || bad "tidy-backups 行为"
+D="$T/tidy"; mkdir -p "$D/skyline"; for h in 01 02 03 04; do mkdir "$D/skyline-backup-routemon-20261030-${h}0000"; touch -d "2026-10-30 $h:00" "$D/skyline-backup-routemon-20261030-${h}0000"; done
+mkdir "$D/skyline-backup-audit-20261001-000000"; touch -d "2026-10-01" "$D/skyline-backup-audit-20261001-000000"; for i in 1 2 3 4 5; do echo x > "$D/skyline/kit-prev-$i.tgz"; chmod 644 "$D/skyline/kit-prev-$i.tgz"; touch -d "2026-10-2$i" "$D/skyline/kit-prev-$i.tgz"; done
+mkdir -p "$T/tidy-managed"; printf 'SKYLINE_SCHEMA=2\n' > "$T/tidy-managed/state.env"
+SKYLINE_DIR="$T/tidy-managed" TIDY_ROOT="$D" TIDY_SKYLINE_DIR="$D/skyline" tools/tidy-backups.sh --check >/dev/null 2>&1 && [ "$(ls -d "$D"/skyline-backup-* | wc -l)" = 5 ] && ok "tidy-backups --check 不删除" || bad "tidy-backups --check 改动了文件"
+SKYLINE_DIR="$T/tidy-managed" TIDY_ROOT="$D" TIDY_SKYLINE_DIR="$D/skyline" tools/tidy-backups.sh --apply >/dev/null 2>&1
+[ ! -e "$D/skyline-backup-routemon-20261030-010000" ] && [ -e "$D/skyline-backup-routemon-20261030-040000" ] && [ -e "$D/skyline-backup-audit-20261001-000000" ] && [ "$(ls "$D/skyline" | wc -l)" = 3 ] && [ ! -e "$D/skyline/kit-prev-1.tgz" ] && [ "$(stat -c %a "$D/skyline/kit-prev-5.tgz")" = 600 ] && ok "tidy-backups: 每类留最新 3 份、audit 永远保留、权限收紧 600" || bad "tidy-backups 行为"
 
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }

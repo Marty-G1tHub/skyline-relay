@@ -2,14 +2,14 @@
 
 所有选项都是独立开关，默认值不改变线上行为（`UP_MBPS/DOWN_MBPS` 默认值改为 0/0 除外，它只影响新生成的客户端文件）。
 不开时服务器渲染与基线提交逐字节一致，由 `scripts/test-local.sh` 断言。每个已部署机器上的开关工具都会先备份到
-`/root/edge-backup-<项>-<时间>`，再改动、校验，失败时自动回滚；工具不改 sshd，也不动 nft 的 SSH 规则。
+`/root/skyline-backup-<项>-<时间>`，再改动、校验，失败时自动回滚；工具不改 sshd，也不动 nft 的 SSH 规则。
 
 ## 1. fq flow_limit（`--fq-flow-limit N` / `tools/apply-fq-tune.sh`）
 
 - **问题**：网卡默认 qdisc 是 `mq` + 每队列 `fq`，fq 默认每流最多排 100 个包。HY2(QUIC/UDP) 单流突发超过时，fq 直接丢包：
   `tc -s qdisc` 的 `flows_plimit` 增长，同时 `/proc/net/snmp` 的 `Udp SndbufErrors` 等量增长（本机发包被丢，不是线路丢包）。
-- **做法**：systemd oneshot `edge-fq-tune.service`（After=network-online，`RemainAfterExit`，ExecStop 恢复 100）调用
-  `/usr/local/sbin/edge-fq-tune.sh apply`。对默认路由网卡上每个 fq 用 `tc qdisc replace` 设 `flow_limit N`，保留 limit/buckets/quantum 等原值；幂等（已是 N 则不动）。
+- **做法**：systemd oneshot `skyline-fq-tune.service`（After=network-online，`RemainAfterExit`，ExecStop 恢复 100）调用
+  `/usr/local/sbin/skyline-fq-tune.sh apply`。对默认路由网卡上每个 fq 用 `tc qdisc replace` 设 `flow_limit N`，保留 limit/buckets/quantum 等原值；幂等（已是 N 则不动）。
 - **内核坑**：mq 根是内核默认的 `0:` 句柄时，`tc` 无法按 `parent 0:N` 定位子队列（`change`/`replace` 都失败）。脚本会先执行
   `tc qdisc replace dev <dev> root handle 1: mq`，再逐个替换 `parent 1:N`。**这会把 fq 统计计数清零**（`flows_plimit` 从 0 重新累计；`SndbufErrors` 是内核全局计数，不清零）。
 - 命令：`tools/apply-fq-tune.sh --check`（只读：当前 flow_limit、flows_plimit 累计、UDP SndbufErrors）/ `--apply [N]` / `--disable`。
@@ -40,7 +40,7 @@
 
 - 独立服务 `xray-salamander`，独立配置 `/usr/local/etc/xray/salamander.json`：单个 hysteria 入站 + `finalmask` salamander 混淆，路由与出站（WARP 分流、fail-closed）与主 xray 完全一致；主 xray（HY2 443 / 备用端口 / 跳跃段）不受影响。
 - 默认端口建议 20443/udp。`--prepare` 只装配置与单元并生成混淆密码（存 secrets）：服务 disabled、端口无监听、nft 不放行。
-- **启用**：`/root/edge/kit/tools/salamander.sh --enable`（校验 nft 无漂移 → `nft -c` → 备份 → 启动服务 → 确认 active 且 UDP 端口在监听 → 加载只多一条 UDP 放行的 nft → 确认 SSH 放行规则仍在 → 失败回滚；之后建议跑 verify-edge.sh）。云面板防火墙另需放行该端口。
+- **启用**：`/root/skyline/kit/tools/salamander.sh --enable`（校验 nft 无漂移 → `nft -c` → 备份 → 启动服务 → 确认 active 且 UDP 端口在监听 → 加载只多一条 UDP 放行的 nft → 确认 SSH 放行规则仍在 → 失败回滚；之后建议跑 verify-skyline.sh）。云面板防火墙另需放行该端口。
 - **停用**：`tools/salamander.sh --disable`（停服务、撤销那一条 nft 规则，配置保留）。
 - 客户端：`gen-clients.sh` 在 `SALAMANDER_PORT` 非空时另出 `openclash-salamander.yaml` / `singbox-salamander.json` / `hy2-salamander.txt`（有 `--provider` 时还有 `<Provider>-hy2-salamander.*`），节点名带 `SALAMANDER-STANDBY`，文件头注明"冷备"；不会混进主配置，`--publish` 订阅也不发布。
 - 何时用：主 HY2 被 QoS/封锁（UDP 443 与跳跃段都差）时临时启用；Salamander 不是"不会被封"的保证，只是换一种流量外观。
@@ -49,7 +49,7 @@
 
 - nexttrace 官方 release，版本与 sha256 钉死在 `config/versions.env`；每晚 `MONITOR_CALENDAR`（默认 `*-*-* 21:00:00 Asia/Shanghai`，晚高峰）对 `MONITOR_TARGETS` 依次跑：路由表（每跳 3 次）、MTR 报告（每跳 20 次）、ping 60 次（0.5 秒间隔），末尾记录 fq `flows_plimit` 与 UDP 错误计数快照，以及 warp-svc 内存（RSS/PSS/Swap，读 `/proc/<pid>/smaps_rollup`）+ 系统 MemAvailable / 已用 swap。
 - 低负载：`Nice=10`、`IOSchedulingClass=idle`、flock 防重入；一次约 1~2 分钟。
-- 日志：`/root/edge/monitor/<北京日期>.log`（600，目录 700）+ `summary.tsv`（时间、目标、发送、丢包、min/avg/max/mdev、跳数）；保留 `MONITOR_KEEP_DAYS`（默认 30）天；`warp-mem.tsv`（600）每次一行 warp-svc 内存趋势，用来判断 warp-svc 是否持续膨胀。**只记录，不自动重启 warp-svc**（重启会断 AI/Google 分流几秒；是否处理由人看趋势决定）。
+- 日志：`/root/skyline/monitor/<北京日期>.log`（600，目录 700）+ `summary.tsv`（时间、目标、发送、丢包、min/avg/max/mdev、跳数）；保留 `MONITOR_KEEP_DAYS`（默认 30）天；`warp-mem.tsv`（600）每次一行 warp-svc 内存趋势，用来判断 warp-svc 是否持续膨胀。**只记录，不自动重启 warp-svc**（重启会断 AI/Google 分流几秒；是否处理由人看趋势决定）。
 - **目标选择**：用户所在城市运营商的稳定 DNS / 骨干 IP，且要回 ICMP（不回 ICMP 的节点 ping 会 100% 丢包，没有意义）；**不要用用户家宽 IP**（会变，也会暴露）。目标只写进 VPS 的 state.env，不进仓库。
 - 命令：`--status`（下次运行、最近摘要）/ `--enable --targets A[,B]` / `--run-now` / `--disable`（删 timer 与脚本，日志保留）。
 
@@ -59,13 +59,13 @@
 - 一次性接管：`tools/speedtest-port.sh --setup --port 9527 --service tracewing`：
   - 先查 nft 漂移；
   - 把端口从 `EXTRA_TCP_PORTS` / `EXTRA_UDP_PORTS` 移出，写入 `SPEEDTEST_PORT` / `SPEEDTEST_SERVICE`；
-  - 重渲染 nft，依次 `nft -c`、备份 `/root/edge-backup-speedtest-<ts>`、加载；确认 SSH 放行规则仍在，失败自动回滚；
+  - 重渲染 nft，依次 `nft -c`、备份 `/root/skyline-backup-speedtest-<ts>`、加载；确认 SSH 放行规则仍在，失败自动回滚；
   - 最后 `systemctl disable --now` 该服务。
 - 测速时：`tools/speedtest-port.sh --open [--minutes 120]`（1..720 分钟）。
   - 打开窗口 = `systemctl start`（不 enable）+ 两条带 `speedtest-window` 注释的**运行时** nft 规则（不写 `/etc/nftables.conf`），再用 `systemd-run` 定时到点 `--close`。
   - 用完可立即关：`--close`（按 handle 删规则 + `disable --now` + 取消定时）。
   - 重启 VPS、重跑 deploy、其它工具 `nft -f`，都会让窗口提前关闭，这是安全方向。重新 `--open` 即可。
-- 状态：`--status`。`verify-edge.sh` 断言：端口不在 `/etc/nftables.conf`，服务未自启。窗口开着时只给 WARN。
+- 状态：`--status`。`verify-skyline.sh` 断言：端口不在 `/etc/nftables.conf`，服务未自启。窗口开着时只给 WARN。
 - 校验：`SPEEDTEST_PORT` 不能与 SSH / HY2 / 备用 / REALITY / `EXTRA_*_PORTS` 重复（重跑 deploy 带 `--extra-*-ports 9527` 会被拒绝，避免又被常开）。
 
 ## 5d. 客户端自动切换组（`CLIENT_AUTO_GROUP`，默认 1）与 REALITY 后量子测试节点（`REALITY_PQ_TEST`，默认 0）
@@ -87,12 +87,12 @@
   - yaml 节点名去掉 `<Provider>-` 前缀；REALITY / PQ 基名取 `CLASH_REALITY_NAME`（空 = `VLESS-REALITY`）；PQ 节点名 = `<REALITY 名>-PQ`。
   - 组名为 `AUTO`，成员按「抗封 + 低延迟」排序：HOP → PQ → HY2 → REALITY（PQ 需 `REALITY_PQ_TEST=1`）；PROXY 手选顺序不变。
   - `PROXY` = AUTO、HY2、HOP、REALITY、PQ、DIRECT。凭据、端口、规则与 classic 一致。
-- `CLASH_REALITY_NAME`：**yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`）。带 `--provider` 时 json 与链接为 `<Provider>-<此名>`，plain yaml 无前缀。**以后生成订阅文件必须规范命名，禁止无故出现 EDGE**（地区后缀如 `-LA` 用本变量显式指定；HY2 默认 `HY2-WARP`（HOP = `HY2-WARP-HOP`，冷备 = `HY2-WARP-SALAMANDER-STANDBY`），地区名用 `--node-name`，如 `HY2-LA-WARP`；state.env 里已有的 `NODE_NAME` 照旧生效）。
+- `CLASH_REALITY_NAME`：**yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`）。带 `--provider` 时 json 与链接为 `<Provider>-<此名>`，plain yaml 无前缀。**以后生成订阅文件必须规范命名，禁止无故出现 SKYLINE**（地区后缀如 `-LA` 用本变量显式指定；HY2 默认 `HY2-WARP`（HOP = `HY2-WARP-HOP`，冷备 = `HY2-WARP-SALAMANDER-STANDBY`），地区名用 `--node-name`，如 `HY2-LA-WARP`；state.env 里已有的 `NODE_NAME` 照旧生效）。
 - 改 state 后：`gen-clients.sh --provider <名>` 重新生成，客户端重新导入 yaml / json / 链接。
 
 ## 校验
 
-- `verify-edge.sh` 的"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
+- `verify-skyline.sh` 的"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
 - `scripts/test-local.sh`：默认渲染与基线逐字节一致；全选项 dry-run 的渲染内容；11 个非法参数用例；冷备 nft 只多一条规则；客户端默认无 up/down、跳跃间隔与冷备文件，AUTO 组成员/顺序/健康检查、`CLIENT_AUTO_GROUP=0` 与旧输出一致、PQ 测试节点隔离，测速端口不进 nft 与端口冲突校验，并用 mihomo -t / sing-box check 校验。
 
 ## 5e. 首次审计修复项（2026-10）

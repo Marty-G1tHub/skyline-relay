@@ -1,5 +1,5 @@
 [Unit]
-Description=skyline-relay independent VLESS WebSocket backup
+Description=skyline-relay独立VLESS与WebSocket备用
 After=network-online.target
 [Service]
 User=xray

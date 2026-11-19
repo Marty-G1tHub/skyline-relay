@@ -1,5 +1,5 @@
 [Unit]
-Description=Xray Service
+Description=Xray主力服务
 Documentation=https://xtls.github.io/
 After=network.target nss-lookup.target
 

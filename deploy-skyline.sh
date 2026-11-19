@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # skyline-relay 一键部署
-#   一条命令装全套（全新 Ubuntu 上 `./deploy-edge.sh --ssh-port <端口>` 即可，全部默认值 = 作者线上状态）：
+#   一条命令装全套（全新 Ubuntu 上 `./deploy-skyline.sh --ssh-port <端口>` 即可，全部默认值 = 作者线上状态）：
 #   Xray HY2（UDP 443 + 备用 UDP 24443，masquerade 反代真实 HTTP/3 站点，LE 证书 <IP>.sslip.io + 续期/到期告警）
-#   + 端口跳跃（UDP 25000-29999 → 443，nft inet edge_nat）+ 独立普通 TLS/WS 备用（默认 quick 临时测试；REALITY 仅明确选择）
+#   + 端口跳跃（UDP 25000-29999 → 443，nft inet skyline_nat）+ 独立普通 TLS/WS 备用（默认 quick 临时测试；REALITY 仅明确选择）
 #   + WARP 本地代理 127.0.0.1:40000（AI 域名 TCP→WARP / UDP 丢弃，Xray 与 sing-box 都 fail-closed；可选 --google-via-warp 把 Google 全家也这样处理）
 #   + nftables 默认拒绝 + Fail2ban + SSH 加固 + sysctl 调优 + unattended-upgrades
-#   结束时自动：verify-edge.sh（含 REALITY 与 HY2 的回环客户端端到端）→ gen-clients.sh（客户端文件写到 /root/edge/clients，权限 600）
+#   结束时自动：verify-skyline.sh（含 REALITY 与 HY2 的回环客户端端到端）→ gen-clients.sh（客户端文件写到 /root/skyline/clients，权限 600）
 # 幂等：可重复运行；已满足的步骤跳过。必须 root，在目标 VPS 上运行（Ubuntu 22.04/24.04，Debian 12）。
-# 用法见 ./deploy-edge.sh --help 与 README.md
+# 用法见 ./deploy-skyline.sh --help 与 README.md
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
 
 usage() { cat <<'USAGE'
-deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40022 ./deploy-edge.sh）
+deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40022 ./deploy-skyline.sh）
 
   --server-ip IP          服务器公网 IP（默认自动探测）
   --domain NAME           证书域名（默认 <IP 用-连接>.sslip.io）
   --ssh-port N|random     新 SSH 端口（默认 random：首次随机，之后沿用 state.env）
   --hy2-port N            HY2 UDP 端口（默认 443）
-  --hy2-password STR      HY2 密码（默认：已有则沿用，否则生成 40 位 hex，存 /root/edge/secrets）
+  --hy2-password STR      HY2 密码（默认：已有则沿用，否则生成 40 位 hex，存 /root/skyline/secrets）
   --static-socks H:P[:U:PASS]   可选：固定 SOCKS5 上游，Claude/Anthropic 固定走它（fail-closed）
   --acme-email MAIL       Let's Encrypt 账号邮箱（默认 admin@<domain>）
   --fallback-port N       HY2 备用 UDP 端口（全新部署默认 24443）；验证 443 OK 后可用 tools/drop-fallback.sh 删除
@@ -32,7 +32,7 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
   --access-log on|off     xray 访问日志（默认 off：不记录谁访问了什么；排障时可临时 on）
   --hop-range A-B         端口跳跃：把 UDP A-B 重定向到 HY2 端口，并在客户端配置里附加 -HOP 节点（全新部署默认 25000-29999）
   --no-hop                全新部署时不开端口跳跃
-  --extra-tcp-ports L     额外放行的入站 TCP 端口（逗号分隔，如 9527）；写入 nft inet edge 并记入 state.env，重跑保持（给同机其它服务用，如测速端）
+  --extra-tcp-ports L     额外放行的入站 TCP 端口（逗号分隔，如 9527）；写入 nft inet skyline 并记入 state.env，重跑保持（给同机其它服务用，如测速端）
   --extra-udp-ports L     额外放行的入站 UDP 端口（逗号分隔）
   --no-extra-ports        清空额外放行端口
   --no-subscription       停用并关闭已启用的订阅端点（切到 REALITY 前用）
@@ -49,12 +49,12 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
   以下三项默认全部关闭、互相独立（记入 state.env，重跑保持；已部署机器单独开关用 tools/apply-stream-tune.sh，不动 sshd/fail2ban/nft）：
   --stream-tune           通用长连接保活（行情/WebSocket 等长时间挂着的连接）：Xray connIdle 1800s、两核 TCP keepalive 30s/15s。STREAM_TUNE
   --no-stream-tune        关闭
-  --tcp-tune              通用 TCP sysctl（/etc/sysctl.d/99-edge-tcp.conf：空闲不慢启动、MTU 探测、keepalive、16MB 缓冲上限）。TCP_TUNE
+  --tcp-tune              通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf：空闲不慢启动、MTU 探测、keepalive、16MB 缓冲上限）。TCP_TUNE
   --no-tcp-tune           关闭（删文件并恢复启用前的 sysctl 值）
   --rithmic-pin           Rithmic/ATAS 专用：config/direct-pin-*.txt 钉死本机 direct（排在 WARP 规则前），
                           gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（规则指向 PROXY）。不用 Rithmic 不要开。RITHMIC_PIN
   --no-rithmic-pin        关闭
-  --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $EDGE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
+  --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $SKYLINE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
   --no-auto-updates       不启用 unattended-upgrades（默认启用：仅安全更新、不自动重启、不动 cloudflare-warp）
   --no-ssh-hardening      不写 sshd 加固 drop-in（X11/转发/MaxAuthTries/LoginGraceTime/ClientAlive）
   --key-only              关闭 SSH 密码/键盘交互登录、root 仅允许密钥（写 sshd_config.d/05-key-only.conf；记入 state.env，重跑保持）。
@@ -65,15 +65,15 @@ deploy-edge.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40
   --up-mbps N / --down-mbps N  客户端 HY2 声明带宽（默认 0/0 = 不写，客户端走 BBR，推荐；>0 = Brutal 固定速率，只适合确知瓶颈带宽的线路；记入 state.env）
   --hop-interval S        客户端端口跳跃间隔：30（默认，固定秒数）或 20-60（随机区间，需 mihomo>=1.19.24 / sing-box>=1.14.0；旧客户端会报错）。HOP_INTERVAL
   --fq-flow-limit N       开机后把网卡 fq qdisc 的 flow_limit 调到 N（推荐 1000；内核默认 100，HY2 单流突发易被 fq 丢包）。FQ_FLOW_LIMIT；单独开关用 tools/apply-fq-tune.sh
-  --no-fq-flow-limit      关闭（停用 edge-fq-tune 并恢复 100）
+  --no-fq-flow-limit      关闭（停用 skyline-fq-tune 并恢复 100）
   --reality-dest-backup HOST  记录 REALITY 备用伪装目标（不切换；tools/switch-reality-dest.sh --apply 一键切换）。REALITY_DEST_BACKUP
   --salamander-port N     准备 HY2+Salamander 冷备（独立服务 xray-salamander + 独立 UDP 端口；默认不启用、端口不开）。SALAMANDER_PORT
   --salamander-enable / --salamander-disable  冷备启用（服务运行 + nft 放行）/ 停用。SALAMANDER_ENABLE；单独开关用 tools/salamander.sh
   --no-salamander         移除冷备（停服务、删配置；SALAMANDER_PORT 清空）
-  --route-monitor         每晚回程监测（nexttrace 官方版 sha256 钉死 + ping；/root/edge/monitor，保留 30 天）。ROUTE_MONITOR；需要 --monitor-targets
+  --route-monitor         每晚回程监测（nexttrace 官方版 sha256 钉死 + ping；/root/skyline/monitor，保留 30 天）。ROUTE_MONITOR；需要 --monitor-targets
   --monitor-targets L     监测目标，逗号分隔（稳定的运营商骨干/DNS IP，不要用家宽 IP）
   --monitor-calendar C    systemd OnCalendar（默认 "*-*-* 21:00:00 Asia/Shanghai"）   --no-route-monitor  关闭
-  --cert-alert-days N     证书剩余天数低于 N 时 edge-cert-check 告警（默认 14）
+  --cert-alert-days N     证书剩余天数低于 N 时 skyline-cert-check 告警（默认 14）
   --cert-renew-at HH:MM   证书续期 cron 时刻（北京时间，每天一次；默认 04:07）。CERT_RENEW_AT
   --reality-client-pq     OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（与真 Chrome 一致）。REALITY_CLIENT_PQ
   --client-health S,MS    自动切换组健康检查间隔(秒),超时(毫秒)（默认 300,3000；推荐 120,1500）。CLIENT_HEALTH_INTERVAL/TIMEOUT
@@ -175,8 +175,9 @@ done
 [ "${SSH_PORT:-}" = random ] && unset SSH_PORT
 
 [ "$DRY_RUN" = 1 ] || { [ "$(id -u)" -eq 0 ] || die "需要 root"; }
-[ "$DRY_RUN" = 1 ] && EDGE_DIR="${EDGE_DIR_DRY:-$(mktemp -d)}" && STATE_FILE="$EDGE_DIR/state.env" && SECRETS_FILE="$EDGE_DIR/secrets"
+[ "$DRY_RUN" = 1 ] && SKYLINE_DIR="${SKYLINE_DIR_DRY:-$(mktemp -d)}" && STATE_FILE="$SKYLINE_DIR/state.env" && SECRETS_FILE="$SKYLINE_DIR/secrets"
 load_state
+[ "$DRY_RUN" = 1 ] || install_target_guard
 # 一键默认值（只在“全新部署”= 还没有 state.env 时生效；已部署的机器保持 state 里记录的选择，所以用过 drop-fallback / 关过跳跃的不会被重新打开）：
 #   HY2 主力：备用端口 24443、端口跳跃 25000-29999；REALITY 仅显式开启；普通 TLS/WS 备用默认 quick 临时模式。
 #   显式传了对应参数/--no-* 的以参数为准（用 ${VAR+x} 区分“没设”与“设成空”）。
@@ -208,7 +209,7 @@ if [ "$DRY_RUN" = 0 ]; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl openssl jq ca-certificates iproute2 python3 >/dev/null
 fi
 resolve_params
-log "Policy: HY2 primary; TLS/WS backup=$WS_BACKUP_MODE; REALITY=$REALITY_ENABLE"
+log "策略：HY2主力；TLS/WS备用=$WS_BACKUP_MODE; REALITY=$REALITY_ENABLE"
 if [ -z "${SSH_PORT:-}" ]; then SSH_PORT=$(pick_random_ssh_port); log "SSH 端口随机选定: $SSH_PORT"; fi
 is_valid_port "$SSH_PORT" || die "SSH_PORT 非法: $SSH_PORT"
 case "$SSH_PORT" in 22) die "SSH_PORT 不能是 22";; "$HY2_PORT") die "SSH_PORT 不能等于 HY2_PORT";; 443) die "SSH_PORT 不能是 443";; esac
@@ -220,7 +221,7 @@ if [ -n "$SALAMANDER_PORT" ] && [ -z "${SALAMANDER_PASSWORD:-}" ]; then SALAMAND
 [ "$SKIP_WARP" = 1 ] && [ "$GOOGLE_VIA_WARP" = 1 ] && warn "--skip-warp + --google-via-warp: Google 全家也将 fail-closed（不可达），直到安装 WARP"
 [ "$GOOGLE_VIA_WARP" = 1 ] && log "Google 全家域名走 WARP（TCP，fail-closed；UDP/QUIC 丢弃）：config/google-domains.txt"
 CERT_DIR="/etc/xray/certs/$DOMAIN"
-SUB_ROOT="/var/lib/edge-sub"
+SUB_ROOT="/var/lib/skyline-sub"
 
 # SSH 过渡状态: 默认保留 22 直到确认新端口可用
 SSH_TRANSITION=1
@@ -253,7 +254,7 @@ if [ "$DRY_RUN" = 1 ]; then
   else warn "  未安装 xray，跳过 xray -test"; fi
   if [ -f "$RENDER_DIR/etc/sing-box-reality/config.json" ]; then
     if command -v sing-box >/dev/null; then
-      sing-box check -c "$RENDER_DIR/etc/sing-box-reality/config.json" >"$EDGE_DIR/sbc.out" 2>&1 || { cat "$EDGE_DIR/sbc.out" >&2; die "sing-box check (REALITY) 失败"; }
+      sing-box check -c "$RENDER_DIR/etc/sing-box-reality/config.json" >"$SKYLINE_DIR/sbc.out" 2>&1 || { cat "$SKYLINE_DIR/sbc.out" >&2; die "sing-box check (REALITY) 失败"; }
       log "  sing-box check OK (REALITY)"
     else warn "  未安装 sing-box，跳过 sing-box check"; fi
   fi
@@ -262,8 +263,8 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-mkdir -p "$EDGE_DIR"; chmod 755 "$EDGE_DIR"
-BACKUP_DIR="$EDGE_DIR/backup/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$SKYLINE_DIR"; chmod 755 "$SKYLINE_DIR"
+BACKUP_DIR="$SKYLINE_DIR/backup/$(date +%Y%m%d-%H%M%S)"
 CHANGED=0
 
 # install_file SRC DST MODE OWNER:GROUP  —— 内容相同则跳过；不同则备份旧文件再覆盖
@@ -298,26 +299,26 @@ if dpkg -s cloudflare-warp >/dev/null 2>&1; then apt-mark hold cloudflare-warp >
 if [ "${AUTO_UPDATES:-1}" = 1 ]; then
   step "1b 自动安全更新 (unattended-upgrades: 仅 security、不自动重启)"
   install_file "$R/etc/apt/apt.conf.d/20auto-upgrades" /etc/apt/apt.conf.d/20auto-upgrades 644 || true
-  install_file "$R/etc/apt/apt.conf.d/52edge-unattended" /etc/apt/apt.conf.d/52edge-unattended 644 || true
+  install_file "$R/etc/apt/apt.conf.d/52skyline-unattended" /etc/apt/apt.conf.d/52skyline-unattended 644 || true
   systemctl enable --now unattended-upgrades.service >/dev/null 2>&1 || true
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
-elif [ -e /etc/apt/apt.conf.d/52edge-unattended ]; then warn "  --no-auto-updates：已存在的 52edge-unattended 保持不动"; fi
+elif [ -e /etc/apt/apt.conf.d/52skyline-unattended ]; then warn "  --no-auto-updates：已存在的 52skyline-unattended 保持不动"; fi
 
 # ---------- 2. sysctl BBR ----------
 step "2/10 BBR + UDP 缓冲/队列/conntrack 调优"
 install_file "$R/etc/sysctl.d/99-bbr.conf" /etc/sysctl.d/99-bbr.conf 644 || true
 sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || warn "  BBR 未能立即生效（容器/内核不支持？）"
-install_file "$R/etc/modules-load.d/edge-conntrack.conf" /etc/modules-load.d/edge-conntrack.conf 644 || true
+install_file "$R/etc/modules-load.d/skyline-conntrack.conf" /etc/modules-load.d/skyline-conntrack.conf 644 || true
 modprobe nf_conntrack >/dev/null 2>&1 || true
-install_file "$R/etc/sysctl.d/99-edge-net.conf" /etc/sysctl.d/99-edge-net.conf 644 || true
-sysctl -p /etc/sysctl.d/99-edge-net.conf >/dev/null 2>&1 || warn "  部分网络 sysctl 未能立即生效（容器内常见；真机应全部生效）"
+install_file "$R/etc/sysctl.d/99-skyline-net.conf" /etc/sysctl.d/99-skyline-net.conf 644 || true
+sysctl -p /etc/sysctl.d/99-skyline-net.conf >/dev/null 2>&1 || warn "  部分网络 sysctl 未能立即生效（容器内常见；真机应全部生效）"
 # 主机稳定性/精简（默认全关）：SWAP_MB / JOURNAL_MAX / LEAN_SERVICES
 swap_apply "$R"; journald_apply "$R"; lean_apply
-if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-edge-tcp.conf"; log "  TCP_TUNE=1: 99-edge-tcp.conf 已应用"
+if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-skyline-tcp.conf"; log "  TCP_TUNE=1: 99-skyline-tcp.conf 已应用"
 else tcp_tune_remove; fi
 if [ "$FQ_FLOW_LIMIT" != 0 ]; then
-  for f in usr/local/sbin/edge-fq-tune.sh etc/systemd/system/edge-fq-tune.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
-  fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: edge-fq-tune 已启用（$(/usr/local/sbin/edge-fq-tune.sh status | tail -1)）"
+  for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
+  fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: skyline-fq-tune 已启用（$(/usr/local/sbin/skyline-fq-tune.sh status | tail -1)）"
 else fq_tune_remove; fi
 
 # ---------- 3. Xray ----------
@@ -354,7 +355,7 @@ fi
 install -d -m 700 -o xray -g xray /var/log/xray
 install -d -m 750 -o root -g xray /usr/local/etc/xray
 install -d -m 755 /etc/xray /etc/xray/certs "$CERT_DIR"
-install_file "$R/etc/logrotate.d/xray-edge" /etc/logrotate.d/xray-edge 644 || true
+install_file "$R/etc/logrotate.d/xray-skyline" /etc/logrotate.d/xray-skyline 644 || true
 if install_file "$R/etc/systemd/system/xray.service" /etc/systemd/system/xray.service 644; then systemctl daemon-reload; fi
 systemctl enable xray >/dev/null 2>&1
 
@@ -433,17 +434,17 @@ if [ "$SKIP_SSH" = 1 ]; then log "  --skip-ssh：不改 sshd"; else
   SSH_UNIT=ssh; systemctl cat ssh.service >/dev/null 2>&1 || SSH_UNIT=sshd
   [ -d /etc/ssh/sshd_config.d ] || die "sshd 缺少 sshd_config.d（不支持的 OpenSSH 配置）"
   grep -qE '^\s*Include\s+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config || { cp -p /etc/ssh/sshd_config "$BACKUP_DIR.sshd_config" 2>/dev/null || true; sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config; }
-  [ -f /etc/ssh/sshd_config.bak.edge ] || cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.edge
+  [ -f /etc/ssh/sshd_config.bak.skyline ] || cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.skyline
   # Port 是累加的：主文件里写死的 Port 必须注释掉，否则 22 一直在（关 22 阶段才做）
   if [ "$SSH_TRANSITION" = 0 ]; then
     if grep -qE '^\s*Port\s' /etc/ssh/sshd_config; then
-      sed -i -E 's/^(\s*Port\s.*)$/#\1  (moved to sshd_config.d\/10-edge-port.conf by skyline-relay)/' /etc/ssh/sshd_config; CHANGED=1
+      sed -i -E 's/^(\s*Port\s.*)$/#\1  (moved to sshd_config.d\/10-skyline-port.conf by skyline-relay)/' /etc/ssh/sshd_config; CHANGED=1
     fi
-    for f in /etc/ssh/sshd_config.d/*.conf; do [ "$f" = /etc/ssh/sshd_config.d/10-edge-port.conf ] && continue; grep -qE '^\s*Port\s' "$f" 2>/dev/null && warn "  $f 里还有 Port 指令，可能让 sshd 继续监听其它端口"; done
+    for f in /etc/ssh/sshd_config.d/*.conf; do [ "$f" = /etc/ssh/sshd_config.d/10-skyline-port.conf ] && continue; grep -qE '^\s*Port\s' "$f" 2>/dev/null && warn "  $f 里还有 Port 指令，可能让 sshd 继续监听其它端口"; done
   fi
-  install_file "$R/etc/ssh/sshd_config.d/10-edge-port.conf" /etc/ssh/sshd_config.d/10-edge-port.conf 644 || true
-  if [ "$SSH_HARDEN" = 1 ]; then install_file "$R/etc/ssh/sshd_config.d/20-edge-hardening.conf" /etc/ssh/sshd_config.d/20-edge-hardening.conf 644 || true
-  else warn "  --no-ssh-hardening：不写 20-edge-hardening.conf"; fi
+  install_file "$R/etc/ssh/sshd_config.d/10-skyline-port.conf" /etc/ssh/sshd_config.d/10-skyline-port.conf 644 || true
+  if [ "$SSH_HARDEN" = 1 ]; then install_file "$R/etc/ssh/sshd_config.d/20-skyline-hardening.conf" /etc/ssh/sshd_config.d/20-skyline-hardening.conf 644 || true
+  else warn "  --no-ssh-hardening：不写 20-skyline-hardening.conf"; fi
   mkdir -p /run/sshd  # sshd -t 需要特权分离目录（ssh.service 未启动时不存在）
   sshd -t || die "sshd 配置校验失败（已备份于 $BACKUP_DIR），请检查"
   # 主文件若显式 PubkeyAuthentication no 而 drop-in 未生效 → 改成 yes（不关密码登录）
@@ -465,11 +466,11 @@ if [ "$SKIP_SSH" = 1 ]; then log "  --skip-ssh：不改 sshd"; else
   if [ "${KEY_ONLY:-0}" = 1 ]; then keyonly_apply; elif [ "$KEY_ONLY_OFF" = 1 ]; then keyonly_off; fi
   [ "$SSH_TRANSITION" = 0 ] && { SSH_CLOSED=1; save_state; log "  旧端口 22 已关闭（sshd 与 nftables 均不再放行；已建立的会话不受影响）"; }
 fi
-[ "$SSH_TRANSITION" = 1 ] && warn "SSH 仍同时监听 22 与 $SSH_PORT（过渡）。请在云厂商安全组放行 TCP $SSH_PORT，用新端口登录成功后，运行: ./deploy-edge.sh --close-ssh22"
+[ "$SSH_TRANSITION" = 1 ] && warn "SSH 仍同时监听 22 与 $SSH_PORT（过渡）。请在云厂商安全组放行 TCP $SSH_PORT，用新端口登录成功后，运行: ./deploy-skyline.sh --close-ssh22"
 
 # ---------- 6. Fail2ban ----------
 step "6/10 Fail2ban"
-install_file "$R/etc/fail2ban/jail.d/edge.local" /etc/fail2ban/jail.d/edge.local 644 || true
+install_file "$R/etc/fail2ban/jail.d/skyline.local" /etc/fail2ban/jail.d/skyline.local 644 || true
 systemctl enable fail2ban >/dev/null 2>&1
 systemctl restart fail2ban
 
@@ -516,9 +517,9 @@ fi
 
 # ---------- 8. 证书 ----------
 step "8/10 TLS 证书 ($DOMAIN)"
-install -m 700 -d "$EDGE_DIR"
-install_file "$R/root/edge/cert-reload.sh" "$EDGE_DIR/cert-reload.sh" 700 || true
-install_file "$R/root/edge/renew-cert.sh"  "$EDGE_DIR/renew-cert.sh" 755 || true
+install -m 700 -d "$SKYLINE_DIR"
+install_file "$R/root/skyline/cert-reload.sh" "$SKYLINE_DIR/cert-reload.sh" 700 || true
+install_file "$R/root/skyline/renew-cert.sh"  "$SKYLINE_DIR/renew-cert.sh" 755 || true
 CERT_OK=0
 if [ -s "$CERT_DIR/fullchain.pem" ] && [ -s "$CERT_DIR/key.pem" ] && openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -checkend $((30*86400)) >/dev/null 2>&1 \
    && openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -q "DNS:$DOMAIN"; then
@@ -529,14 +530,14 @@ if [ "$CERT_OK" = 0 ]; then
     warn "  --skip-cert：生成自签名证书（客户端 insecure=0 将无法验证！仅用于测试）"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN" \
       -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/fullchain.pem" 2>/dev/null
-    touch "$CERT_DIR/SELF_SIGNED"; "$EDGE_DIR/cert-reload.sh" || true
+    touch "$CERT_DIR/SELF_SIGNED"; "$SKYLINE_DIR/cert-reload.sh" || true
   else
     # DNS 必须指向本机
     resolved=$(getent ahostsv4 "$DOMAIN" | awk '{print $1; exit}' || true)
     [ "$resolved" = "$SERVER_IP" ] || die "域名 $DOMAIN 解析为 '${resolved:-空}'，不是 $SERVER_IP；请先修正 DNS（sslip.io 域名应自动解析）"
     # 443/tcp 必须空闲（tls-alpn-01 standalone）
     if ss -Hltn 'sport = :443' | grep -q .; then
-      if [ "${WITH_SUB:-0}" = 1 ] && systemctl is-active --quiet edge-sub; then systemctl stop edge-sub; SUB_RESTART=1
+      if [ "${WITH_SUB:-0}" = 1 ] && systemctl is-active --quiet skyline-sub; then systemctl stop skyline-sub; SUB_RESTART=1
       elif systemctl is-active --quiet sb-reality 2>/dev/null; then systemctl stop sb-reality; REALITY_RESTART=1
       else die "TCP 443 已被占用，tls-alpn-01 无法签发"; fi
     fi
@@ -551,9 +552,9 @@ if [ "$CERT_OK" = 0 ]; then
     $AC --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
     $AC --issue -d "$DOMAIN" --alpn --keylength ec-256 --server letsencrypt --accountemail "$ACME_EMAIL" \
       || { rc=$?; [ $rc -eq 2 ] || die "证书签发失败 (acme.sh rc=$rc)。常见原因: 安全组/防火墙未放行 TCP 443、域名解析不对、LE 限频"; }
-    $AC --install-cert -d "$DOMAIN" --ecc --fullchain-file "$CERT_DIR/fullchain.pem" --key-file "$CERT_DIR/key.pem" --reloadcmd "$EDGE_DIR/cert-reload.sh"
+    $AC --install-cert -d "$DOMAIN" --ecc --fullchain-file "$CERT_DIR/fullchain.pem" --key-file "$CERT_DIR/key.pem" --reloadcmd "$SKYLINE_DIR/cert-reload.sh"
     rm -f "$CERT_DIR/SELF_SIGNED"
-    [ "${SUB_RESTART:-0}" = 1 ] && systemctl start edge-sub || true
+    [ "${SUB_RESTART:-0}" = 1 ] && systemctl start skyline-sub || true
     [ "${REALITY_RESTART:-0}" = 1 ] && systemctl start sb-reality || true
   fi
   CHANGED=1
@@ -561,14 +562,14 @@ fi
 chgrp xray "$CERT_DIR/key.pem"; chmod 640 "$CERT_DIR/key.pem"; chmod 755 /etc/xray /etc/xray/certs "$CERT_DIR"
 # 续期 cron（root crontab，幂等）
 if [ "$SKIP_CERT" = 0 ]; then
-  CRON_LINE="$(cert_renew_cron_line "$EDGE_DIR")"   # 每天一次，CERT_RENEW_AT（默认北京时间 04:07，低峰）
+  CRON_LINE="$(cert_renew_cron_line "$SKYLINE_DIR")"   # 每天一次，CERT_RENEW_AT（默认北京时间 04:07，低峰）
   ( crontab -l 2>/dev/null | grep -vF "renew-cert.sh" || true; echo "$CRON_LINE" ) | crontab -
 fi
-# 证书续期失败告警：每天检查一次，剩余 < $CERT_ALERT_DAYS 天 → journald err 级别 + /var/lib/edge/cert-check.status
-install_file "$R/usr/local/sbin/edge-cert-check.sh" /usr/local/sbin/edge-cert-check.sh 700 || true
-for u in edge-cert-check.service edge-cert-check.timer; do install_file "$R/etc/systemd/system/$u" "/etc/systemd/system/$u" 644 || true; done
-systemctl daemon-reload; systemctl enable --now edge-cert-check.timer >/dev/null 2>&1
-/usr/local/sbin/edge-cert-check.sh || warn "  edge-cert-check: 证书状态告警（见 journalctl -t edge-cert-check）"
+# 证书续期失败告警：每天检查一次，剩余 < $CERT_ALERT_DAYS 天 → journald err 级别 + /var/lib/skyline/cert-check.status
+install_file "$R/usr/local/sbin/skyline-cert-check.sh" /usr/local/sbin/skyline-cert-check.sh 700 || true
+for u in skyline-cert-check.service skyline-cert-check.timer; do install_file "$R/etc/systemd/system/$u" "/etc/systemd/system/$u" 644 || true; done
+systemctl daemon-reload; systemctl enable --now skyline-cert-check.timer >/dev/null 2>&1
+/usr/local/sbin/skyline-cert-check.sh || warn "  skyline-cert-check: 证书状态告警（见 journalctl -t skyline-cert-check）"
 
 # ---------- 9. Xray 配置 → 测试 → 重启 ----------
 step "9/10 Xray 配置"
@@ -603,7 +604,7 @@ if [ -n "$SALAMANDER_PORT" ]; then
     log "  Salamander 冷备已启用: UDP $SALAMANDER_PORT"
   else
     systemctl disable --now xray-salamander >/dev/null 2>&1 || true
-    log "  Salamander 冷备已准备（未启用；启用: $EDGE_DIR/kit/tools/salamander.sh --enable）"
+    log "  Salamander 冷备已准备（未启用；启用: $SKYLINE_DIR/kit/tools/salamander.sh --enable）"
   fi
 elif [ -e /etc/systemd/system/xray-salamander.service ]; then
   systemctl disable --now xray-salamander >/dev/null 2>&1 || true
@@ -614,15 +615,15 @@ fi
 # 每晚回程监测（ROUTE_MONITOR）
 if [ "$ROUTE_MONITOR" = 1 ]; then
   nexttrace_install
-  install_file "$R/usr/local/sbin/edge-route-monitor.sh" /usr/local/sbin/edge-route-monitor.sh 700 || true
-  for u in edge-route-monitor.service edge-route-monitor.timer; do install_file "$R/etc/systemd/system/$u" "/etc/systemd/system/$u" 644 || true; done
-  install -d -m 700 "$EDGE_DIR/monitor"
-  systemctl daemon-reload; systemctl enable --now edge-route-monitor.timer >/dev/null 2>&1
-  log "  回程监测已启用（$MONITOR_CALENDAR；日志 $EDGE_DIR/monitor，保留 $MONITOR_KEEP_DAYS 天）"
-elif [ -e /etc/systemd/system/edge-route-monitor.timer ]; then
-  systemctl disable --now edge-route-monitor.timer >/dev/null 2>&1 || true
-  for f in usr/local/sbin/edge-route-monitor.sh etc/systemd/system/edge-route-monitor.service etc/systemd/system/edge-route-monitor.timer; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; rm -f "/$f"; }; done
-  systemctl daemon-reload; log "  已关闭回程监测（日志保留在 $EDGE_DIR/monitor）"; CHANGED=1
+  install_file "$R/usr/local/sbin/skyline-route-monitor.sh" /usr/local/sbin/skyline-route-monitor.sh 700 || true
+  for u in skyline-route-monitor.service skyline-route-monitor.timer; do install_file "$R/etc/systemd/system/$u" "/etc/systemd/system/$u" 644 || true; done
+  install -d -m 700 "$SKYLINE_DIR/monitor"
+  systemctl daemon-reload; systemctl enable --now skyline-route-monitor.timer >/dev/null 2>&1
+  log "  回程监测已启用（$MONITOR_CALENDAR；日志 $SKYLINE_DIR/monitor，保留 $MONITOR_KEEP_DAYS 天）"
+elif [ -e /etc/systemd/system/skyline-route-monitor.timer ]; then
+  systemctl disable --now skyline-route-monitor.timer >/dev/null 2>&1 || true
+  for f in usr/local/sbin/skyline-route-monitor.sh etc/systemd/system/skyline-route-monitor.service etc/systemd/system/skyline-route-monitor.timer; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; rm -f "/$f"; }; done
+  systemctl daemon-reload; log "  已关闭回程监测（日志保留在 $SKYLINE_DIR/monitor）"; CHANGED=1
 fi
 
 # 访问日志关闭(隐私)：清掉已有访问日志（覆写后删除轮转副本）
@@ -631,12 +632,11 @@ if [ "$ACCESS_LOG" = off ]; then
   for f in /var/log/xray/access.log.* /var/log/xray/access-reality.log.*; do [ -e "$f" ] && { shred -u "$f" 2>/dev/null || rm -f "$f"; log "  已销毁 $f"; }; done
 fi
 
-# 显式 --no-subscription：停掉并禁用 edge-sub（释放 TCP 443，REALITY 需要）
-if [ "${NO_SUB:-0}" = 1 ] && systemctl is-enabled edge-sub >/dev/null 2>&1; then systemctl disable --now edge-sub >/dev/null 2>&1; log "  已停用订阅端点 edge-sub（--no-subscription）"; CHANGED=1; fi
+# 显式 --no-subscription：停掉并禁用 skyline-sub（释放 TCP 443，REALITY 需要）
+if [ "${NO_SUB:-0}" = 1 ] && systemctl is-enabled skyline-sub >/dev/null 2>&1; then systemctl disable --now skyline-sub >/dev/null 2>&1; log "  已停用订阅端点 skyline-sub（--no-subscription）"; CHANGED=1; fi
 
 # ---------- 9b. REALITY 实例 (TCP 443, 附加节点；sing-box 服务端) ----------
-# 迁移：旧版工具包用 xray@reality 做 REALITY 服务端。Xray 的 REALITY 服务端会拒绝 sing-box 客户端，所以现在统一用 sing-box，
-# xray@reality 必须保持 masked（不能再被启动），旧的 xray reality.json（含私钥）与 xray@.service 模板一并清掉。
+# REALITY仅在明确要求时提供；已有旧版本必须独立迁移评审，禁止自动删配置或停服务。
 if [ "$REALITY_ENABLE" = 1 ]; then
   step "9b REALITY (sb-reality = sing-box, TCP $REALITY_PORT)"
   # 先确认伪装目标可达且支持 TLS1.3 + h2（否则 REALITY 握手回源会失败，且是被探测的特征）
@@ -647,17 +647,12 @@ if [ "$REALITY_ENABLE" = 1 ]; then
   if install_file "$R/etc/systemd/system/sb-reality.service" /etc/systemd/system/sb-reality.service 644; then systemctl daemon-reload; fi
   if install_file "$T" /etc/sing-box-reality/config.json 640 root:xray; then RE_CHANGED=1; else RE_CHANGED=0; fi
   rm -f "$T"
-  # 旧 xray@reality：停掉并 mask（先于 sb-reality 启动，释放 TCP 443）
-  if systemctl is-active --quiet xray@reality 2>/dev/null; then RE_CHANGED=1; fi
-  systemctl disable --now xray@reality >/dev/null 2>&1 || systemctl stop xray@reality >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/xray@.service   # 旧版的实例模板（不再使用）
-  systemctl mask xray@reality >/dev/null 2>&1 || true
-  if [ -f /usr/local/etc/xray/reality.json ]; then shred -u /usr/local/etc/xray/reality.json 2>/dev/null || rm -f /usr/local/etc/xray/reality.json; log "  已销毁旧 xray reality.json（含私钥；REALITY 现由 sing-box 提供）"; CHANGED=1; fi
+  # v2不接管或销毁旧REALITY配置；旧安装由部署前安全闸拒绝，不自动迁移。
   systemctl daemon-reload
   systemctl enable sb-reality >/dev/null 2>&1
   if [ "$RE_CHANGED" = 1 ] || ! systemctl is-active --quiet sb-reality; then
     systemctl stop sb-reality 2>/dev/null || true
-    ss -Hltn "sport = :$REALITY_PORT" | grep -q . && die "TCP $REALITY_PORT 已被占用，REALITY 无法启动（edge-sub?）"
+    ss -Hltn "sport = :$REALITY_PORT" | grep -q . && die "TCP $REALITY_PORT 已被占用，REALITY 无法启动（skyline-sub?）"
     systemctl restart sb-reality; sleep 2
     systemctl is-active --quiet sb-reality || { journalctl -u sb-reality -n 20 --no-pager >&2; die "sb-reality 启动失败（HY2 不受影响）"; }
   fi
@@ -667,31 +662,31 @@ elif systemctl is-active --quiet sb-reality 2>/dev/null; then warn "  sb-reality
 # ---------- 10. 辅助脚本 / 订阅 ----------
 step "10/10 辅助脚本与订阅"
 # 从别处（如 /root/skyline-relay）部署时，先清掉旧的 kit 副本，避免残留旧版文件
-[ "$(readlink -f "$KIT_DIR")" = "$(readlink -f "$EDGE_DIR/kit")" ] || rm -rf "$EDGE_DIR/kit"
-mkdir -p "$EDGE_DIR/kit"
-tar -C "$KIT_DIR" --exclude=./.git --exclude=./out --exclude=./rootfs -cf - . | tar -C "$EDGE_DIR/kit" --no-same-owner -xf -
-chmod 700 "$EDGE_DIR/kit"
-ln -sf "$EDGE_DIR/kit/tools/set-static-socks.sh" "$EDGE_DIR/set-static-socks.sh"
-ln -sf "$EDGE_DIR/kit/tools/drop-fallback.sh" "$EDGE_DIR/drop-fallback.sh"
-ln -sf "$EDGE_DIR/kit/verify-edge.sh" "$EDGE_DIR/verify-edge.sh"
-ln -sf "$EDGE_DIR/kit/gen-clients.sh" "$EDGE_DIR/gen-clients.sh"
+[ "$(readlink -f "$KIT_DIR")" = "$(readlink -f "$SKYLINE_DIR/kit")" ] || rm -rf "$SKYLINE_DIR/kit"
+mkdir -p "$SKYLINE_DIR/kit"
+tar -C "$KIT_DIR" --exclude=./.git --exclude=./out --exclude=./rootfs -cf - . | tar -C "$SKYLINE_DIR/kit" --no-same-owner -xf -
+chmod 700 "$SKYLINE_DIR/kit"
+ln -sf "$SKYLINE_DIR/kit/tools/set-static-socks.sh" "$SKYLINE_DIR/set-static-socks.sh"
+ln -sf "$SKYLINE_DIR/kit/tools/drop-fallback.sh" "$SKYLINE_DIR/drop-fallback.sh"
+ln -sf "$SKYLINE_DIR/kit/verify-skyline.sh" "$SKYLINE_DIR/verify-skyline.sh"
+ln -sf "$SKYLINE_DIR/kit/gen-clients.sh" "$SKYLINE_DIR/gen-clients.sh"
 if [ "${WITH_SUB:-0}" = 1 ]; then
   install -d -m 750 -o root -g xray "$SUB_ROOT"
-  printf 'EDGE_SUB_TOKEN=%s\n' "$SUB_TOKEN" > "$EDGE_DIR/sub.env"; chmod 600 "$EDGE_DIR/sub.env"
-  install_file "$R/usr/local/lib/edge-sub/server.py" /usr/local/lib/edge-sub/server.py 755 || true
-  install_file "$R/etc/systemd/system/edge-sub.service" /etc/systemd/system/edge-sub.service 644 || true
+  printf 'SKYLINE_SUB_TOKEN=%s\n' "$SUB_TOKEN" > "$SKYLINE_DIR/sub.env"; chmod 600 "$SKYLINE_DIR/sub.env"
+  install_file "$R/usr/local/lib/skyline-sub/server.py" /usr/local/lib/skyline-sub/server.py 755 || true
+  install_file "$R/etc/systemd/system/skyline-sub.service" /etc/systemd/system/skyline-sub.service 644 || true
   systemctl daemon-reload
   "$KIT_DIR/gen-clients.sh" --publish "$SUB_ROOT" --quiet
   chown -R root:xray "$SUB_ROOT"; chmod 750 "$SUB_ROOT"; chmod 640 "$SUB_ROOT"/*
-  systemctl enable edge-sub >/dev/null 2>&1; systemctl restart edge-sub
+  systemctl enable skyline-sub >/dev/null 2>&1; systemctl restart skyline-sub
   for _ in $(seq 1 15); do ss -Hltn 'sport = :443' | grep -q . && break; sleep 1; done
-  ss -Hltn 'sport = :443' | grep -q . || { journalctl -u edge-sub -n 10 --no-pager >&2; die "edge-sub 没有监听 TCP 443"; }
+  ss -Hltn 'sport = :443' | grep -q . || { journalctl -u skyline-sub -n 10 --no-pager >&2; die "skyline-sub 没有监听 TCP 443"; }
   log "  订阅端点已启用（TCP 443）。订阅 URL（保密！）:"
   log "    https://$DOMAIN/$SUB_TOKEN/openclash.yaml   (OpenClash)"
   log "    https://$DOMAIN/$SUB_TOKEN/singbox.json     (NetProxy: sub add <名称> <URL>)"
   log "    https://$DOMAIN/$SUB_TOKEN/hy2.b64          (v2rayN 等)"
 else
-  if systemctl is-enabled edge-sub >/dev/null 2>&1; then warn "  订阅端点之前已启用但这次没带 --with-subscription；保持不变"; fi
+  if systemctl is-enabled skyline-sub >/dev/null 2>&1; then warn "  订阅端点之前已启用但这次没带 --with-subscription；保持不变"; fi
 fi
 oom_live_apply   # 已在运行的 xray/sb-reality 立即套用 unit 里的 OOMScoreAdjust（不重启）
 save_state
@@ -699,7 +694,7 @@ save_state
 # ---------- 验证 ----------
 step "验证"
 vargs=(--local); [ "$SKIP_WARP" = 1 ] && vargs+=(--skip-warp); [ "$SKIP_CERT" = 1 ] && vargs+=(--skip-cert)
-rc=0; "$KIT_DIR/verify-edge.sh" "${vargs[@]}" || rc=$?
+rc=0; "$KIT_DIR/verify-skyline.sh" "${vargs[@]}" || rc=$?
 echo >&2
 log "SERVER_IP=$SERVER_IP DOMAIN=$DOMAIN HY2_PORT=$HY2_PORT/udp SSH_PORT=$SSH_PORT/tcp"
 REALITY_PORT_NOTE=""; [ "$REALITY_ENABLE" = 1 ] && [ "$REALITY_PORT" != 443 ] && REALITY_PORT_NOTE=", TCP $REALITY_PORT(REALITY)"
@@ -723,11 +718,11 @@ if [ "$WS_BACKUP_MODE" != off ] && [ "${WITH_SUB:-0}" = 1 ]; then
 fi
 
 # 自动生成客户端文件（OpenClash yaml / NetProxy sing-box json / hy2 分享链接 / base64；含密码，目录 700、文件 600，不要提交）
-install -d -m 700 "$EDGE_DIR/clients"
-if "$KIT_DIR/gen-clients.sh" --out "$EDGE_DIR/clients" --quiet >"$EDGE_DIR/clients.log" 2>&1; then
-  chmod 600 "$EDGE_DIR"/clients/* "$EDGE_DIR/clients.log" 2>/dev/null || true
-  log "客户端文件已生成: $EDGE_DIR/clients/ （$(ls "$EDGE_DIR/clients" | tr '\n' ' ')；REALITY 节点端口 $REALITY_PORT；含密码，权限 600）"
-else cat "$EDGE_DIR/clients.log" >&2; warn "gen-clients.sh 失败（见上）；可手动运行 $EDGE_DIR/gen-clients.sh --out $EDGE_DIR/clients"; rc=1; fi
+install -d -m 700 "$SKYLINE_DIR/clients"
+if "$KIT_DIR/gen-clients.sh" --out "$SKYLINE_DIR/clients" --quiet >"$SKYLINE_DIR/clients.log" 2>&1; then
+  chmod 600 "$SKYLINE_DIR"/clients/* "$SKYLINE_DIR/clients.log" 2>/dev/null || true
+  log "客户端文件已生成: $SKYLINE_DIR/clients/ （$(ls "$SKYLINE_DIR/clients" | tr '\n' ' ')；REALITY 节点端口 $REALITY_PORT；含密码，权限 600）"
+else cat "$SKYLINE_DIR/clients.log" >&2; warn "gen-clients.sh 失败（见上）；可手动运行 $SKYLINE_DIR/gen-clients.sh --out $SKYLINE_DIR/clients"; rc=1; fi
 log "之后改了任何端口/选项，客户端必须重新导入新生成的订阅/配置（旧节点端口不会自动更新）"
 log "本次是否有改动: $([ "$CHANGED" = 1 ] && echo 是 || echo 否（幂等，已是目标状态）)；备份目录: $BACKUP_DIR"
 [ $rc -eq 0 ] && log "部署完成，全部检查通过。" || { warn "部署完成，但有检查未通过（见上）"; exit 1; }

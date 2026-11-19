@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Independent WS state. No writes to the primary stack; never export a stale tunnel.
+# 独立WS状态，不写主栈，也不输出过期的隧道地址。
 # shellcheck shell=bash disable=SC2034
 WS_DIR="${WS_DIR:-/root/skyline-ws}"
 ws_validate() {
-  case "$WS_MODE" in quick|domain) ;; *) die "WS mode: quick|domain";; esac
-  [[ "$WS_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "invalid WS UUID"
-  [[ "$WS_PATH" =~ ^/[a-zA-Z0-9_-]+$ ]] || die "invalid WS path"
-  is_valid_port "$WS_PORT" || die "invalid loopback WS port"
-  case "$WS_PORT" in 22|443|40000) die "reserved WS port";; esac
+  case "$WS_MODE" in quick|domain) ;; *) die "WS模式必须是quick或domain";; esac
+  [[ "$WS_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "WS UUID格式无效"
+  [[ "$WS_PATH" =~ ^/[a-zA-Z0-9_-]+$ ]] || die "WS路径无效"
+  is_valid_port "$WS_PORT" || die "WS回环端口无效"
+  case "$WS_PORT" in 22|443|40000) die "WS端口与保留端口冲突";; esac
 }
 ws_ready() {
   [ -r "$WS_DIR/state.json" ] || return 1
@@ -35,7 +35,7 @@ ws_mihomo() {
   jq -cn --arg h "$WS_HOST" --arg u "$WS_UUID" --arg p "$WS_PATH" --arg n "$WS_NAME" \
     '{name:$n,type:"vless",server:$h,port:443,uuid:$u,network:"ws",tls:true,udp:true,servername:$h,"skip-cert-verify":false,"ws-opts":{path:$p,headers:{Host:$h}}}'
 }
-# Reuse HY2's routing and outbounds verbatim; replace only inbound/listener and logs.
+# 完整复用HY2的路由及出站，仅替换入站监听和日志。
 ws_server() {
   render_xray_config | jq --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" '
     .log={loglevel:"warning",access:"none"}

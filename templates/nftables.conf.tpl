@@ -1,12 +1,12 @@
 #!/usr/sbin/nft -f
 # skyline-relay: default-deny host firewall (replaces ufw)
-# Only table "inet edge" is managed here; fail2ban keeps its own table (inet f2b-table).
-table inet edge
-delete table inet edge
-table inet edge_nat
-delete table inet edge_nat
+# Only table "inet skyline" is managed here; fail2ban keeps its own table (inet f2b-table).
+table inet skyline
+delete table inet skyline
+table inet skyline_nat
+delete table inet skyline_nat
 
-table inet edge {
+table inet skyline {
   chain input {
     type filter hook input priority filter; policy drop;
     ct state invalid drop

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Local-only TLS terminator -> real WS backend -> SOCKS client authentication test.
-An isolated direct route to the dummy local HTTP target is inserted only in this test.
-No public tunnel, account, systemd service or host firewall is created.
+"""本机隔离认证：TLS终止端→真实WS后端→SOCKS客户端。
+仅在测试配置中插入精确放行假站点的规则，不放宽生产私网保护。
+不创建公网隧道、账号、systemd服务或主机防火墙规则。
 """
 import http.server
 import json
@@ -39,13 +39,13 @@ class Target(http.server.BaseHTTPRequestHandler):
 def main():
     for tool in ("xray", "sing-box", "curl", "openssl"):
         if not shutil.which(tool):
-            raise SystemExit(f"required test tool missing: {tool}")
+            raise SystemExit(f"缺少必要测试工具： {tool}")
     children = []
     servers = []
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
-        env = dict(os.environ, EDGE_DIR=str(t / "primary"))
-        # stdout contains only synthetic test configuration, kept outside checkout.
+        env = dict(os.environ, SKYLINE_DIR=str(t / "primary"))
+        # 标准输出只有合成测试配置，保存在源码目录之外。
         config = json.loads(subprocess.check_output(
             ["bash", "-c", '. lib/common.sh; . lib/ws.sh; SERVER_IP=203.0.113.10; '
              'HY2_PASSWORD=TESTPASSWORD; resolve_params; WS_UUID=$(cat /proc/sys/kernel/random/uuid); '
@@ -97,8 +97,8 @@ def main():
 
         try:
             target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
-            # Xray final outbound independently protects private addresses. Limit the
-            # fixture-only exception to the one dummy target port, never production.
+            # Xray最终出站也保护私网，因此仅在测试中限制为
+            # 一个假站点端口的例外，不能应用于生产配置。
             for outbound in config["outbounds"]:
                 if outbound["tag"] == "direct":
                     outbound["settings"]["finalRules"] = [{"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": target.server_port}]
@@ -111,7 +111,7 @@ def main():
             backend = subprocess.Popen(["xray", "run", "-config", str(t / "server.json")], stdout=log, stderr=log)
             children.append(backend)
             time.sleep(0.5)
-            assert backend.poll() is None, "backend exited"
+            assert backend.poll() is None, "后端提前退出"
 
             def request(identity, hostname="localhost"):
                 port = free_port()
@@ -127,7 +127,7 @@ def main():
                     children.append(process)
                     try:
                         time.sleep(0.4)
-                        assert process.poll() is None, "client exited"
+                        assert process.poll() is None, "客户端提前退出"
                         return subprocess.run(["curl", "--noproxy", "", "--silent", "--show-error", "--fail", "--max-time", "4",
                                                "--proxy", f"socks5h://127.0.0.1:{port}",
                                                f"http://127.0.0.1:{target.server_address[1]}/"], capture_output=True)
@@ -137,13 +137,13 @@ def main():
 
             good = request(test_uuid)
             if good.returncode != 0:
-                print("curl:", good.returncode, good.stderr.decode(), good.stdout)
-                print("client:", (t / "client.log").read_text())
-                print("server:", (t / "server.log").read_text())
-            assert good.returncode == 0 and good.stdout == b"skyline-ws-auth-ok", "valid TLS/WS/VLESS request failed"
-            assert request(str(uuid.uuid4())).returncode != 0, "bad UUID accepted"
-            assert request(test_uuid, "invalid.example.com").returncode != 0, "wrong TLS hostname accepted"
-            print("PASS: real local TLS/WS/VLESS authentication, wrong UUID rejected, TLS hostname verified")
+                print("curl诊断：", good.returncode, good.stderr.decode(), good.stdout)
+                print("客户端：", (t / "client.log").read_text())
+                print("服务端：", (t / "server.log").read_text())
+            assert good.returncode == 0 and good.stdout == b"skyline-ws-auth-ok", "正确TLS/WS/VLESS请求失败"
+            assert request(str(uuid.uuid4())).returncode != 0, "错误UUID未被拒绝"
+            assert request(test_uuid, "invalid.example.com").returncode != 0, "错误TLS主机名未被拒绝"
+            print("通过：真实回环TLS/WS/VLESS认证、错误UUID拒绝、TLS主机名验证")
         finally:
             for process in children:
                 if process.poll() is None:

@@ -8,7 +8,7 @@
   GET /<token>/hy2.b64          -> 同上 base64（v2rayN 风格订阅）
 
 其它任何路径 / 方法 / token 错误：一律 404 空响应；不记录访问日志（避免 token 落盘）。
-token 由环境变量 EDGE_SUB_TOKEN 提供（systemd EnvironmentFile，root 600）。
+token 由环境变量 SKYLINE_SUB_TOKEN 提供（systemd EnvironmentFile，root 600）。
 """
 import argparse, hmac, os, re, ssl, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -86,9 +86,9 @@ def main():
     ap.add_argument("--port", type=int, default=443)
     ap.add_argument("--bind", default="0.0.0.0")
     a = ap.parse_args()
-    token = os.environ.get("EDGE_SUB_TOKEN", "")
+    token = os.environ.get("SKYLINE_SUB_TOKEN", "")
     if not TOKEN_RE.match(token):
-        sys.exit("EDGE_SUB_TOKEN 缺失或太短（至少 22 个 URL-safe 字符）")
+        sys.exit("SKYLINE_SUB_TOKEN 缺失或太短（至少 22 个 URL-safe 字符）")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(a.cert, a.key)

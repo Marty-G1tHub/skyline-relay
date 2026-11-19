@@ -23,6 +23,7 @@ done
 [ -n "$MODE" ] || { sed -n '2,9p' "$0"; exit 2; }
 need_cmd curl; need_cmd openssl
 load_state
+require_managed_install
 H=${H:-${REALITY_DEST_BACKUP:-}}
 [ -n "$H" ] || die "没有指定 HOST，state.env 也没有 REALITY_DEST_BACKUP"
 [[ "$H" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "HOST 必须是域名: $H"
@@ -57,7 +58,7 @@ case "$MODE" in
     [ "$(id -u)" -eq 0 ] || die "需要 root"; [ -r "$STATE_FILE" ] || die "没有 $STATE_FILE"
     [ "$H" != "${REALITY_DEST:-}" ] || die "$H 就是当前 REALITY_DEST"
     check_dest "$H" || die "$H 未通过检查，不记录"
-    B="/root/edge-backup-realitydest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"; cp -a "$STATE_FILE" "$B/state.env"
+    B="/root/skyline-backup-realitydest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"; cp -a "$STATE_FILE" "$B/state.env"
     REALITY_DEST_BACKUP="$H"; resolve_params; save_state
     log "已记录 REALITY 备用目标: $H（未切换；切换: $0 --apply --yes）。state 备份: $B"; exit 0;;
 esac
@@ -78,7 +79,7 @@ echo "== 将把 REALITY 目标从 $OLD 切到 $H（server_name / handshake.serve
 diff <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id)' "$SC") \
      <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id)' "$T/sb.json") | grep -E '^[<>]' || true
 [ "$YES" = 1 ] || { log "未加 --yes：只预览，未改动。"; exit 0; }
-B="/root/edge-backup-realitydest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
+B="/root/skyline-backup-realitydest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$SC" "$B/sb-reality-config.json"; cp -a "$STATE_FILE" "$B/state.env"; log "备份: $B"
 install -m 640 -o root -g xray "$T/sb.json" "$SC"; systemctl restart sb-reality; sleep 2
 if ! systemctl is-active --quiet sb-reality || ! ss -Hltn "sport = :$REALITY_PORT" | grep -q .; then

@@ -1,5 +1,5 @@
 [Unit]
-Description=sing-box REALITY inbound (TCP, see REALITY_PORT)
+Description=sing-box的REALITY入站（TCP端口见REALITY_PORT）
 After=network-online.target warp-svc.service
 Wants=network-online.target
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Xray HY2+Salamander standby (skyline-relay; SALAMANDER_PORT=@@SALAMANDER_PORT@@)
+Description=Xray的HY2与Salamander冷备 (skyline-relay; SALAMANDER_PORT=@@SALAMANDER_PORT@@)
 Documentation=https://xtls.github.io/
 After=network.target nss-lookup.target
 

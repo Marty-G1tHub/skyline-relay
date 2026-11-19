@@ -9,7 +9,7 @@
 | 内容 | 方法 | 结果 |
 |---|---|---|
 | 所有 shell 脚本静态检查 | `shellcheck -x -S warning`（含 templates 里的服务器端脚本） | 通过 |
-| 模板渲染 | 7 种参数组合的 `deploy-edge.sh --dry-run`（默认/自定义域名与 HY2 端口/备用端口/固定 SOCKS/订阅/关 22/全选项） | 全部通过 |
+| 模板渲染 | 7 种参数组合的 `deploy-skyline.sh --dry-run`（默认/自定义域名与 HY2 端口/备用端口/固定 SOCKS/订阅/关 22/全选项） | 全部通过 |
 | Xray 配置有效 | 每种组合渲染后 `xray run -test` | 通过 |
 | nftables 规则有效 | 每种组合 `nft -c -f`（root/sudo） | 通过 |
 | 客户端 yaml 有效 | `mihomo -t`（本地 + 容器内生成的 yaml） | 通过 |
@@ -46,8 +46,8 @@
 |---|---|---|
 | 本地渲染/语法 | `scripts/test-local.sh` | PASS=86 FAIL=0 |
 | 全新容器完整部署 | `scripts/test-container.sh`（nspawn，全新 rootfs） | PASS=41 FAIL=0（sysctl 只验文件内容：容器内 /proc/sys/net.core 只读） |
-| 线上部署 | `deploy-edge.sh --hop-range 25000-29999 --with-reality`（内核补丁+重启已完成） | verify PASS=77 FAIL=0 WARN=1；加 `--fail-closed-test` PASS=82 FAIL=0 |
-| 线上与工具包比对 | `scripts/test-live-diff.sh edge` | PASS=77 FAIL=0（文件漂移全为“一致”） |
+| 线上部署 | `deploy-skyline.sh --hop-range 25000-29999 --with-reality`（内核补丁+重启已完成） | verify PASS=77 FAIL=0 WARN=1；加 `--fail-closed-test` PASS=82 FAIL=0 |
+| 线上与工具包比对 | `scripts/test-live-diff.sh skyline` | PASS=77 FAIL=0（文件漂移全为“一致”） |
 | REALITY 端到端 | 在服务器上用 xray 客户端连 127.0.0.1:443（vless+vision+reality，SNI addons.mozilla.org） | 直连出口 IP=服务器 IP；访问 AI 域名 trace `warp=on`（AI 仍走 WARP） |
 | acme 与 REALITY 共存 | 停 xray@reality → acme.sh `--staging --alpn` 对同一 sslip.io 域名签发（独立 config-home，不动线上证书）→ 拉起 xray@reality | staging 签发成功；REALITY 恢复 active；线上证书未变（到期 2027-01-25） |
 | 客户端文件 | `mihomo -t`、`sing-box check` | 通过（含 HOP 与 REALITY 节点） |
@@ -58,7 +58,7 @@
 
 - **HY2 客户端端到端 / masquerade 代理到真实 HTTP/3 站点 / 端口跳跃**：测试箱到服务器的 UDP 不通（H3 curl 返回 000）。服务端配置通过 `xray run -test`，masquerade 与 nft 重定向规则渲染及加载均通过，但没有从外部真实拨入验证。
 - **从测试箱直连 REALITY**：测试箱的出口网络会按 SNI 重新发起 TLS（对 SNI=www.apple.com 返回了 Apple 的真实证书，而 REALITY 服务端不可能这样回），属于出口代理干扰，因此只能在服务器本机回环验证。
-- **真实证书续期**：只做 staging，生产续期要等到期窗口（`edge-cert-check` 14 天告警兜底）。
+- **真实证书续期**：只做 staging，生产续期要等到期窗口（`skyline-cert-check` 14 天告警兜底）。
 - REALITY 伪装目标：xray 对 `www.microsoft.com` 会警告“更可能被 GFW 封锁”，已改用 `addons.mozilla.org`（TLS1.3+h2，服务器侧 RTT 约 3ms，xray 无警告）。
 
 ## 2026-10-27 第三轮：REALITY 改由 sing-box 提供 + 一键部署默认全栈
@@ -66,7 +66,7 @@
 | 项 | 环境 | 结果 |
 |---|---|---|
 | 本地渲染/语法 | `scripts/test-local.sh`（shellcheck、渲染矩阵、`xray -test`、`sing-box check`、`nft -c`、`mihomo -t`、脱敏扫描） | PASS=106 FAIL=0 SKIP=0（含“一键默认全栈”断言：HY2 443+24443、masquerade=proxy、跳跃 25000-29999→443、REALITY 自动生成 uuid/密钥/shortId@443、`--with-subscription` 单用时 REALITY 自动关、`--no-*` 开关、随机 SSH 端口避开跳跃段） |
-| 线上与工具包比对（只读） | `scripts/test-live-diff.sh edge` | PASS=97 FAIL=0 WARN=3：文件漂移全部“一致”（含 `sb-reality.service`、`/etc/sing-box-reality/config.json`、`renew-cert.sh`）；3 个 WARN = 线上遗留的旧 xray `reality.json`、旧 `xray@.service`、空的 `config.json.orig`（下次部署会清理，线上未被改动） |
+| 线上与工具包比对（只读） | `scripts/test-live-diff.sh skyline` | PASS=97 FAIL=0 WARN=3：文件漂移全部“一致”（含 `sb-reality.service`、`/etc/sing-box-reality/config.json`、`renew-cert.sh`）；3 个 WARN = 线上遗留的旧 xray `reality.json`、旧 `xray@.service`、空的 `config.json.orig`（下次部署会清理，线上未被改动） |
 | REALITY 端到端 | verify 里 sing-box 客户端 + xray 客户端各一次（回环到公网 IP:443） | 两种客户端都通过；非 AI 站点 `warp=off`，AI 域名 `warp=on` |
 | HY2 端到端 | verify 里 sing-box hysteria2 客户端（主端口 UDP 443 与备用 UDP 24443） | 都通过；非 AI `warp=off`，AI `warp=on` |
 | sing-box 二进制钉死 | 与线上二进制 `cmp` | 与官方 v1.14.4 发行版一致（tar.gz 与二进制 sha256 已写入 `config/versions.env`） |

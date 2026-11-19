@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 备份整理：各类备份每类只留最新 N 份（默认 3），剩下的（连同 clients.log、/root/edge/backup）全部收紧为仅 root 可读。
+# 备份整理：各类备份每类只留最新 N 份（默认 3），剩下的（连同 clients.log、/root/skyline/backup）全部收紧为仅 root 可读。
 # 备份里有密码/密钥/UUID，越少越好、权限越紧越好。名字含 -audit- 的备份永远保留。
-# 类别：/root/edge-backup-<类>-<时间戳>（按 <类> 分组）、/root/edge 下 clients.bak-*、kit-prev-*、kit-backup-clients-*、state.env.bak-*、secrets.bak-*
+# 类别：/root/skyline-backup-<类>-<时间戳>（按 <类> 分组）、/root/skyline 下 clients.bak-*、kit-prev-*、kit-backup-clients-*、state.env.bak-*、secrets.bak-*
 # 用法（VPS 上 root）：
 #   tools/tidy-backups.sh [--check] [--keep N]   只列出将删除 / 将收紧权限的项（默认，不改任何东西）
 #   tools/tidy-backups.sh --apply [--keep N]     执行（删除不可恢复；先确认 --check 的清单）
@@ -10,7 +10,7 @@ HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 cd "$HERE"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
-MODE=--check; KEEP=3; ROOT_DIR="${TIDY_ROOT:-/root}"; ED="${TIDY_EDGE_DIR:-$EDGE_DIR}"
+MODE=--check; KEEP=3; ROOT_DIR="${TIDY_ROOT:-/root}"; ED="${TIDY_SKYLINE_DIR:-$SKYLINE_DIR}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --check|--apply) MODE="$1"; shift;;
@@ -21,15 +21,16 @@ while [ $# -gt 0 ]; do
 done
 [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -ge 1 ] || die "--keep 至少 1"
 [ -n "${TIDY_ROOT:-}" ] || [ "$(id -u)" -eq 0 ] || die "需要 root"
+[ "$MODE" != --apply ] || require_managed_install
 cat_of() { # 路径 → 类别名
   local b; b=$(basename "$1")
   case "$b" in
-    edge-backup-*) b=${b%.tgz}; echo "${b%-[0-9]*-[0-9]*}" | sed -E 's/-[0-9]{8,10}$//';;
+    skyline-backup-*) b=${b%.tgz}; echo "${b%-[0-9]*-[0-9]*}" | sed -E 's/-[0-9]{8,10}$//';;
     clients.bak-*) echo clients.bak;; kit-prev-*) echo kit-prev;; kit-backup-clients-*) echo kit-backup-clients;;
     state.env.bak-*) echo state.env.bak;; secrets.bak-*) echo secrets.bak;; *) echo other;;
   esac
 }
-mapfile -t ALL < <( { find "$ROOT_DIR" -maxdepth 1 -name 'edge-backup-*'; find "$ED" -maxdepth 1 \( -name 'clients.bak-*' -o -name 'kit-prev-*' -o -name 'kit-backup-clients-*' -o -name 'state.env.bak-*' -o -name 'secrets.bak-*' \); } 2>/dev/null | sort)
+mapfile -t ALL < <( { find "$ROOT_DIR" -maxdepth 1 -name 'skyline-backup-*'; find "$ED" -maxdepth 1 \( -name 'clients.bak-*' -o -name 'kit-prev-*' -o -name 'kit-backup-clients-*' -o -name 'state.env.bak-*' -o -name 'secrets.bak-*' \); } 2>/dev/null | sort)
 declare -A seen=()
 DEL=(); KEEPS=()
 # 每类按 mtime 新→旧

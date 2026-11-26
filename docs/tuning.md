@@ -25,8 +25,8 @@
 
 ## 3. 端口跳跃间隔（`--hop-interval`，默认 30）
 
-- `30` = 固定 30 秒；`20-60` = 每次跳跃随机 20~60 秒，降低固定周期特征。
-- **最低客户端版本：mihomo ≥ v1.19.24、sing-box ≥ 1.14.0**；更旧的客户端会因解析失败拒绝整个配置。确认路由器 OpenClash 内核与手机 sing-box 都达到版本后再改。
+- 必须是纯整数（默认 `30` 秒）。**禁止**再写 `hop-interval: "20-60"` 字符串区间：Mihomo / NetProxy 等会导入失败。
+- 旧 state.env 或旧参数里的合法区间（如 `20-60`）会在 `resolve_params` 中回落到 `30`，并给出警告。
 - 只影响客户端文件（服务端跳跃段由 nft 转发，与间隔无关）。
 
 ## 4. REALITY 备用伪装目标（`--reality-dest-backup` / `tools/switch-reality-dest.sh`）
@@ -70,22 +70,22 @@
 
 ## 5d. 客户端自动切换组（`CLIENT_AUTO_GROUP`，默认 1）与 REALITY 后量子测试节点（`REALITY_PQ_TEST`，默认 0）
 
-- OpenClash/mihomo yaml 多出 `<Provider>-AUTO`，放在 `PROXY` 首位，所以默认选中它：
-  - 设置：`type: fallback`，`lazy: true`，`interval: 300`，`timeout: 3000`，`expected-status: 204`。
-  - 顺序：HOP → HY2 → REALITY。前一个健康检查失败才用下一个，恢复后切回。
-- 健康检查 URL：`CLIENT_HEALTH_URL`，默认 `https://cp.cloudflare.com/generate_204`。
-  - 不要用 Google 的 204：`GOOGLE_VIA_WARP=1` 时它测的是 WARP，不是节点本身。
+- OpenClash/mihomo yaml 遵循定版模板，多出 `<Provider>-AUTO`（plain 布局组名为 `AUTO`），放在 `PROXY` 首位，所以默认选中它：
+  - 设置：`type: url-test`，`url: http://www.gstatic.com/generate_204`，`interval: 300`，`tolerance: 50`。
+  - 成员**只含 HY2 节点**（主节点在前，有端口跳跃时再加 HOP）。VLESS / REALITY / 临时 WS / PQ 都不进 AUTO，避免移动端不通的协议被自动选中。
+- 健康检查 URL：`CLIENT_HEALTH_URL`，默认 `http://www.gstatic.com/generate_204`（定版模板）。可用该变量覆盖。
 - `PROXY` 里原有节点名和 `DIRECT` 都保留，手选照旧。
-- `CLIENT_AUTO_GROUP=0` 时，输出与旧版逐字节一致。
+- `CLIENT_AUTO_GROUP=0` 时不生成 AUTO 组，其余与默认逐行一致。
 - 单节点（冷备 yaml）不生成 AUTO 组。
 - 手机 NetProxy 的 `singbox.json` **不加** urltest/selector：它的订阅解析只接受节点。要自动选，用 NetProxy 自带的 `Auto/<分组>`（`netproxyctl node use auto <分组>`）。
+- `RITHMIC_PIN=1` 时另出 `openclash-rithmic.yaml`：独立 `Rithmic` 策略组（`type: select`，严禁 `url-test` / `load-balance`），首位为主 HY2，其次 `DIRECT`，再是其它 HY2。规则在禁 QUIC 之后、`GEOSITE,google` 之前，域名与官方裸 IP 网段均带 `no-resolve` 并指向 `Rithmic` 组。普通版 yaml 与手机 json 不含这些规则或分组。
 - `REALITY_PQ_TEST=1`（且 REALITY 开）：yaml 另加独立节点 `<REALITY 名>-PQ-TEST`。
   - 它在 `reality-opts` 里设 `support-x25519mlkem768: true`。mihomo 默认会为兼容老服务端去掉 MLKEM，这个开关让它保留 X25519MLKEM768 混合密钥交换。
   - 它只进 `PROXY` 手选，不进 AUTO、json 或分享链接。原 REALITY 节点不变。
   - 开之前要先在服务端实测握手：ClientHello 带 0x11ec，认证通过，并且服务端无 "invalid connection" 日志。
-- `CLASH_LAYOUT`（默认 `classic`，即上面的行为）。设为 `plain` 时主要改 OpenClash/mihomo yaml 的展示名与 AUTO 成员：
+- `CLASH_LAYOUT`（默认 `classic`，即上面的行为）。设为 `plain` 时主要改 OpenClash/mihomo yaml 的展示名：
   - yaml 节点名去掉 `<Provider>-` 前缀；REALITY / PQ 基名取 `CLASH_REALITY_NAME`（空 = `VLESS-REALITY`）；PQ 节点名 = `<REALITY 名>-PQ`。
-  - 组名为 `AUTO`，成员按「抗封 + 低延迟」排序：HOP → PQ → HY2 → REALITY（PQ 需 `REALITY_PQ_TEST=1`）；PROXY 手选顺序不变。
+  - 组名为 `AUTO`，成员同样只含 HY2；PROXY 手选顺序不变。
   - `PROXY` = AUTO、HY2、HOP、REALITY、PQ、DIRECT。凭据、端口、规则与 classic 一致。
 - `CLASH_REALITY_NAME`：**yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`）。带 `--provider` 时 json 与链接为 `<Provider>-<此名>`，plain yaml 无前缀。**以后生成订阅文件必须规范命名，禁止无故出现 SKYLINE**（地区后缀如 `-LA` 用本变量显式指定；HY2 默认 `HY2-WARP`（HOP = `HY2-WARP-HOP`，冷备 = `HY2-WARP-SALAMANDER-STANDBY`），地区名用 `--node-name`，如 `HY2-LA-WARP`；state.env 里已有的 `NODE_NAME` 照旧生效）。
 - 改 state 后：`gen-clients.sh --provider <名>` 重新生成，客户端重新导入 yaml / json / 链接。
@@ -93,11 +93,11 @@
 ## 校验
 
 - `verify-skyline.sh` 的"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
-- `scripts/test-local.sh`：默认渲染与基线逐字节一致；全选项 dry-run 的渲染内容；11 个非法参数用例；冷备 nft 只多一条规则；客户端默认无 up/down、跳跃间隔与冷备文件，AUTO 组成员/顺序/健康检查、`CLIENT_AUTO_GROUP=0` 与旧输出一致、PQ 测试节点隔离，测速端口不进 nft 与端口冲突校验，并用 mihomo -t / sing-box check 校验。
+- `scripts/test-local.sh`：默认渲染与基线一致；全选项 dry-run 的渲染内容；非法参数用例；冷备 nft 只多一条规则；客户端定版红线（DNS/TUN/sniffer/NCSI/规则 6 级顺位）、默认无 up/down、跳跃间隔为纯整数、独立 Rithmic select 组、AUTO 仅为 url-test 且只含 HY2、`CLIENT_AUTO_GROUP=0` 与去掉 AUTO 后逐行一致、PQ 测试节点隔离，测速端口不进 nft 与端口冲突校验，并用 mihomo -t / sing-box check 校验。
 
 ## 5e. 首次审计修复项（2026-10）
 - `REALITY_CLIENT_PQ=1`：主 REALITY 节点带 `support-x25519mlkem768: true`，ClientHello 的密钥交换与真实 Chrome 一致（mihomo 默认剥掉 MLKEM）。开了以后原 `-PQ` / `-PQ-TEST` 节点与主节点功能相同，可考虑只留一个。
-- `CLIENT_HEALTH_INTERVAL/TIMEOUT`：fallback 只在探测失败时切换；周期 120s、超时 1500ms 可把「半死」（极慢）节点也判为不可用。注意太小会增加探测流量。
+- `CLIENT_HEALTH_INTERVAL/TIMEOUT`：定版 AUTO 为 `url-test`，yaml 只写 `interval`（默认 300）与 `tolerance: 50`；`CLIENT_HEALTH_TIMEOUT` 仍做范围校验以兼容旧 state，但不写入 yaml。
 - `CERT_RENEW_AT`（北京时间，默认 04:07）：续期 cron 每天一次，避开晚高峰。
 - `MONITOR_GEOIP=0` / `MONITOR_RANDOM_DELAY`：监测不调用第三方 GeoIP、时刻随机化。
 - `SWAP_MB` / `JOURNAL_MAX` / `LEAN_SERVICES` / `OOMScoreAdjust`：见 AGENTS.md「审计修复项」，`tools/apply-host-tune.sh` 应用。

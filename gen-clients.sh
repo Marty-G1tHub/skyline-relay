@@ -5,11 +5,11 @@
 #   ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password XXXX --out ./clients
 #   ./gen-clients.sh --publish /var/lib/skyline-sub --quiet        # 供订阅端点使用（deploy-skyline.sh 自动调用）
 #   ./gen-clients.sh --provider MyVPS --up-mbps 300 --down-mbps 300   # 节点名加前缀 + 多出 MyVPS.yaml/.json/-hy2.txt 交付副本
-#   RITHMIC_PIN=1（state.env）时另出电脑行情优化版 openclash-rithmic.yaml（+ MyVPS-Rithmic.yaml）；普通版与手机 json 不含 Rithmic 规则
+#   RITHMIC_PIN=1（state.env）时另出电脑行情优化版 openclash-rithmic.yaml（+ MyVPS-Rithmic.yaml）：独立 Rithmic select 组，规则指向该组；普通版与手机 json 不含 Rithmic 规则
 #   带宽：--up-mbps/--down-mbps（或 state.env 的 UP_MBPS/DOWN_MBPS）；默认 0/0 = 都不写，客户端用 BBR（推荐）；>0 = Brutal 定速
-#   跳跃间隔：--hop-interval 30（默认）| 20-60（随机区间；mihomo>=1.19.24、sing-box>=1.14.0 才支持，旧客户端会报错）
-#   OpenClash yaml 默认多出 fallback 自动切换组 <Provider>-AUTO（HOP→HY2→REALITY，PROXY 首位；CLIENT_AUTO_GROUP=0 关）；REALITY_PQ_TEST=1 另加 X25519MLKEM768 测试节点
-#   CLASH_LAYOUT=plain：yaml 节点名去掉 <Provider>- 前缀、组名 AUTO（含全部节点，同 PROXY 顺序）、PQ 节点 -PQ；REALITY 基名 yaml/json/链接统一取 CLASH_REALITY_NAME（空=VLESS-REALITY，禁止无故写死 SKYLINE）
+#   跳跃间隔：--hop-interval 30（默认，必须是纯整数；旧的 20-60 字符串区间已废弃，会回落到 30）
+#   OpenClash yaml 默认多出 url-test 自动测速组 <Provider>-AUTO（仅 HY2 节点，tolerance: 50，PROXY 首位；CLIENT_AUTO_GROUP=0 关）；REALITY_PQ_TEST=1 另加 X25519MLKEM768 测试节点
+#   CLASH_LAYOUT=plain：yaml 节点名去掉 <Provider>- 前缀、组名 AUTO（仅 HY2 节点）、PQ 节点 -PQ；REALITY 基名 yaml/json/链接统一取 CLASH_REALITY_NAME（空=VLESS-REALITY，禁止无故写死 SKYLINE）
 #   SALAMANDER_PORT 非空时另出冷备 openclash-salamander.yaml / singbox-salamander.json / hy2-salamander.txt（+ <Provider>-hy2-salamander.*）
 # 不会改动你的路由器/手机；只产出文件（含密码，权限 600，已在 .gitignore 中）。
 set -euo pipefail
@@ -61,18 +61,20 @@ or_part=$(domains_list config/ai-domains.txt | awk '{printf "%s(DOMAIN-SUFFIX,%s
 AI_CLASH_RULE="AND,((NETWORK,UDP),(OR,(${or_part}))),REJECT"
 HY2_AUTHORITY="${HY2_PASSWORD}@${SERVER_IP}"
 # 附加节点（不影响原节点/原订阅）：端口跳跃 HY2、REALITY(TCP ${REALITY_PORT:-443})
-# 跳跃间隔：固定 "30" → mihomo hop-interval: 30 / sing-box hop_interval "30s"（与旧版逐字节一致）；
-#           区间 "20-60" → mihomo hop-interval: "20-60" / sing-box hop_interval "20s" + hop_interval_max "60s"
-if [[ "$HOP_INTERVAL" == *-* ]]; then CLASH_HOP_INTERVAL="\"${HOP_INTERVAL}\""; SB_HOP_MIN="${HOP_INTERVAL%-*}s"; SB_HOP_MAX="${HOP_INTERVAL#*-}s"
-else CLASH_HOP_INTERVAL="$HOP_INTERVAL"; SB_HOP_MIN="${HOP_INTERVAL}s"; SB_HOP_MAX=""; fi
+# 跳跃间隔必须是纯整数（默认 30）。禁止再写 hop-interval: "20-60"（NetProxy 等会导入失败）。
+# 若仍收到区间值（旧参数/旧 state），与 resolve_params 一致，回落到 30。
+if [[ "$HOP_INTERVAL" == *-* ]]; then
+  HOP_INTERVAL=30
+fi
+CLASH_HOP_INTERVAL="$HOP_INTERVAL"; SB_HOP_MIN="${HOP_INTERVAL}s"; SB_HOP_MAX=""
 # REALITY 基名：yaml / json / 分享链接共用。CLASH_REALITY_NAME 非空则用它（如 VLESS-REALITY-LA）；空 = VLESS-REALITY。
 # 禁止无故写死 SKYLINE——地区/用途后缀必须显式设 CLASH_REALITY_NAME（或用户主动把 SKYLINE 写进该变量）。
 # HY2 基名仍走 --node-name / NODE_NAME（默认 HY2-WARP，地区命名请显式改，如 HY2-LA-WARP）。
 BASE_REALITY_NAME="${CLASH_REALITY_NAME:-VLESS-REALITY}"
 HOP_NAME="${NODE_NAME}-HOP"; REALITY_NAME="${PROVIDER_NAME:+${PROVIDER_NAME}-}${BASE_REALITY_NAME}"
 # OpenClash yaml 里的节点/组名（CLASH_LAYOUT）。json 与分享链接用上面的 NODE_NAME/HOP_NAME/REALITY_NAME（带 <Provider>- 前缀）。
-#   classic（默认）: 与 json 同名；PQ 测试节点 <REALITY>-PQ-TEST；自动组 <Provider>-AUTO = HOP → HY2 → REALITY（PQ 不进）
-#   plain        : 去掉 <Provider>- 前缀；REALITY/PQ 基名 = BASE_REALITY_NAME，PQ 节点 <该名>-PQ；自动组 AUTO = 全部节点 HOP → PQ → HY2 → REALITY（PROXY 列表顺序不变）
+#   classic（默认）: 与 json 同名；PQ 测试节点 <REALITY>-PQ-TEST；自动组 <Provider>-AUTO 仅含 HY2（主节点，其次 HOP）
+#   plain        : 去掉 <Provider>- 前缀；REALITY/PQ 基名 = BASE_REALITY_NAME，PQ 节点 <该名>-PQ；自动组 AUTO 同样仅含 HY2（PROXY 手选列表顺序不变）
 if [ "$CLASH_LAYOUT" = plain ]; then
   Y_NODE="$BASE_NODE_NAME"; Y_HOP="${BASE_NODE_NAME}-HOP"; Y_REALITY="$BASE_REALITY_NAME"; Y_PQ="${Y_REALITY}-PQ"; AUTO_NAME="AUTO"
 else
@@ -121,7 +123,7 @@ ${REALITY_YAML_PQ_LINE}"
   EXTRA_LINKS+="vless://${REALITY_UUID}@${SERVER_IP}:${REALITY_PORT:-443}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_DEST}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp#${REALITY_NAME}"$'\n'
 fi
 # REALITY 后量子测试节点（REALITY_PQ_TEST=1，只进 OpenClash yaml）：同一 REALITY 入站，客户端开 X25519MLKEM768 混合密钥交换
-# （mihomo reality-opts.support-x25519mlkem768；默认会剔除 MLKEM 以兼容旧服务端）。classic 布局只在 PROXY 里手选、不进自动切换组；plain 布局在 AUTO 里排第二（HOP 之后）；原节点不变。
+# （mihomo reality-opts.support-x25519mlkem768；默认会剔除 MLKEM 以兼容旧服务端）。只在 PROXY 里手选、不进 AUTO（AUTO 仅含 HY2）；原节点不变。
 # sing-box 客户端 / 分享链接没有对应开关，所以 json 与 hy2.txt 不加。服务端需 sing-box/Xray 的 REALITY 能处理 MLKEM（上线前实测握手）。
 PQ_NAME="$Y_PQ"; PQ_ON=0; [ "${REALITY_PQ_TEST:-0}" = 1 ] && [ "${REALITY_ENABLE:-0}" = 1 ] && PQ_ON=1
 if [ "$PQ_ON" = 1 ]; then
@@ -157,56 +159,65 @@ elif [ -e "$WS_DIR/state.json" ]; then
   warn "WS备用未就绪或实例已变化，已省略；请运行tools/ws-backup.sh --verify后重新生成订阅。"
 fi
 CLASH_EXTRA_PROXIES="${CLASH_EXTRA_PROXIES%$'\n'}"; CLASH_EXTRA_NAMES="${CLASH_EXTRA_NAMES%$'\n'}"
-# 自动切换组（CLIENT_AUTO_GROUP=1，默认）：mihomo fallback 组按顺序 HOP → HY2 → REALITY，挂了自动切下一个、恢复后切回；
-# 放在 PROXY 选择组首位（新导入默认选它），原节点与手选不变。lazy=只在组被使用时测；全挂时 mihomo 退回第一个。
-# 健康检查 URL 默认 cp.cloudflare.com（不用 Google：GOOGLE_VIA_WARP=1 时 Google 走 WARP，测的是 WARP 而不是节点）。
-# 少于 2 个节点（如冷备单节点）时不生成。手机 NetProxy(sing-box) 订阅只接受节点，不放 urltest/selector；NetProxy 自带每组 Auto/<组名>。
+# 自动切换组（CLIENT_AUTO_GROUP=1，默认）：mihomo url-test，tolerance: 50；只纳入 HY2 节点（主节点在前，HOP 其次；不含 VLESS/REALITY/WS/PQ）。
+# 放在 PROXY 选择组首位（新导入默认选它），原节点与手选不变。健康检查 URL 默认 http://www.gstatic.com/generate_204（定版模板）。
+# 冷备单节点 yaml 不生成 AUTO。手机 NetProxy(sing-box) 订阅只接受节点，不放 urltest/selector；NetProxy 自带每组 Auto/<组名>。
 CLASH_AUTO_NAME_LINE=""; CLASH_AUTO_GROUP=""; AUTO_MEMBERS=()
-if [ "$CLASH_LAYOUT" = plain ]; then
-  # 顺序 = 首选在前（fallback 只在当前节点不可用时才往下切）：HOP（端口跳跃，抗 UDP 单端口 QoS）→ REALITY-PQ（TCP，指纹最像真 Chrome）→ HY2 → REALITY
-  [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); [ "$PQ_ON" = 1 ] && AUTO_MEMBERS+=("$Y_PQ"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
-else
-  [ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP"); AUTO_MEMBERS+=("$Y_NODE"); [ "${REALITY_ENABLE:-0}" = 1 ] && AUTO_MEMBERS+=("$Y_REALITY")
-fi
-if [ "$WS_ON" = 1 ]; then
-  AUTO_MEMBERS=(); [ -z "${HOP_RANGE:-}" ] || AUTO_MEMBERS+=("$Y_HOP")
-  AUTO_MEMBERS+=("$Y_NODE" "$Y_WS")
-  [ "${REALITY_ENABLE:-0}" != 1 ] || AUTO_MEMBERS+=("$Y_REALITY")
-  [ "$PQ_ON" != 1 ] || AUTO_MEMBERS+=("$Y_PQ")
-fi
-if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 2 ]; then
+AUTO_MEMBERS+=("$Y_NODE")
+[ -n "${HOP_RANGE:-}" ] && AUTO_MEMBERS+=("$Y_HOP")
+if [ "${CLIENT_AUTO_GROUP:-1}" = 1 ] && [ "${#AUTO_MEMBERS[@]}" -ge 1 ]; then
   CLASH_AUTO_NAME_LINE="      - ${AUTO_NAME}"
   CLASH_AUTO_GROUP="  - name: ${AUTO_NAME}
-    type: fallback
+    type: url-test
+    url: ${CLIENT_HEALTH_URL}
+    interval: ${CLIENT_HEALTH_INTERVAL}
+    tolerance: 50
     proxies:"
   for m in "${AUTO_MEMBERS[@]}"; do CLASH_AUTO_GROUP+=$'\n'"      - ${m}"; done
-  CLASH_AUTO_GROUP+=$'\n'"    url: ${CLIENT_HEALTH_URL}
-    interval: ${CLIENT_HEALTH_INTERVAL}
-    timeout: ${CLIENT_HEALTH_TIMEOUT}
-    lazy: true
-    expected-status: 204"
 fi
 # RITHMIC_PIN=1（服务端已钉死 Rithmic/ATAS 直出，deploy-skyline.sh --rithmic-pin）时，额外产出电脑「行情优化版」openclash-rithmic.yaml：
-#   与普通版 openclash.yaml 完全相同，只在 GEOIP/GEOSITE/MATCH 之前多出 config/direct-pin-domains.txt 的 DOMAIN-SUFFIX
-#   与 direct-pin-cidrs.txt 的 IP-CIDR(no-resolve)，直接指向主选择组 PROXY（跟随你平时选的节点；不另建分组）；
+#   独立 Rithmic 策略组（type: select，严禁 url-test / load-balance）：首位为经实测可用的直连出口（主 HY2），其次 DIRECT，再是其它 HY2（如 HOP）。
+#   规则在禁 QUIC 之后、GEOSITE,google 之前，域名与官方裸 IP 网段均带 no-resolve，指向 Rithmic 组（不写死 PROXY）。
 #   这些域名不进 fake-ip-filter（走 fake-ip → 按域名命中规则 → 由服务器解析）。
-#   普通版 openclash.yaml 与 singbox.json（手机 NetProxy）永远不含 Rithmic/ATAS 规则，与 RITHMIC_PIN=0 时逐字节一致。
-CLASH_RITHMIC_RULES_OPT=""
+#   普通版 openclash.yaml 与 singbox.json（手机 NetProxy）永远不含 Rithmic/ATAS 规则或分组，与 RITHMIC_PIN=0 时逐字节一致。
+CLASH_RITHMIC_RULES_OPT=""; CLASH_RITHMIC_GROUP_OPT=""
 if [ "${RITHMIC_PIN:-0}" = 1 ]; then
-  CLASH_RITHMIC_RULES_OPT="  # Rithmic / ATAS 行情：固定走代理（主选择组 PROXY，服务器侧钉死本机直出），清单 config/direct-pin-*.txt"
-  while read -r d; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - DOMAIN-SUFFIX,${d},PROXY"; done < <(domains_list config/direct-pin-domains.txt)
-  while read -r c; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - IP-CIDR,${c},PROXY,no-resolve"; done < <(domains_list config/direct-pin-cidrs.txt)
+  CLASH_RITHMIC_GROUP_OPT="  - name: Rithmic
+    type: select
+    proxies:
+      - ${Y_NODE}
+      - DIRECT"
+  [ -n "${HOP_RANGE:-}" ] && CLASH_RITHMIC_GROUP_OPT+=$'\n'"      - ${Y_HOP}"
+  CLASH_RITHMIC_RULES_OPT="  # 3. 专有业务精确分流：Rithmic / ATAS 走独立 select 组（服务器侧钉死本机直出），清单 config/direct-pin-*.txt"
+  while read -r d; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - DOMAIN-SUFFIX,${d},Rithmic,no-resolve"; done < <(domains_list config/direct-pin-domains.txt)
+  while read -r c; do CLASH_RITHMIC_RULES_OPT+=$'\n'"  - IP-CIDR,${c},Rithmic,no-resolve"; done < <(domains_list config/direct-pin-cidrs.txt)
 fi
-CLASH_RITHMIC_RULES=""
+CLASH_RITHMIC_RULES=""; CLASH_RITHMIC_GROUP=""
+CLASH_LOOP_RULES="  - IP-CIDR,${SERVER_IP}/32,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,sslip.io,DIRECT"
+if [ "$SNI_DIRECT_RULE" != "sslip.io" ]; then
+  CLASH_LOOP_RULES+=$'\n'"  - DOMAIN-SUFFIX,${SNI_DIRECT_RULE},DIRECT"
+fi
+if [ "${WS_ON:-0}" = 1 ]; then
+  CLASH_LOOP_RULES+=$'\n'"  - DOMAIN,${WS_HOST},DIRECT"
+fi
+CLASH_FAKEIP_EXTRA=""
+if [ "$SNI_DIRECT_RULE" != "sslip.io" ]; then
+  # yaml 需要字面量双引号（如 - "+.example.com"），不是 shell 转义
+  # shellcheck disable=SC2089
+  printf -v CLASH_FAKEIP_EXTRA '    - "+.%s"' "$SNI_DIRECT_RULE"
+fi
 CLASH_OBFS=""; CLASH_OBFS_PW=""; CLASH_HEADER_NOTE=""; [ "$WS_ON" = 0 ] || [ "$WS_MODE" != quick ] || CLASH_HEADER_NOTE="# TEMP：临时测试隧道，无可用性保证；重启后必须重新核验并更新订阅。"; export CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE
-export CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES
+# shellcheck disable=SC2090
+export CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP HY2_AUTHORITY HY2_PASSWORD HY2_PORT SERVER_IP DOMAIN NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES CLASH_RITHMIC_GROUP CLASH_LOOP_RULES CLASH_FAKEIP_EXTRA
 
 dest="${PUBLISH:-$OUT}"; mkdir -p "$dest"
 umask 077
 NODE_NAME="$Y_NODE" render_tpl templates/clients/openclash.yaml.tpl   > "$dest/openclash.yaml"
 rm -f "$dest/openclash-rithmic.yaml"
 if [ "${RITHMIC_PIN:-0}" = 1 ]; then
-  NODE_NAME="$Y_NODE" CLASH_RITHMIC_RULES="$CLASH_RITHMIC_RULES_OPT" render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-rithmic.yaml"
+  NODE_NAME="$Y_NODE" CLASH_RITHMIC_RULES="$CLASH_RITHMIC_RULES_OPT" CLASH_RITHMIC_GROUP="$CLASH_RITHMIC_GROUP_OPT" \
+    render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-rithmic.yaml"
 fi
 render_tpl templates/clients/singbox-node.json.tpl > "$dest/singbox.json"
 { render_tpl templates/clients/hy2-link.txt.tpl; printf '%s' "$EXTRA_LINKS"; } > "$dest/hy2.txt"
@@ -236,7 +247,7 @@ if [ -n "${SALAMANDER_PORT:-}" ] && [ -n "${SALAMANDER_PASSWORD:-}" ] && [ -z "$
   SAL_NAME="${NODE_NAME}-SALAMANDER-STANDBY"
   sal_note="# 【冷备 STANDBY】HY2 + Salamander 混淆节点（UDP ${SALAMANDER_PORT}）。服务端默认关闭：主节点被 QoS/封锁时，
 # 先在 VPS 上运行 /root/skyline/kit/tools/salamander.sh --enable 打开，再导入本文件；不用时 --disable 关掉。"
-  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" CLASH_EXTRA_PROXIES="" CLASH_EXTRA_NAMES="" CLASH_RITHMIC_RULES="" CLASH_AUTO_NAME_LINE="" CLASH_AUTO_GROUP="" \
+  NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" CLASH_EXTRA_PROXIES="" CLASH_EXTRA_NAMES="" CLASH_RITHMIC_RULES="" CLASH_RITHMIC_GROUP="" CLASH_AUTO_NAME_LINE="" CLASH_AUTO_GROUP="" \
     CLASH_OBFS="obfs: salamander" CLASH_OBFS_PW="obfs-password: \"${SALAMANDER_PASSWORD}\"" CLASH_HEADER_NOTE="$sal_note" \
     render_tpl templates/clients/openclash.yaml.tpl > "$dest/openclash-salamander.yaml"
   NODE_NAME="$SAL_NAME" HY2_PORT="$SALAMANDER_PORT" render_tpl templates/clients/singbox-node.json.tpl \
@@ -284,7 +295,7 @@ for f in $SAL_FILES; do [ ! -f "$dest/$f" ] || chmod 600 "$dest/$f"; done
 if [ $QUIET = 0 ]; then
   log "已生成到 $dest/ :"
   log "  openclash.yaml  → OpenClash「配置文件」上传 / 订阅（普通版，无 Rithmic/ATAS 规则）"
-  [ ! -f "$dest/openclash-rithmic.yaml" ] || log "  openclash-rithmic.yaml → 电脑行情优化版（Rithmic/ATAS 规则指向 PROXY，RITHMIC_PIN=1）"
+  [ ! -f "$dest/openclash-rithmic.yaml" ] || log "  openclash-rithmic.yaml → 电脑行情优化版（独立 Rithmic select 组，规则指向该组，RITHMIC_PIN=1）"
   log "  singbox.json    → 手机 NetProxy 节点（sub add 订阅 或 手动导入；不含 Rithmic 规则）"
   log "  hy2.txt / hy2.b64 → hysteria2:// 分享链接（明文 / base64）"
   [ -z "${PROVIDER_NAME:-}" ] || [ -n "$PUBLISH" ] || log "  ${PROVIDER_NAME}.yaml / ${PROVIDER_NAME}.json / ${PROVIDER_NAME}-hy2.txt → 同内容的交付副本（文件名标明服务商）"

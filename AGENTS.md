@@ -30,7 +30,7 @@
 - 新 clone 安装 `scripts/install-hooks.sh`。提交前跑 `scripts/test-local.sh`、`scripts/test-ws.sh`、`python3 scripts/test-ws-auth.py` 、`scripts/test-namespace.sh`、`scripts/test-rootless.sh` 和 `scripts/scan-secrets.sh`；扫描含工作树、全历史和待推送提交，禁止跳钩子、强推或改写已推送历史。
 - `scripts/test-container.sh` 会构建隔离 systemd 容器，环境不具备时明确 SKIP，不能把渲染通过说成全新主机部署通过。`scripts/test-live-diff.sh` 需要 SSH，本地代码任务不能擅自执行。
 - 新备用保留 AI/Google 的 WARP fail-closed、私网保护、固定 SOCKS 路由；不复制另一主机整份配置。WARP 故障注入会影响主力，必须另获授权。
-- HY2 客户端默认 0/0 或省略带宽，采用 BBR；不凭标称带宽强设 Brutal。Rithmic 在用户端应 DIRECT；不为代理备用修改行情规则或路由器。
+- HY2 客户端默认 0/0 或省略带宽，采用 BBR；不凭标称带宽强设 Brutal。生成 OpenClash/Mihomo yaml 必须遵循定版模板与红线（不得擅自改 DNS/TUN/sniffer/规则顺位）。RITHMIC_PIN=1 时电脑优化版使用独立 Rithmic select 组（规则指向该组，不写死 PROXY 或客户端 DIRECT）；普通版与手机 json 不含行情规则。
 - 变更前备份实际对象，私密目录700/文件600。独立备用拒绝接管同名旧服务或已有配置；失败停止本次新服务，保留受限恢复状态，不删除旧栈。恢复、清理和自启需另行明确授权。
 - 每次启动/重启备用或隧道后先验证再重新生成订阅。生成器核对服务 InvocationID，拒绝输出过期缓存地址。JSON 临时性依赖节点标签说明，不假设客户端支持自定义元数据。
 - 配置校验、回环认证、真实公网 TLS/WS 认证、AI 出口、旧 HY2 回归及用户国内 Wi-Fi/流量实测分开报告；未测试不得写 PASS。

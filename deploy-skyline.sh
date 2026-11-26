@@ -52,7 +52,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --tcp-tune              通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf：空闲不慢启动、MTU 探测、keepalive、16MB 缓冲上限）。TCP_TUNE
   --no-tcp-tune           关闭（删文件并恢复启用前的 sysctl 值）
   --rithmic-pin           Rithmic/ATAS 专用：config/direct-pin-*.txt 钉死本机 direct（排在 WARP 规则前），
-                          gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（规则指向 PROXY）。不用 Rithmic 不要开。RITHMIC_PIN
+                          gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（独立 Rithmic select 组，规则指向该组）。不用 Rithmic 不要开。RITHMIC_PIN
   --no-rithmic-pin        关闭
   --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $SKYLINE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
   --no-auto-updates       不启用 unattended-upgrades（默认启用：仅安全更新、不自动重启、不动 cloudflare-warp）
@@ -63,7 +63,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --no-key-only           恢复密码登录（删除 05-key-only.conf，记入 state.env）
   --provider NAME         服务商名（如 MyVPS）：客户端节点名加前缀，并额外产出 NAME.yaml / NAME.json / NAME-hy2.txt 交付副本（记入 state.env）
   --up-mbps N / --down-mbps N  客户端 HY2 声明带宽（默认 0/0 = 不写，客户端走 BBR，推荐；>0 = Brutal 固定速率，只适合确知瓶颈带宽的线路；记入 state.env）
-  --hop-interval S        客户端端口跳跃间隔：30（默认，固定秒数）或 20-60（随机区间，需 mihomo>=1.19.24 / sing-box>=1.14.0；旧客户端会报错）。HOP_INTERVAL
+  --hop-interval S        客户端端口跳跃间隔，必须是纯整数（默认 30）。旧的 20-60 字符串区间已废弃（会回落到 30）。HOP_INTERVAL
   --fq-flow-limit N       开机后把网卡 fq qdisc 的 flow_limit 调到 N（推荐 1000；内核默认 100，HY2 单流突发易被 fq 丢包）。FQ_FLOW_LIMIT；单独开关用 tools/apply-fq-tune.sh
   --no-fq-flow-limit      关闭（停用 skyline-fq-tune 并恢复 100）
   --reality-dest-backup HOST  记录 REALITY 备用伪装目标（不切换；tools/switch-reality-dest.sh --apply 一键切换）。REALITY_DEST_BACKUP
@@ -76,7 +76,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --cert-alert-days N     证书剩余天数低于 N 时 skyline-cert-check 告警（默认 14）
   --cert-renew-at HH:MM   证书续期 cron 时刻（北京时间，每天一次；默认 04:07）。CERT_RENEW_AT
   --reality-client-pq     OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（与真 Chrome 一致）。REALITY_CLIENT_PQ
-  --client-health S,MS    自动切换组健康检查间隔(秒),超时(毫秒)（默认 300,3000；推荐 120,1500）。CLIENT_HEALTH_INTERVAL/TIMEOUT
+  --client-health S,MS    AUTO(url-test) 健康检查间隔(秒),超时(毫秒)（默认 300,3000；定版 yaml 只写 interval + tolerance: 50，timeout 仅保留兼容）。CLIENT_HEALTH_INTERVAL/TIMEOUT
   --monitor-geoip 0|1     回程监测是否查在线 GeoIP（默认 1；0 = 不把跳点/目标发给第三方）。MONITOR_GEOIP
   --monitor-random-delay S  回程监测随机延迟秒数（默认 0；推荐 1800）。MONITOR_RANDOM_DELAY
   --swap-mb N             建 N MB swap 文件 + swappiness=10（默认 0 = 不动；1GB 内存的机器推荐 512）。SWAP_MB

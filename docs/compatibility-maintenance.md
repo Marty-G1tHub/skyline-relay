@@ -84,7 +84,7 @@ umask 077; mkdir -p ~/skyline-clients && scp -P $P -r root@$IP:/root/skyline/cli
 unset SSHPASS
 ```
 
-- 产物：`openclash.yaml`（电脑普通版）、`RITHMIC_PIN=1` 时另有 `openclash-rithmic.yaml`（电脑行情优化版：Rithmic/ATAS 规则指向 `PROXY`，不另建分组）、`singbox.json`（手机 NetProxy，不含 Rithmic 规则）、`hy2.txt`/`hy2.b64`（hy2 链接 + REALITY `vless://` 链接）。把文件交给用户，**不要自己动用户的路由器/手机**。
+- 产物：`openclash.yaml`（电脑普通版）、`RITHMIC_PIN=1` 时另有 `openclash-rithmic.yaml`（电脑行情优化版：独立 `Rithmic` select 组，规则指向该组）、`singbox.json`（手机 NetProxy，不含 Rithmic 规则）、`hy2.txt`/`hy2.b64`（hy2 链接 + REALITY `vless://` 链接）。把文件交给用户，**不要自己动用户的路由器/手机**。
 - 之后任何端口/选项变化，都要让用户**重新导入**新的配置/订阅。
 - 汇报时说明：哪些是 verify 实测通过的（REALITY：sing-box 与 xray 客户端各一次、AI 域名 warp=on；HY2：sing-box 客户端 443/24443），哪些没测（例如用户本地网络到服务器的链路、云面板是否放行跳跃段 UDP）。
 
@@ -171,7 +171,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
   |---|---|---|
   | `--stream-tune`（`STREAM_TUNE`） | 通用：Xray `policy.connIdle` 300→1800s、direct 出站 keepalive 30s/15s；sing-box 入站 keepalive 60s/15s（降低空闲长连接心跳频率，减少可被统计的周期性特征）、direct 出站 30s/15s | 重启 xray + sb-reality（各断几秒） |
   | `--tcp-tune`（`TCP_TUNE`） | 通用：`/etc/sysctl.d/99-skyline-tcp.conf`（slow_start_after_idle=0、mtu_probing=1、keepalive 300/30/5、notsent_lowat、16MB rmem/wmem 上限） | 只 `sysctl`；启用前的值存 `/root/skyline/tcp-tune.orig`，关闭时恢复 |
-  | `--rithmic-pin`（`RITHMIC_PIN`） | Rithmic/ATAS 专用：`config/direct-pin-domains.txt` + `direct-pin-cidrs.txt` 两核钉死 direct，排在 AI/Google→WARP 之前；`gen-clients.sh` 另出电脑优化版 `openclash-rithmic.yaml`（规则指向 `PROXY`，不另建分组；普通版与手机 json 不变） | 重启 xray + sb-reality |
+  | `--rithmic-pin`（`RITHMIC_PIN`） | Rithmic/ATAS 专用：`config/direct-pin-domains.txt` + `direct-pin-cidrs.txt` 两核钉死 direct，排在 AI/Google→WARP 之前；`gen-clients.sh` 另出电脑优化版 `openclash-rithmic.yaml`（独立 `Rithmic` select 组，规则指向该组；普通版与手机 json 不变） | 重启 xray + sb-reality |
 - 新部署：`./deploy-skyline.sh <原参数> --stream-tune --tcp-tune --rithmic-pin`（按需选）；之后不带参数重跑保持；`--no-*` 关闭。
 - 已部署机器单独开关（不动 sshd/fail2ban/nft/证书/WARP；先看再改，失败自动回滚，改前备份到 `/root/skyline-backup-streamtune-*` / `/root/skyline-backup-tcptune-*`）：
   - 查看将变化的项：`tools/apply-stream-tune.sh --check [--rithmic-pin ...]`
@@ -187,14 +187,14 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
   |---|---|---|---|
   | `--fq-flow-limit N`（`FQ_FLOW_LIMIT`） | 0 = 不动（内核 100） | systemd oneshot `skyline-fq-tune` 把默认路由网卡上的 fq 每流队列调到 N（推荐 1000）；mq 根若是内核默认 `0:` 句柄会先改成 `1:`（计数器随之清零）。不重启代理 | `tools/apply-fq-tune.sh --check` / `--apply 1000` / `--disable`（恢复 100） |
   | `--up-mbps/--down-mbps`（`UP_MBPS/DOWN_MBPS`） | **0/0** = 客户端不写 up/down → BBR | >0 = 客户端 Brutal 定速。服务端不强制 Brutal（Xray hysteria 入站不设 up/down），所以由客户端决定 | 改 state.env 后 `gen-clients.sh` 重新生成客户端 |
-  | `--hop-interval`（`HOP_INTERVAL`） | `30` | `20-60` = 随机区间；**mihomo ≥ v1.19.24、sing-box ≥ 1.14.0** 才认，旧客户端报错。只影响客户端文件 | 改 state.env 后重新生成客户端 |
+  | `--hop-interval`（`HOP_INTERVAL`） | `30` | 必须是纯整数。旧的 `20-60` 字符串区间已废弃（会回落到 `30`），禁止再写入 yaml。只影响客户端文件 | 改 state.env 后重新生成客户端 |
   | `--reality-dest-backup HOST`（`REALITY_DEST_BACKUP`） | 空 | 只记录备用伪装目标，不切换 | `tools/switch-reality-dest.sh --check [HOST]` / `--record HOST` / `--apply [HOST] --yes`（重启 sb-reality，REALITY 断几秒；原目标变备用；之后必须重新生成客户端） |
   | `--salamander-port N`（`SALAMANDER_PORT`）+ `SALAMANDER_ENABLE` | 空 / 0 | HY2+Salamander 混淆冷备：独立服务 `xray-salamander`、独立配置 `salamander.json`（路由/出站与主 xray 相同）。只给端口 = 准备：服务 disabled、端口无监听、nft 不放行。主 xray 完全不动 | `tools/salamander.sh --status` / `--prepare [--port 20443]` / **`--enable`** / `--disable` |
   | `SPEEDTEST_PORT` / `SPEEDTEST_SERVICE` | 空 / `tracewing` | 同机测速端默认关闭；只开运行时窗口，到点自动关 | `tools/speedtest-port.sh --status` / `--setup --port N --service S` / `--open [--minutes N]` / `--close` |
-  | `CLIENT_AUTO_GROUP` / `CLIENT_HEALTH_URL` | `1` / `https://cp.cloudflare.com/generate_204` | yaml 多出 `<Provider>-AUTO` fallback 组（classic：HOP→HY2→REALITY；plain：HOP→PQ→HY2→REALITY；lazy，`CLIENT_HEALTH_INTERVAL`/`CLIENT_HEALTH_TIMEOUT` 默认 300s/3000ms），放在 PROXY 首位；原节点与手选保留。json 不加分组（NetProxy 用自带 Auto） | 改 state 后重新生成客户端 |
+  | `CLIENT_AUTO_GROUP` / `CLIENT_HEALTH_URL` | `1` / `http://www.gstatic.com/generate_204` | yaml 多出 `<Provider>-AUTO` url-test 组（仅 HY2 节点，`tolerance: 50`，`interval` 默认 300s），放在 PROXY 首位；原节点与手选保留。json 不加分组（NetProxy 用自带 Auto） | 改 state 后重新生成客户端 |
   | `REALITY_PQ_TEST` | `0` | `1` = yaml 另加 `<REALITY 名>-PQ-TEST`（`support-x25519mlkem768: true`），只进手选 | 先实测服务端 MLKEM 握手，再开 |
   | `REALITY_CLIENT_PQ`（`--reality-client-pq`） | `0` | `1` = 主 REALITY yaml 节点也带 `support-x25519mlkem768: true`（mihomo 默认会剥掉 MLKEM，ClientHello 与真实 Chrome 不一致；sing-box json 不支持，不变）。节点名不变 | 改 state 后重新生成客户端；OpenClash 需重导 yaml |
-  | `CLASH_LAYOUT` | `classic` | `plain` = yaml：节点名去前缀、组名 `AUTO` 含全部节点（HOP→PQ→HY2→REALITY）、PQ 名 `-PQ`；REALITY 基名仍与 json/链接共用 `CLASH_REALITY_NAME` | 想要简洁 yaml 命名时 |
+  | `CLASH_LAYOUT` | `classic` | `plain` = yaml：节点名去前缀、组名 `AUTO` 仅含 HY2、PQ 名 `-PQ`；REALITY 基名仍与 json/链接共用 `CLASH_REALITY_NAME` | 想要简洁 yaml 命名时 |
   | `CLASH_REALITY_NAME` | 空 | **yaml / json / 分享链接共用**的 REALITY 基名（空 = `VLESS-REALITY`；带 `--provider` 时 json/链接为 `<Provider>-<此名>`，plain yaml 无前缀）。PQ = `<此名>-PQ`（plain）或 `<此名>-PQ-TEST`（classic） | 按地区命名，如 `VLESS-REALITY-LA`。**以后生成订阅必须规范命名，禁止无故出现 SKYLINE**（除非用户把 SKYLINE 显式写进本变量或 `--node-name`） |
   | `--route-monitor --monitor-targets A[,B]`（`ROUTE_MONITOR`、`MONITOR_TARGETS`、`MONITOR_CALENDAR`、`MONITOR_KEEP_DAYS`） | 关 | 每晚（默认 `*-*-* 21:00:00 Asia/Shanghai`）nexttrace（sha256 钉死）路由 + MTR 报告 + ping 60 次 + fq/UDP 计数快照 + warp-svc RSS/PSS/Swap（`warp-mem.tsv`，只记录不重启）；Nice 10 + idle IO；日志 `/root/skyline/monitor/<北京日期>.log`（600）+ `summary.tsv`，保留 30 天 | `tools/route-monitor.sh --status` / `--enable --targets A[,B]` / `--run-now` / `--disable` |
 - 规则：
@@ -244,7 +244,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 | 变量（deploy 选项） | 默认 | 作用 | 线上应用 |
 |---|---|---|---|
 | `CERT_RENEW_AT`（`--cert-renew-at HH:MM`） | `04:07` | 证书续期 cron 每天一次、按**北京时间**换算到服务器本地时区（旧版每天 4 次，其中一次落在北京晚高峰；acme.sh 只在到期前 30 天才真正续期并重启服务） | `tools/apply-host-tune.sh --apply`（只改 crontab） |
-| `CLIENT_HEALTH_INTERVAL` / `CLIENT_HEALTH_TIMEOUT`（`--client-health S,MS`） | `300` / `3000` | AUTO fallback 组健康检查周期/超时；调小可更快发现「半死」节点 | 重新生成客户端 |
+| `CLIENT_HEALTH_INTERVAL` / `CLIENT_HEALTH_TIMEOUT`（`--client-health S,MS`） | `300` / `3000` | 定版 AUTO(url-test) 只写 `interval` + `tolerance: 50`；timeout 仅保留兼容校验 | 重新生成客户端 |
 | `MONITOR_GEOIP`（`--monitor-geoip 0`） | `1` | `0` = nexttrace `-d disable-geoip`，不把每跳 IP 发给第三方 GeoIP API | `tools/route-monitor.sh --enable --geoip 0` |
 | `MONITOR_RANDOM_DELAY`（`--monitor-random-delay S`） | `0` | 监测定时器 `RandomizedDelaySec`，避免每天固定时刻的流量指纹 | `tools/route-monitor.sh --enable --random-delay 1800` |
 | `SWAP_MB`（`--swap-mb N`） | `0` | `/swapfile-skyline` + `vm.swappiness=10`（小内存机防 OOM）；改回 0 只删自己的 swap | `tools/apply-host-tune.sh --apply --swap-mb 512` |

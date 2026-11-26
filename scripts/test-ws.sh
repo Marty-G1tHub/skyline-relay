@@ -40,6 +40,11 @@ if MOCK_INACTIVE=1 ws_ready; then echo '失败：已停服务未被拒绝'; exit
 ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password TESTPASSWORD --out "$T/clients" --quiet
 jq -e '[.outbounds[].type]==["hysteria2","vless"] and .outbounds[1].tag=="VLESS-WS-QUICK-TEMP"' "$T/clients/singbox.json" >/dev/null
 grep -q '临时测试隧道' "$T/clients/openclash.yaml"
+grep -q '^  - DOMAIN,example.trycloudflare.com,DIRECT$' "$T/clients/openclash.yaml"
+loop=$(grep -n '^  - DOMAIN,example.trycloudflare.com,DIRECT$' "$T/clients/openclash.yaml" | cut -d: -f1)
+quic=$(grep -n '^  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT$' "$T/clients/openclash.yaml" | cut -d: -f1)
+[ -n "$loop" ] && [ -n "$quic" ] && [ "$loop" -lt "$quic" ]
+! grep -A30 '^  - name: AUTO$' "$T/clients/openclash.yaml" | grep -q 'VLESS-WS'
 grep -q 'security=tls.*type=ws' "$T/clients/hy2.txt"
 MOCK_INVOCATION=restarted ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password TESTPASSWORD --out "$T/stale" --quiet > "$T/stale.log" 2>&1
 jq -e '[.outbounds[].type]==["hysteria2"]' "$T/stale/singbox.json" >/dev/null

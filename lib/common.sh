@@ -108,7 +108,7 @@ pick_random_ssh_port() {
 
 # ---------- 模板渲染 ----------
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
-TPL_VARS="WS_PORT HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX"
+TPL_VARS="WS_PORT HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP CLASH_LOOP_RULES CLASH_RITHMIC_GROUP CLASH_FAKEIP_EXTRA MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX"
 render_tpl() { # template-file ; reads variables from environment
   local f="$1" c v val
   [ -r "$f" ] || die "模板不存在: $f"
@@ -457,7 +457,7 @@ resolve_params() { # 在 load_state 之后调用
   : "${AUTO_UPDATES:=1}"
   : "${CERT_ALERT_DAYS:=14}"
   : "${FQ_FLOW_LIMIT:=0}"           # >0 = 开机后把网卡 fq qdisc 的 flow_limit 调到该值（推荐 1000）；0 = 不动（内核默认 100）
-  : "${HOP_INTERVAL:=30}"           # 端口跳跃间隔(秒)："30" 固定；"20-60" 随机区间（需 mihomo>=1.19.24 / sing-box>=1.14.0）
+  : "${HOP_INTERVAL:=30}"           # 端口跳跃间隔(秒)，必须是纯整数（默认 30）。旧的 "20-60" 字符串区间已废弃（会让 NetProxy 等导入失败），resolve_params 回落到 30
   : "${REALITY_DEST_BACKUP:=}"      # REALITY 备用伪装目标（只记录；tools/switch-reality-dest.sh 一键切换）
   : "${SALAMANDER_PORT:=}"          # HY2+Salamander 冷备 UDP 端口；空 = 不准备
   : "${SALAMANDER_ENABLE:=0}"       # 1 = 冷备启用（服务运行 + nft 放行）；0 = 只准备不启用
@@ -467,14 +467,14 @@ resolve_params() { # 在 load_state 之后调用
   : "${MONITOR_KEEP_DAYS:=30}"
   : "${SPEEDTEST_PORT:=}"           # 同机测速端（如 tracewing）端口；默认关闭，tools/speedtest-port.sh --open 临时开（运行时 nft 规则 + 定时自动关）
   : "${SPEEDTEST_SERVICE:=tracewing}" # 测速端 systemd 服务名（--open 只 start 不 enable；--close disable --now）
-  : "${CLIENT_AUTO_GROUP:=1}"       # 1 = OpenClash yaml 多出 fallback 自动切换组（HOP → HY2 → REALITY），放在 PROXY 首位
-  : "${CLIENT_HEALTH_URL:=https://cp.cloudflare.com/generate_204}"  # 自动切换组健康检查 URL（别用 Google：GOOGLE_VIA_WARP=1 时测的是 WARP 而不是节点）
+  : "${CLIENT_AUTO_GROUP:=1}"       # 1 = OpenClash yaml 多出 url-test 自动测速组 AUTO（仅 HY2 节点，tolerance: 50），放在 PROXY 首位
+  : "${CLIENT_HEALTH_URL:=http://www.gstatic.com/generate_204}"  # 定版 AUTO(url-test) 健康检查 URL
   : "${CLASH_REALITY_NAME:=}"       # REALITY 基名（yaml/json/链接共用；空 = VLESS-REALITY，禁止无故 SKYLINE）；PQ = <此名>-PQ / classic 下 -PQ-TEST
-  : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO=HOP→HY2→REALITY）| plain（yaml 无前缀、AUTO 含全部、PQ 名 -PQ；REALITY 基名仍与 json/链接共用 CLASH_REALITY_NAME）
+  : "${CLASH_LAYOUT:=classic}"      # OpenClash yaml 命名布局：classic（默认，<Provider>-节点名、<Provider>-AUTO 仅含 HY2）| plain（yaml 无前缀、AUTO 仅含 HY2、PQ 名 -PQ；REALITY 基名仍与 json/链接共用 CLASH_REALITY_NAME）
   : "${REALITY_PQ_TEST:=0}"         # 1 = OpenClash yaml 另加一个 REALITY 测试节点（X25519MLKEM768 混合密钥交换），原节点不变
   : "${REALITY_CLIENT_PQ:=0}"       # 1 = OpenClash yaml 主 REALITY 节点也开 X25519MLKEM768（ClientHello 与真 Chrome 一致）；json/链接不变
-  : "${CLIENT_HEALTH_INTERVAL:=300}" # 自动切换组健康检查间隔(秒)；更短 = 更快发现节点被 QoS/阻断（推荐 120）
-  : "${CLIENT_HEALTH_TIMEOUT:=3000}" # 自动切换组单次检查超时(ms)；更短 = 严重劣化的节点也会被判失败（推荐 1500，需 > 正常 RTT×3）
+  : "${CLIENT_HEALTH_INTERVAL:=300}" # AUTO(url-test) 健康检查间隔(秒)
+  : "${CLIENT_HEALTH_TIMEOUT:=3000}" # 保留兼容校验；定版 AUTO(url-test) 不写出 timeout，只用 interval + tolerance: 50
   : "${CERT_RENEW_AT:=04:07}"       # 证书续期 cron 时刻（北京时间 HH:MM，每天一次；续期到期时会短暂停 REALITY，放在凌晨低峰）
   : "${MONITOR_GEOIP:=1}"           # 回程监测 nexttrace 是否查 GeoIP（1 = 走 nexttrace 在线 API；0 = -d disable-geoip，不把跳点/目标发给第三方）
   : "${MONITOR_RANDOM_DELAY:=0}"    # 回程监测 timer RandomizedDelaySec（秒）；0 = 准点（推荐 1800，避免固定时刻的可识别行为）
@@ -556,8 +556,11 @@ resolve_params() { # 在 load_state 之后调用
   if [[ "$HOP_INTERVAL" =~ ^[0-9]+$ ]]; then
     [ "$HOP_INTERVAL" -ge 5 ] && [ "$HOP_INTERVAL" -le 3600 ] || die "HOP_INTERVAL 应在 5..3600 秒"
   elif [[ "$HOP_INTERVAL" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-    [ "${BASH_REMATCH[1]}" -ge 5 ] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[2]}" -le 3600 ] || die "HOP_INTERVAL 区间非法: $HOP_INTERVAL（如 20-60，下限>=5，上限<=3600）"
-  else die "HOP_INTERVAL 格式应为 30 或 20-60"; fi
+    # 兼容旧 state.env / 旧参数：字符串区间会让 NetProxy 等客户端导入失败，合法区间回落到默认 30
+    [ "${BASH_REMATCH[1]}" -ge 5 ] && [ "${BASH_REMATCH[1]}" -lt "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[2]}" -le 3600 ] || die "HOP_INTERVAL 区间非法: $HOP_INTERVAL（已废弃，请改用纯整数，如 30）"
+    warn "HOP_INTERVAL=$HOP_INTERVAL 已废弃（Mihomo/NetProxy 不接受字符串区间），已回落到 30"
+    HOP_INTERVAL=30
+  else die "HOP_INTERVAL 必须是纯整数（如 30）"; fi
   if [ -n "$REALITY_DEST_BACKUP" ]; then
     [[ "$REALITY_DEST_BACKUP" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "REALITY_DEST_BACKUP 必须是域名(不含端口)"
     [ "$REALITY_DEST_BACKUP" != "$REALITY_DEST" ] || die "REALITY_DEST_BACKUP 不能与 REALITY_DEST 相同"

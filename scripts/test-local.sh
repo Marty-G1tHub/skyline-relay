@@ -5,6 +5,79 @@ set -uo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."  || exit 1
 P=0; F=0; S=0
 ok(){ P=$((P+1)); echo "  PASS  $*"; }; bad(){ F=$((F+1)); echo "  FAIL  $*"; }; skip(){ S=$((S+1)); echo "  SKIP  $*"; }
+# 提取 yaml 中指定策略组的 proxies 成员行（缩进 6 空格）
+clash_group_proxies() { # $1=file $2=group-name
+  awk -v n="$2" '
+    $0=="  - name: "n {p=1; next}
+    p && /^  - name: / {exit}
+    p && $0=="    proxies:" {q=1; next}
+    q && /^      - / {print; next}
+    q {exit}
+  ' "$1"
+}
+# 从 $1 去掉 AUTO 组成员行和 AUTO 组块（定版 url-test：type/url/interval/tolerance/proxies），用于与 CLIENT_AUTO_GROUP=0 对比
+clash_strip_auto() {
+  awk '
+    $0 ~ /^      - .*-?AUTO$/ || $0=="      - AUTO" {next}
+    $0=="  - name: AUTO" || $0 ~ /^  - name: .+AUTO$/ {skip=1; next}
+    skip && ($0=="" || $0=="rules:" || $0 ~ /^  - name: /) {skip=0}
+    skip {next}
+    {print}
+  ' "$1"
+}
+assert_mihomo_redlines() { # $1=yaml $2=label
+  local y="$1" l="$2" miss=0
+  grep -qE '^interface-name:' "$y" && { bad "$l: 出现 interface-name"; return; }
+  grep -qE '^\s+enable:' <(sed -n '/^tun:/,/^[^[:space:]]/p' "$y") && { bad "$l: tun 段写了 enable"; return; }
+  if grep -qE '^[[:space:]]*default-nameserver:' "$y"; then bad "$l: 出现 default-nameserver"; return; fi
+  grep -q 'nameserver-policy:' "$y" && { bad "$l: 出现 nameserver-policy"; return; }
+  grep -qE 'dns\.alidns\.com|doh\.pub|1\.12\.12\.12|120\.53\.53\.53' "$y" && { bad "$l: 出现域名型/腾讯 DoH"; return; }
+  grep -q 'msftconnecttest.com' "$y" && { bad "$l: fake-ip-filter 含 msftconnecttest"; return; }
+  grep -qE '"\*\.lan"|"\*\.local"|- "\*\.lan"|- "\*\.local"' "$y" && { bad "$l: fake-ip-filter 使用 *.lan/*.local"; return; }
+  grep -qE '^\s+up:|^\s+down:' "$y" || true
+  if grep -q 'hop-interval:' "$y"; then
+    grep -qE '^    hop-interval: "[0-9]+-[0-9]+"$' "$y" && { bad "$l: hop-interval 写成了字符串区间"; return; }
+    grep -qE '^    hop-interval: [0-9]+$' "$y" || { bad "$l: hop-interval 不是纯整数"; return; }
+  fi
+  grep -q '^find-process-mode: off$' "$y" || miss=1
+  grep -q '^  use-hosts: true$' "$y" || miss=1
+  grep -q '^  use-system-hosts: false$' "$y" || miss=1
+  grep -q '^  "dns.msftncsi.com": 131.107.255.255$' "$y" || miss=1
+  grep -q '^    - "+.lan"$' "$y" || miss=1
+  grep -q '^    - "+.local"$' "$y" || miss=1
+  grep -q '^    - "+.sslip.io"$' "$y" || miss=1
+  grep -q '^    - "+.pool.ntp.org"$' "$y" || miss=1
+  grep -q '^    - "+.msftncsi.com"$' "$y" || miss=1
+  grep -q '^    - https://223.5.5.5/dns-query$' "$y" || miss=1
+  grep -q '^    - https://223.6.6.6/dns-query$' "$y" || miss=1
+  grep -q '^  auto-route: true$' "$y" || miss=1
+  grep -q '^  auto-detect-interface: true$' "$y" || miss=1
+  grep -q '^  strict-route: true$' "$y" || miss=1
+  grep -q '^  stack: mixed$' "$y" || miss=1
+  grep -q '^    - any:53$' "$y" || miss=1
+  grep -q '^    - tcp://any:53$' "$y" || miss=1
+  grep -q '^  enable: false$' "$y" || miss=1
+  grep -q '^  parse-pure-ip: false$' "$y" || miss=1
+  grep -q '^  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT$' "$y" || miss=1
+  grep -q '^  - GEOSITE,google,PROXY$' "$y" || miss=1
+  grep -q '^  - GEOSITE,private,DIRECT$' "$y" || miss=1
+  grep -q '^  - GEOIP,private,DIRECT,no-resolve$' "$y" || miss=1
+  grep -q '^  - GEOSITE,cn,DIRECT$' "$y" || miss=1
+  grep -q '^  - GEOIP,CN,DIRECT,no-resolve$' "$y" || miss=1
+  grep -q '^  - MATCH,PROXY$' "$y" || miss=1
+  grep -q 'GEOIP,LAN' "$y" && { bad "$l: 仍使用 GEOIP,LAN"; return; }
+  # 规则 6 级顺位：防回环 IP/域名 → 禁 QUIC →（可选 Rithmic）→ google → private/cn → MATCH
+  local ipq quic goog priv match
+  ipq=$(grep -n '^  - IP-CIDR,.*,DIRECT,no-resolve$' "$y" | head -1 | cut -d: -f1)
+  quic=$(grep -n '^  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT$' "$y" | head -1 | cut -d: -f1)
+  goog=$(grep -n '^  - GEOSITE,google,PROXY$' "$y" | head -1 | cut -d: -f1)
+  priv=$(grep -n '^  - GEOSITE,private,DIRECT$' "$y" | head -1 | cut -d: -f1)
+  match=$(grep -n '^  - MATCH,PROXY$' "$y" | head -1 | cut -d: -f1)
+  if [ -z "$ipq" ] || [ -z "$quic" ] || [ -z "$goog" ] || [ -z "$priv" ] || [ -z "$match" ] ||      [ "$ipq" -ge "$quic" ] || [ "$quic" -ge "$goog" ] || [ "$goog" -ge "$priv" ] || [ "$priv" -ge "$match" ]; then
+    bad "$l: 规则 6 级顺位不对"; return
+  fi
+  [ "$miss" = 0 ] && ok "$l: 定版红线（DNS/TUN/sniffer/NCSI/规则顺位）" || bad "$l: 定版红线字段缺失"
+}
 export PATH="$PATH:/usr/sbin:/sbin:/home/box/bin"
 T=$(mktemp -d); trap 'rm -rf "$T"; [ -n "${SPID:-}" ] && kill "$SPID" 2>/dev/null' EXIT
 SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && sudo -n true 2>/dev/null && SUDO="sudo -n"
@@ -269,11 +342,9 @@ jq -e '.outbounds[0].type=="hysteria2"' "$T/cl/singbox.json" >/dev/null && ok "s
 grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:443/' "$T/cl/hy2.txt" && ok "hy2 链接格式" || bad "hy2 链接格式"
 [ "$(base64 -d "$T/cl/hy2.b64")" = "$(cat "$T/cl/hy2.txt")" ] && ok "hy2.b64 解码一致" || bad "hy2.b64"
 grep -q 'name: PROXY' "$T/cl/openclash.yaml" && grep -q 'MATCH,PROXY' "$T/cl/openclash.yaml" && ok "yaml: 组名 PROXY + MATCH,PROXY" || bad "yaml 组名/兜底规则"
-grep -q 'REJECT' "$T/cl/openclash.yaml" && ok "yaml: AI UDP REJECT 规则存在" || bad "yaml 缺 AI UDP REJECT"
-# 客户端 REJECT 域名必须与服务端 AI 清单一致
-n_yaml=$(grep 'REJECT' "$T/cl/openclash.yaml" | grep -o 'DOMAIN-SUFFIX,[^)]*' | wc -l); n_list=$(grep -cvE '^\s*(#|$)' config/ai-domains.txt)
+grep -q '^  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT$' "$T/cl/openclash.yaml" && ok "yaml: 全局禁 UDP 443 QUIC" || bad "yaml 缺全局禁 QUIC"
 ! grep -qE '^\s+(up|down):' "$T/cl/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl/singbox.json" >/dev/null && ok "默认带宽 0/0：不写 up/down（客户端 BBR）" || bad "默认带宽应为 0/0（BBR）"
-[ "$n_yaml" = "$n_list" ] && ok "yaml REJECT 域名数($n_yaml) = ai-domains.txt($n_list)" || bad "yaml REJECT 域名数 $n_yaml != $n_list"
+assert_mihomo_redlines "$T/cl/openclash.yaml" "默认 yaml"
 
 echo "== gen-clients: 跳跃 + REALITY 附加节点"
 # shellcheck disable=SC2034
@@ -295,25 +366,38 @@ SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv
 jq -e 'all(.outbounds[]; .tag|startswith("TestProv-")) and ([.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY"])' "$T/cl3/singbox.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY$' "$T/cl3/hy2.txt" && ! grep -qE '#TestProv-VLESS-REALITY-SKYLINE' "$T/cl3/hy2.txt" && ok "节点名带 Provider 前缀（默认 REALITY=VLESS-REALITY，无 SKYLINE）" || bad "节点名前缀"
 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --up-mbps 0 --down-mbps 0 --out "$T/cl4" >"$T/gc4" 2>&1 && ok "gen-clients(带宽 0 = BBR) 运行" || { bad "gen-clients(带宽0)"; cat "$T/gc4"; }
 ! grep -qE '^\s+(up|down):' "$T/cl4/openclash.yaml" && jq -e 'all(.outbounds[]; has("up_mbps")|not)' "$T/cl4/singbox.json" >/dev/null && [ ! -e "$T/cl4/TestProv.yaml" ] && ok "带宽 0：yaml/json 不写 up/down（客户端 BBR），无 provider 时不产副本" || bad "带宽 0 处理"
-echo "== gen-clients: RITHMIC_PIN=1 → 另出电脑行情优化版 openclash-rithmic.yaml（规则指向 PROXY，无单独分组）；普通版/手机 json 不含 Rithmic"
+echo "== gen-clients: RITHMIC_PIN=1 → 另出电脑行情优化版 openclash-rithmic.yaml（独立 Rithmic select 组）；普通版/手机 json 不含 Rithmic"
 RITHMIC_PIN=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc6" 2>&1 && ok "gen-clients(RITHMIC_PIN=1) 运行（mihomo -t / sing-box check 同步校验）" || { bad "gen-clients(RITHMIC_PIN=1)"; cat "$T/gc6"; }
 nd=$(grep -cvE '^\s*(#|$)' config/direct-pin-domains.txt); nc=$(grep -cvE '^\s*(#|$)' config/direct-pin-cidrs.txt)
 Y6="$T/cl6/openclash-rithmic.yaml"
 [ -f "$Y6" ] && [ "$(stat -c %a "$Y6")" = 600 ] && [ -f "$T/cl6/TestProv-Rithmic.yaml" ] && cmp -s "$Y6" "$T/cl6/TestProv-Rithmic.yaml" && [ "$(stat -c %a "$T/cl6/TestProv-Rithmic.yaml")" = 600 ] && ok "优化版 openclash-rithmic.yaml + 交付副本 <Provider>-Rithmic.yaml（600）" || bad "优化版文件缺失/权限"
 if command -v mihomo >/dev/null || [ -x /home/box/bin/mihomo ]; then grep -q 'mihomo -t 校验通过: openclash-rithmic.yaml' "$T/gc6" && ok "mihomo -t 校验通过（优化版）" || bad "优化版未经 mihomo -t 校验"; else skip "mihomo 未安装"; fi
-! grep -qi 'rithmic' <(grep -vE '^\s*#' "$Y6" | sed -n '/^proxy-groups:/,/^rules:/p') && [ "$(grep '^  - name:' <(sed -n '/^proxy-groups:/,/^rules:/p' "$Y6") | grep -vc -- '-\?AUTO$')" = 1 ] && ok "优化版: 无单独 RITHMIC 分组（只有 PROXY + AUTO 自动切换）" || bad "优化版出现额外分组"
-[ "$(grep -c '^  - DOMAIN-SUFFIX,.*,PROXY$' "$Y6")" = "$nd" ] && [ "$(grep -c '^  - IP-CIDR,.*,PROXY,no-resolve$' "$Y6")" = "$nc" ] && ok "优化版: Rithmic/ATAS 规则数 = 清单且指向 PROXY（域名 $nd / 网段 $nc，no-resolve）" || bad "优化版规则数/目标"
-lr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$' "$Y6" | tail -1 | cut -d: -f1); fg=$(grep -nE '^  - (GEOIP|GEOSITE|MATCH),' "$Y6" | head -1 | cut -d: -f1)
-[ -n "$lr" ] && [ "$lr" -lt "$fg" ] && ok "优化版: Rithmic 规则排在 GEOIP/GEOSITE/MATCH 之前" || bad "优化版规则顺序"
-! sed -n '/fake-ip-filter:/,/default-nameserver:/p' "$Y6" | grep -qE 'rithmic|theomne|atas|orderflow' && ok "优化版: Rithmic/ATAS 不在 fake-ip-filter" || bad "优化版 fake-ip-filter 含 Rithmic"
-diff <(grep -vE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,PROXY(,no-resolve)?$|^  # Rithmic / ATAS' "$Y6") "$T/cl6/openclash.yaml" >/dev/null && ok "优化版 = 普通版 + Rithmic/ATAS 规则（其余逐行一致）" || bad "优化版与普通版有其它差异"
+grep -q '^  - name: Rithmic$' "$Y6" && grep -A2 '^  - name: Rithmic$' "$Y6" | grep -q '^    type: select$' && ! grep -A20 '^  - name: Rithmic$' "$Y6" | grep -qE 'type: (url-test|load-balance)' && ok "优化版: 独立 Rithmic 组为 select（非 url-test/load-balance）" || bad "优化版 Rithmic 组类型"
+diff <(clash_group_proxies "$Y6" Rithmic) <(printf '      - %s\n' TestProv-HY2-WARP DIRECT TestProv-HY2-WARP-HOP) >/dev/null && ok "优化版: Rithmic 组成员 = 主 HY2, DIRECT, HOP" || bad "优化版 Rithmic 组成员"
+[ "$(grep -c '^  - DOMAIN-SUFFIX,.*,Rithmic,no-resolve$' "$Y6")" = "$nd" ] && [ "$(grep -c '^  - IP-CIDR,.*,Rithmic,no-resolve$' "$Y6")" = "$nc" ] && ok "优化版: Rithmic/ATAS 规则数 = 清单且指向 Rithmic 组（域名 $nd / 网段 $nc，均 no-resolve）" || bad "优化版规则数/目标"
+quic=$(grep -n '^  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT$' "$Y6" | cut -d: -f1)
+fr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,Rithmic,no-resolve$' "$Y6" | head -1 | cut -d: -f1)
+lr=$(grep -nE '^  - (DOMAIN-SUFFIX|IP-CIDR),.*,Rithmic,no-resolve$' "$Y6" | tail -1 | cut -d: -f1)
+gg=$(grep -n '^  - GEOSITE,google,PROXY$' "$Y6" | cut -d: -f1)
+[ -n "$quic" ] && [ -n "$fr" ] && [ -n "$lr" ] && [ -n "$gg" ] && [ "$quic" -lt "$fr" ] && [ "$lr" -lt "$gg" ] && ok "优化版: Rithmic 规则在禁 QUIC 之后、GEOSITE,google 之前" || bad "优化版规则顺序"
+! sed -n '/fake-ip-filter:/,/^hosts:/p' "$Y6" | grep -qE 'rithmic|theomne|atas|orderflow' && ok "优化版: Rithmic/ATAS 不在 fake-ip-filter" || bad "优化版 fake-ip-filter 含 Rithmic"
+diff <(awk '
+  $0=="  - name: Rithmic" {skip=1; next}
+  skip && ($0=="" || $0=="rules:" || $0 ~ /^  - name: /) {skip=0}
+  skip {next}
+  $0 ~ /^  - (DOMAIN-SUFFIX|IP-CIDR),.*,Rithmic,no-resolve$/ {next}
+  $0 ~ /^  # 3\. 专有业务/ {next}
+  {print}
+' "$Y6") "$T/cl6/openclash.yaml" >/dev/null && ok "优化版 = 普通版 + Rithmic 组与规则（其余逐行一致）" || bad "优化版与普通版有其它差异"
+assert_mihomo_redlines "$Y6" "优化版 yaml"
 ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/openclash.yaml" && ! grep -qiE 'rithmic|theomne|atas\.net|orderflow' "$T/cl6/singbox.json" && jq -e 'has("route")|not' "$T/cl6/singbox.json" >/dev/null && ok "RITHMIC_PIN=1: 普通版 yaml 与手机 singbox.json 不含 Rithmic/ATAS" || bad "普通版/手机 json 含 Rithmic"
 STREAM_TUNE=1 RITHMIC_PIN=0 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl6" >"$T/gc7" 2>&1 && [ ! -e "$T/cl6/openclash-rithmic.yaml" ] && [ ! -e "$T/cl6/TestProv-Rithmic.yaml" ] && ok "RITHMIC_PIN=0 重跑（即使 STREAM_TUNE=1）：不出/清掉优化版文件" || bad "RITHMIC_PIN=0 残留优化版"
 ! grep -qi 'RITHMIC' "$T/cl2/openclash.yaml" && [ ! -e "$T/cl2/openclash-rithmic.yaml" ] && jq -e 'has("route")|not' "$T/cl2/singbox.json" >/dev/null && ok "默认(RITHMIC_PIN=0)：无优化版、客户端无 Rithmic 规则（与原来一致）" || bad "默认出现 Rithmic"
-echo "== gen-clients: 随机跳跃间隔 / Salamander 冷备节点"
-grep -q '^    hop-interval: 30$' "$T/cl2/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="30s" and (.outbounds[1]|has("hop_interval_max")|not)' "$T/cl2/singbox.json" >/dev/null && ok "默认跳跃间隔 30（与旧版一致）" || bad "默认跳跃间隔"
-SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 20-60 --out "$T/cl8" >"$T/gc8" 2>&1 && ok "gen-clients(--hop-interval 20-60) 运行（mihomo -t / sing-box check）" || { bad "gen-clients(--hop-interval 20-60)"; cat "$T/gc8"; }
-grep -q '^    hop-interval: "20-60"$' "$T/cl8/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="20s" and .outbounds[1].hop_interval_max=="60s"' "$T/cl8/singbox.json" >/dev/null && ok "随机跳跃: yaml \"20-60\" / sing-box hop_interval 20s + hop_interval_max 60s" || bad "随机跳跃间隔输出"
+echo "== gen-clients: 跳跃间隔（纯整数） / Salamander 冷备节点"
+grep -q '^    hop-interval: 30$' "$T/cl2/openclash.yaml" && ! grep -qE 'hop-interval: "' "$T/cl2/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="30s" and (.outbounds[1]|has("hop_interval_max")|not)' "$T/cl2/singbox.json" >/dev/null && ok "默认跳跃间隔 30（纯整数，无字符串区间）" || bad "默认跳跃间隔"
+( export SKYLINE_DIR="$T/k" HOP_INTERVAL=20-60; . lib/common.sh; SERVER_IP=203.0.113.10; SSH_PORT=40022; resolve_params; [ "$HOP_INTERVAL" = 30 ] ) && ok "旧 HOP_INTERVAL=20-60 在 resolve_params 回落到 30" || bad "20-60 未回落"
+SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 20-60 --out "$T/cl8" >"$T/gc8" 2>&1 && ok "gen-clients(--hop-interval 20-60) 仍可运行（回落到 30）" || { bad "gen-clients(--hop-interval 20-60)"; cat "$T/gc8"; }
+grep -q '^    hop-interval: 30$' "$T/cl8/openclash.yaml" && ! grep -qE 'hop-interval: "' "$T/cl8/openclash.yaml" && jq -e '.outbounds[1].hop_interval=="30s" and (.outbounds[1]|has("hop_interval_max")|not)' "$T/cl8/singbox.json" >/dev/null && ok "旧区间 20-60：yaml/json 均写出纯整数 30，无 hop_interval_max" || bad "20-60 仍写出了字符串区间"
 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --hop-interval 2 --out "$T/cl9" >/dev/null 2>&1 && bad "应拒绝 --hop-interval 2" || ok "拒绝 --hop-interval 2"
 SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >"$T/gc10" 2>&1 && ok "gen-clients(SALAMANDER_PORT) 运行" || { bad "gen-clients(SALAMANDER_PORT)"; cat "$T/gc10"; }
 for f in openclash-salamander.yaml singbox-salamander.json hy2-salamander.txt TestProv-hy2-salamander.yaml TestProv-hy2-salamander.json TestProv-hy2-salamander.txt; do [ -f "$T/cl10/$f" ] && [ "$(stat -c %a "$T/cl10/$f")" = 600 ] && ok "冷备文件 $f（600）" || bad "冷备文件 $f 缺失/权限"; done
@@ -327,17 +411,17 @@ grep -q '^hysteria2://TESTPASSWORD123@203.0.113.10:20443/?.*obfs=salamander&obfs
 ! grep -q 'salamander' "$T/cl10/openclash.yaml" "$T/cl10/singbox.json" "$T/cl10/hy2.txt" && ok "主客户端文件不含冷备节点（不影响主配置）" || bad "主客户端文件混入冷备"
 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl10" >/dev/null 2>&1 && [ ! -e "$T/cl10/openclash-salamander.yaml" ] && [ ! -e "$T/cl10/TestProv-hy2-salamander.yaml" ] && ok "无 SALAMANDER_PORT 重跑：清掉冷备文件" || bad "冷备文件残留"
 SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --publish "$T/pub" --quiet >/dev/null 2>&1 && [ ! -e "$T/pub/openclash-salamander.yaml" ] && ok "--publish 订阅端点不发布冷备节点" || bad "--publish 发布了冷备"
-echo "== gen-clients: 自动切换组 AUTO（fallback）/ REALITY 后量子测试节点"
+echo "== gen-clients: 自动切换组 AUTO（url-test，仅 HY2）/ REALITY 后量子测试节点"
 Y2="$T/cl2/openclash.yaml"
 sed -n '/^proxy-groups:/,/^rules:/p' "$Y2" > "$T/pg2"
 grep -A3 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - AUTO$' && ok "AUTO 组在 PROXY 首位（默认选中）" || bad "AUTO 未在 PROXY 首位"
-grep -A12 '^  - name: AUTO$' "$T/pg2" > "$T/ag"
-grep -q '^    type: fallback$' "$T/ag" && diff <(grep -E '^      - ' "$T/ag") <(printf '      - HY2-WARP-HOP\n      - HY2-WARP\n      - VLESS-REALITY\n') >/dev/null && ok "AUTO=fallback，顺序 HOP → HY2 → REALITY" || bad "AUTO 组成员/顺序"
-grep -q '^    url: https://cp.cloudflare.com/generate_204$' "$T/ag" && grep -q '^    interval: 300$' "$T/ag" && grep -q '^    lazy: true$' "$T/ag" && grep -q '^    expected-status: 204$' "$T/ag" && ok "AUTO 健康检查: cp.cloudflare.com/generate_204, 300s, lazy, 204" || bad "AUTO 健康检查参数"
-grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - HY2-WARP$' && grep -A6 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - VLESS-REALITY$' && grep -A7 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - DIRECT$' && ok "PROXY 手选组保留原节点 + DIRECT" || bad "PROXY 手选组缺原节点"
+grep -A20 '^  - name: AUTO$' "$T/pg2" > "$T/ag"
+grep -q '^    type: url-test$' "$T/ag" && ! grep -qE 'type: (fallback|load-balance)' "$T/ag" && diff <(clash_group_proxies "$Y2" AUTO) <(printf '      - HY2-WARP\n      - HY2-WARP-HOP\n') >/dev/null && ok "AUTO=url-test，仅含 HY2（主节点 → HOP），不含 REALITY" || bad "AUTO 组成员/类型"
+grep -q '^    url: http://www.gstatic.com/generate_204$' "$T/ag" && grep -q '^    interval: 300$' "$T/ag" && grep -q '^    tolerance: 50$' "$T/ag" && ! grep -q '^    lazy:' "$T/ag" && ! grep -q '^    timeout:' "$T/ag" && ok "AUTO 健康检查: gstatic generate_204, interval 300, tolerance 50" || bad "AUTO 健康检查参数"
+grep -A8 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - HY2-WARP$' && grep -A8 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - VLESS-REALITY$' && grep -A8 '^  - name: PROXY$' "$T/pg2" | grep -q '^      - DIRECT$' && ok "PROXY 手选组保留原节点 + DIRECT" || bad "PROXY 手选组缺原节点"
 jq -e '[.outbounds[].type]|all(.=="hysteria2" or .=="vless")' "$T/cl2/singbox.json" >/dev/null && ok "singbox.json 只含节点（NetProxy 订阅不接受 urltest/selector）" || bad "singbox.json 混入分组"
 CLIENT_AUTO_GROUP=0 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl11" --quiet >/dev/null 2>&1
-! grep -q 'AUTO' "$T/cl11/openclash.yaml" && diff <(grep -vE '^      - AUTO$' "$Y2" | sed '/^  - name: AUTO$/,/^    expected-status: 204$/d') "$T/cl11/openclash.yaml" >/dev/null && ok "CLIENT_AUTO_GROUP=0: 无 AUTO，其余与默认逐行一致" || bad "CLIENT_AUTO_GROUP=0 输出"
+! grep -q 'AUTO' "$T/cl11/openclash.yaml" && diff <(clash_strip_auto "$Y2") "$T/cl11/openclash.yaml" >/dev/null && ok "CLIENT_AUTO_GROUP=0: 无 AUTO，其余与默认逐行一致" || bad "CLIENT_AUTO_GROUP=0 输出"
 SALAMANDER_PORT=20443 SALAMANDER_PASSWORD=TESTSALAMANDERPW SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl15" --quiet >/dev/null 2>&1
 [ -s "$T/cl15/openclash-salamander.yaml" ] && ! grep -q 'AUTO' "$T/cl15/openclash-salamander.yaml" && grep -q '^      - AUTO$' "$T/cl15/openclash.yaml" && ok "冷备单节点 yaml 不生成 AUTO 组（主 yaml 照常有）" || bad "冷备 yaml 的 AUTO 组"
 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl12" --quiet >/dev/null 2>&1 && grep -q '^  - name: TestProv-AUTO$' "$T/cl12/openclash.yaml" && grep -q '^      - TestProv-AUTO$' "$T/cl12/openclash.yaml" && ok "--provider: 组名 <Provider>-AUTO" || bad "--provider AUTO 组名"
@@ -347,15 +431,15 @@ Y14="$T/cl14/openclash.yaml"
 grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc14" && ok "mihomo -t 校验通过（含 PQ 测试节点）" || skip "mihomo 未安装"
 [ "$(grep -c 'support-x25519mlkem768: true' "$Y14")" = 1 ] && grep -B16 'support-x25519mlkem768: true' "$Y14" | grep -q 'name: TestProv-VLESS-REALITY-PQ-TEST' && ok "PQ 测试节点: 独立节点 + support-x25519mlkem768" || bad "PQ 测试节点内容"
 diff <(sed '/^  - name: TestProv-VLESS-REALITY-PQ-TEST$/,/support-x25519mlkem768: true$/d; /^      - TestProv-VLESS-REALITY-PQ-TEST$/d' "$Y14") "$T/cl12/openclash.yaml" >/dev/null && ok "PQ 测试节点不改原节点（去掉后与默认逐行一致）" || bad "PQ 测试节点影响了其它内容"
-! sed -n '/^  - name: TestProv-AUTO$/,/expected-status/p' "$Y14" | grep -q 'PQ-TEST' && ok "PQ 测试节点不进 AUTO 自动切换" || bad "PQ 测试节点进了 AUTO"
+! clash_group_proxies "$Y14" TestProv-AUTO | grep -q 'PQ-TEST' && ! clash_group_proxies "$Y14" TestProv-AUTO | grep -q 'VLESS-REALITY' && ok "PQ / REALITY 测试节点不进 AUTO（仅 HY2）" || bad "PQ 测试节点进了 AUTO"
 cmp -s "$T/cl14/singbox.json" "$T/cl12/singbox.json" && cmp -s "$T/cl14/hy2.txt" "$T/cl12/hy2.txt" && ok "PQ 测试节点不进 json / 分享链接" || bad "PQ 测试节点影响 json/链接"
-echo "== gen-clients: CLASH_LAYOUT=plain（yaml 无前缀命名 + AUTO 含全部节点）"
+echo "== gen-clients: CLASH_LAYOUT=plain（yaml 无前缀命名；AUTO 仅含 HY2）"
 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALITY_PQ_TEST=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl16" >"$T/gc16" 2>&1 && ok "gen-clients(CLASH_LAYOUT=plain) 运行" || { bad "gen-clients(CLASH_LAYOUT=plain)"; cat "$T/gc16"; }
 Y16="$T/cl16/TestProv.yaml"
 grep -q 'mihomo -t 校验通过: openclash.yaml' "$T/gc16" && ok "mihomo -t 校验通过（plain）" || skip "mihomo 未安装"
 diff <(grep -E '^  - name: ' <(sed -n '/^proxies:/,/^proxy-groups:/p' "$Y16")) <(printf '  - name: %s\n' HY2-WARP HY2-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ) >/dev/null && ok "plain: 节点名无前缀，REALITY 用 CLASH_REALITY_NAME，PQ 名 -PQ" || bad "plain 节点名"
 diff <(sed -n '/^  - name: PROXY$/,/^  - name: AUTO$/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' AUTO HY2-WARP HY2-WARP-HOP VLESS-REALITY-LA VLESS-REALITY-LA-PQ DIRECT) >/dev/null && ok "plain: PROXY = AUTO, HY2, HOP, REALITY, PQ, DIRECT" || bad "plain PROXY 顺序"
-diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$Y16" | grep -E '^      - ') <(printf '      - %s\n' HY2-WARP-HOP VLESS-REALITY-LA-PQ HY2-WARP VLESS-REALITY-LA) >/dev/null && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y16" | grep -q '^    type: fallback$' && ok "plain: AUTO(fallback) = HOP, PQ, HY2, REALITY" || bad "plain AUTO 顺序"
+diff <(clash_group_proxies "$Y16" AUTO) <(printf '      - %s\n' HY2-WARP HY2-WARP-HOP) >/dev/null && grep -q '^    type: url-test$' <(sed -n '/^  - name: AUTO$/,/^rules:/p' "$Y16") && grep -q '^    tolerance: 50$' <(sed -n '/^  - name: AUTO$/,/^rules:/p' "$Y16") && ok "plain: AUTO(url-test) 仅含 HY2（主节点 → HOP），tolerance 50" || bad "plain AUTO 顺序"
 ! grep -q 'TestProv-' "$Y16" && jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-LA"]' "$T/cl16/TestProv.json" >/dev/null && grep -qE '#TestProv-VLESS-REALITY-LA$' "$T/cl16/TestProv-hy2.txt" && ! grep -qiE 'REALITY.*SKYLINE|SKYLINE.*REALITY' <(jq -r '.outbounds[].tag' "$T/cl16/TestProv.json"; grep -oE '#[^[:space:]]+$' "$T/cl16/TestProv-hy2.txt") && ok "plain: yaml 无前缀；json/链接 REALITY 也用 CLASH_REALITY_NAME（带 Provider 前缀，无 SKYLINE）" || bad "plain json/链接命名"
 diff <(sed -E 's/TestProv-//; s/VLESS-REALITY-PQ-TEST/__PQ__/g; s/VLESS-REALITY/VLESS-REALITY-LA/g; s/__PQ__/VLESS-REALITY-LA-PQ/g' "$Y14" | grep -vE '^      - (HY2-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$') <(grep -vE '^      - (HY2-WARP(-HOP)?|VLESS-REALITY-LA(-PQ)?)$' "$Y16") >/dev/null && ok "plain: 除改名与组成员顺序外与 classic 逐行一致（凭据/端口/规则不变）" || bad "plain 改动超出命名/分组"
 CLASH_LAYOUT=bogus SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl17" --quiet >/dev/null 2>&1 && bad "应拒绝非法 CLASH_LAYOUT" || ok "拒绝非法 CLASH_LAYOUT"
@@ -401,12 +485,12 @@ REALITY_CLIENT_PQ=1 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-LA REALI
 Y20="$T/cl20/TestProv.yaml"; [ -s "$Y20" ] || Y20="$T/cl20/openclash.yaml"
 grep -q 'mihomo -t 校验通过' "$T/gc20" && ok "mihomo -t 通过（REALITY_CLIENT_PQ=1）" || skip "mihomo 未安装"
 [ "$(grep -c 'support-x25519mlkem768: true' "$Y20")" = 2 ] && sed -n '/^  - name: VLESS-REALITY-LA$/,/^  - name: /p' "$Y20" | grep -q 'support-x25519mlkem768: true' && ok "REALITY_CLIENT_PQ=1: 主 REALITY 节点也带 support-x25519mlkem768（节点名不变）" || bad "REALITY_CLIENT_PQ=1 主节点"
-diff <(grep -v 'support-x25519mlkem768' "$Y20" | sed -E 's/^    interval: 120$/    interval: 300/; s/^    timeout: 1500$/    timeout: 3000/') <(grep -v 'support-x25519mlkem768' "$Y16") >/dev/null && ok "REALITY_CLIENT_PQ / 健康参数只改这几行（凭据/端口/规则不变）" || bad "REALITY_CLIENT_PQ / 健康参数改动超出预期"
-sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    interval: 120$' && sed -n '/^  - name: AUTO$/,/expected-status/p' "$Y20" | grep -q '^    timeout: 1500$' && ok "AUTO 健康检查 120s / 1500ms（CLIENT_HEALTH_*）" || bad "CLIENT_HEALTH_* 未生效"
+diff <(grep -v 'support-x25519mlkem768' "$Y20" | sed -E 's/^    interval: 120$/    interval: 300/') <(grep -v 'support-x25519mlkem768' "$Y16") >/dev/null && ok "REALITY_CLIENT_PQ / 健康参数只改这几行（凭据/端口/规则不变）" || bad "REALITY_CLIENT_PQ / 健康参数改动超出预期"
+sed -n '/^  - name: AUTO$/,/^rules:/p' "$Y20" | grep -q '^    interval: 120$' && sed -n '/^  - name: AUTO$/,/^rules:/p' "$Y20" | grep -q '^    tolerance: 50$' && ok "AUTO 健康检查 interval 120s + tolerance 50（CLIENT_HEALTH_INTERVAL）" || bad "CLIENT_HEALTH_* 未生效"
 cmp -s "$T/cl20/TestProv.json" "$T/cl16/TestProv.json" && cmp -s "$T/cl20/TestProv-hy2.txt" "$T/cl16/TestProv-hy2.txt" && ok "REALITY_CLIENT_PQ / 健康参数不影响 json / 分享链接（手机无需重导）" || bad "REALITY_CLIENT_PQ 影响了 json/链接"
 REALITY_PQ_TEST=1 SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl21" --quiet >/dev/null 2>&1; cmp -s "$T/cl21/openclash.yaml" "$T/cl14/openclash.yaml" && ok "默认（REALITY_CLIENT_PQ=0、健康 300/3000）yaml 与之前逐字节一致" || bad "默认 yaml 变了"
 CLASH_LAYOUT=plain SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --out "$T/cl22" --quiet >/dev/null 2>&1
-diff <(sed -n '/^  - name: AUTO$/,/^    url:/p' "$T/cl22/openclash.yaml" | grep -E '^      - ') <(printf '      - %s\n' HY2-WARP-HOP HY2-WARP VLESS-REALITY) >/dev/null && ok "plain 无 PQ: AUTO = HOP, HY2, REALITY（默认无 SKYLINE）" || bad "plain 无 PQ AUTO 顺序"
+diff <(clash_group_proxies "$T/cl22/openclash.yaml" AUTO) <(printf '      - %s\n' HY2-WARP HY2-WARP-HOP) >/dev/null && ok "plain 无 PQ: AUTO 仅含 HY2（主节点 → HOP，默认无 SKYLINE）" || bad "plain 无 PQ AUTO 顺序"
 # 显式指定含 SKYLINE 的 REALITY 名时允许出现（用户主动写进 CLASH_REALITY_NAME）
 CLASH_LAYOUT=plain CLASH_REALITY_NAME=VLESS-REALITY-SKYLINE SKYLINE_DIR="$T/k" ./gen-clients.sh --server-ip 203.0.113.10 --provider TestProv --out "$T/cl23" --quiet >/dev/null 2>&1
 jq -e '[.outbounds[]|select(.type=="vless")|.tag]==["TestProv-VLESS-REALITY-SKYLINE"]' "$T/cl23/singbox.json" >/dev/null && grep -q '^  - name: VLESS-REALITY-SKYLINE$' "$T/cl23/openclash.yaml" && grep -q '#TestProv-VLESS-REALITY-SKYLINE$' "$T/cl23/hy2.txt" && ok "显式 CLASH_REALITY_NAME=...-SKYLINE 时三端一致带 SKYLINE" || bad "显式 SKYLINE 命名"

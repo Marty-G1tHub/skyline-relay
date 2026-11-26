@@ -38,9 +38,9 @@ ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m  %s\n' "$*"; }
 bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m  %s\n' "$*"; }
 wrn()  { WARN=$((WARN+1)); printf '  \033[33mWARN\033[0m  %s\n' "$*"; }
 chk()  { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else bad "$d"; fi; }
-# WARP 路由的期望域名清单：AI（总是）+ Google 全家（GOOGLE_VIA_WARP=1 时）
-warp_domains_expected() { domains_list "$HERE/config/ai-domains.txt"; [ "${GOOGLE_VIA_WARP:-0}" = 1 ] && domains_list "$HERE/config/google-domains.txt"; true; }
-# GOOGLE_VIA_WARP=1 时的端到端：经客户端代理访问 Google 必须不被判成大陆（不跳 google.com.hk / hkredirect），Play/Gemini 接口可达
+# 出口是否走 WARP / 干净落地
+exit_is_proxy() { case "${1:-direct}" in warp|warp-v6|landing) return 0;; *) return 1;; esac; }
+# GOOGLE_EXIT 为 warp/warp-v6/landing 时的端到端：经客户端代理访问 Google 必须不被判成大陆
 # $1=标签 $2=curl 代理参数
 google_e2e() {
   local label="$1" rp="$2" r code loc
@@ -59,50 +59,55 @@ google_e2e() {
 load_state
 [ "$FAILCLOSED" = 0 ] || require_managed_install
 if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
-  C=/usr/local/etc/xray/config.json
+  C=/usr/local/etc/sing-box/config.json
   [ -r "$C" ] || { echo "没有 state.env 也没有 $C，无法推断参数；请先部署或手动传环境变量" >&2; exit 2; }
   : "${SSH_PORT:=$(sshd -T | awk '$1=="port"{p=$2} END{print p}' | head -1)}"
   # 过渡态可能同时监听 22: 取非 22 的那个
   sp=$(sshd -T | awk '$1=="port" && $2!=22{print $2; exit}'); [ -n "$sp" ] && SSH_PORT="$sp"
-  : "${HY2_PORT:=$(jq -r '.inbounds[]|select(.tag=="hy2-xr")|.port' "$C")}"
-  : "${HY2_PASSWORD:=$(jq -r '.inbounds[]|select(.tag=="hy2-xr")|.settings.users[0].auth' "$C")}"
-  : "${FALLBACK_PORT:=$(jq -r '.inbounds[]|select(.tag=="hy2-xr-tmp")|.port // empty' "$C")}"
-  : "${DOMAIN:=$(jq -r '.inbounds[]|select(.tag=="hy2-xr")|.streamSettings.tlsSettings.certificates[0].certificateFile' "$C" | awk -F/ '{print $(NF-1)}')}"
-  so=$(jq -r '.outbounds[]|select(.tag=="static-socks")|.settings|"\(.address) \(.port) \(.user // "") \(.pass // "")"' "$C" 2>/dev/null | head -1)
+  : "${HY2_PORT:=$(jq -r '.inbounds[]|select(.tag=="hy2-in")|.listen_port' "$C")}"
+  : "${HY2_PASSWORD:=$(jq -r '.inbounds[]|select(.tag=="hy2-in")|.users[0].password' "$C")}"
+  : "${FALLBACK_PORT:=$(jq -r '.inbounds[]|select(.tag=="hy2-fallback")|.listen_port // empty' "$C")}"
+  : "${DOMAIN:=$(jq -r '.inbounds[]|select(.tag=="hy2-in")|.tls.certificate_path' "$C" | awk -F/ '{print $(NF-1)}')}"
+  so=$(jq -r '.outbounds[]|select(.tag=="static-socks")|"\(.server) \(.server_port) \(.username // "") \(.password // "")"' "$C" 2>/dev/null | head -1)
   if [ -n "$so" ]; then read -r STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER STATIC_SOCKS_PASS <<<"$so"; fi
   [ -n "${SERVER_IP:-}" ] || SERVER_IP=$(detect_server_ip || echo 0.0.0.0)
   # 新功能的线上状态反推（老机器没有 state.env 时）
-  if [ -z "${ACCESS_LOG:-}" ]; then [ "$(jq -r '.log.access // ""' "$C")" = none ] && ACCESS_LOG=off || ACCESS_LOG=on; fi
+  if [ -z "${ACCESS_LOG:-}" ]; then [ "$(jq -r '.log.level // "warn"' "$C")" = "info" ] && ACCESS_LOG=on || ACCESS_LOG=off; fi
   if [ -z "${MASQ_MODE:-}" ]; then
-    mt=$(jq -r '.inbounds[0].streamSettings.hysteriaSettings.masquerade.type // "none"' "$C")
-    case "$mt" in proxy) MASQ_MODE=proxy; MASQ_URL=$(jq -r '.inbounds[0].streamSettings.hysteriaSettings.masquerade.url' "$C");; string) MASQ_MODE=string;; *) MASQ_MODE=none;; esac
+    mt=$(jq -r '.inbounds[]|select(.tag=="hy2-in")|.masquerade.type // .masquerade // "none"' "$C" | head -1)
+    case "$mt" in proxy) MASQ_MODE=proxy; MASQ_URL=$(jq -r '.inbounds[]|select(.tag=="hy2-in")|.masquerade.url // empty' "$C");; string) MASQ_MODE=string;; *) MASQ_MODE=none;; esac
   fi
   if [ -z "${HOP_RANGE:-}" ] && [ -r /etc/nftables.conf ]; then HOP_RANGE=$(sed -nE 's/^[[:space:]]*udp dport ([0-9]+-[0-9]+) counter redirect to :[0-9]+.*/\1/p' /etc/nftables.conf | head -1); fi
-  RJ=/etc/sing-box-reality/config.json   # REALITY 由 sing-box 提供（旧版 xray reality.json 已弃用）
-  if [ -z "${REALITY_ENABLE:-}" ] && [ -r "$RJ" ]; then
+  if [ -z "${REALITY_ENABLE:-}" ] && jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==1' "$C" >/dev/null 2>&1; then
     REALITY_ENABLE=1
-    REALITY_UUID=$(jq -r '.inbounds[0].users[0].uuid' "$RJ"); REALITY_PRIVATE_KEY=$(jq -r '.inbounds[0].tls.reality.private_key' "$RJ")
-    REALITY_SHORT_ID=$(jq -r '.inbounds[0].tls.reality.short_id[0]' "$RJ"); REALITY_DEST=$(jq -r '.inbounds[0].tls.server_name' "$RJ"); REALITY_PORT=$(jq -r '.inbounds[0].listen_port // 443' "$RJ")
-    REALITY_PUBLIC_KEY=$(xray x25519 -i "$REALITY_PRIVATE_KEY" 2>/dev/null | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]')
+    REALITY_UUID=$(jq -r '.inbounds[]|select(.tag=="reality-in")|.users[0].uuid' "$C")
+    REALITY_PRIVATE_KEY=$(jq -r '.inbounds[]|select(.tag=="reality-in")|.tls.reality.private_key' "$C")
+    REALITY_SHORT_ID=$(jq -r '.inbounds[]|select(.tag=="reality-in")|.tls.reality.short_id[0]' "$C")
+    REALITY_DEST=$(jq -r '.inbounds[]|select(.tag=="reality-in")|.tls.server_name' "$C")
+    REALITY_PORT=$(jq -r '.inbounds[]|select(.tag=="reality-in")|.listen_port // 443' "$C")
   fi
   if [ -z "${AI_IP_RULES:-}" ]; then
-    ipj=$(jq -c '[.routing.rules[]|select(.outboundTag=="warp-official" and .network=="tcp" and has("ip"))|.ip[]]' "$C")
-    if [ "$ipj" != "[]" ]; then AI_IP_RULES=1; AI_IPS_FILE=$(mktemp); jq -r '.[]' <<<"$ipj" > "$AI_IPS_FILE"; fi
+    ipj=$(jq -c '[.route.rules[]|select(.outbound=="warp" and has("ip_cidr"))|.ip_cidr[]]' "$C")
+    if [ "$ipj" != "[]" ] && [ "$ipj" != "null" ]; then AI_IP_RULES=1; AI_IPS_FILE=$(mktemp); jq -r '.[]' <<<"$ipj" > "$AI_IPS_FILE"; fi
   fi
-  if [ -z "${GOOGLE_VIA_WARP:-}" ]; then
-    jq -e '[.routing.rules[]|select(.outboundTag=="warp-official" and has("domain"))|.domain[]]|index("domain:googleapis.com")' "$C" >/dev/null 2>&1 && GOOGLE_VIA_WARP=1 || GOOGLE_VIA_WARP=0
+  if [ -z "${GOOGLE_EXIT:-}" ]; then
+    jq -e '[.route.rules[]|select((.outbound=="warp-v6" or .outbound=="warp") and ((.domain_suffix // [])|index("google.com")))]|length>=1' "$C" >/dev/null 2>&1 && GOOGLE_EXIT=warp-v6 || GOOGLE_EXIT=direct
   fi
-  if [ -z "${STREAM_TUNE:-}" ]; then jq -e '.policy.levels["0"].connIdle == 1800' "$C" >/dev/null 2>&1 && STREAM_TUNE=1 || STREAM_TUNE=0; fi
-  if [ -z "${RITHMIC_PIN:-}" ]; then jq -e '[.routing.rules[]|select(.outboundTag=="direct")|(.domain // [])[]]|index("domain:rithmic.com")' "$C" >/dev/null 2>&1 && RITHMIC_PIN=1 || RITHMIC_PIN=0; fi
+  if [ -z "${GEMINI_EXIT:-}" ]; then
+    jq -e '[.route.rules[]|select((.outbound=="warp-v6" or .outbound=="warp") and ((.domain_suffix // [])|index("gemini.google.com")))]|length>=1' "$C" >/dev/null 2>&1 && GEMINI_EXIT=warp-v6 || GEMINI_EXIT=direct
+  fi
+  : "${TRANSLATE_EXIT:=inherit}"
+  if [ -z "${STREAM_TUNE:-}" ]; then jq -e '[.inbounds[]|select(.tag=="hy2-in")|has("tcp_keep_alive")]|any' "$C" >/dev/null 2>&1 && STREAM_TUNE=1 || STREAM_TUNE=0; fi
+  if [ -z "${RITHMIC_PIN:-}" ]; then jq -e '[.route.rules[]|select(.outbound=="direct")|(.domain_suffix // [])[]]|index("rithmic.com")' "$C" >/dev/null 2>&1 && RITHMIC_PIN=1 || RITHMIC_PIN=0; fi
   if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-skyline-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
   [ -d /etc/apt/apt.conf.d ] && { [ -e /etc/apt/apt.conf.d/52skyline-unattended ] && AUTO_UPDATES=1 || AUTO_UPDATES=0; }
   if [ -z "${FQ_FLOW_LIMIT:-}" ] && [ -r /usr/local/sbin/skyline-fq-tune.sh ]; then FQ_FLOW_LIMIT=$(sed -nE 's/^LIMIT=([0-9]+).*/\1/p' /usr/local/sbin/skyline-fq-tune.sh | head -1); fi
   if [ -z "${JOURNAL_MAX:-}" ] && [ -r /etc/systemd/journald.conf.d/50-skyline.conf ]; then JOURNAL_MAX=$(sed -nE 's/^SystemMaxUse=(.*)/\1/p' /etc/systemd/journald.conf.d/50-skyline.conf); fi
   if [ -z "${SWAP_MB:-}" ] && [ -e /swapfile-skyline ]; then SWAP_MB=$(( $(stat -c %s /swapfile-skyline) / 1048576 )); fi
-  SJ=/usr/local/etc/xray/salamander.json
-  if [ -z "${SALAMANDER_PORT:-}" ] && [ -r "$SJ" ]; then
-    SALAMANDER_PORT=$(jq -r '.inbounds[0].port' "$SJ"); SALAMANDER_PASSWORD=$(jq -r '.inbounds[0].streamSettings.finalmask.udp[0].settings.password' "$SJ")
-    systemctl is-enabled --quiet xray-salamander 2>/dev/null && SALAMANDER_ENABLE=1 || SALAMANDER_ENABLE=0
+  if [ -z "${SALAMANDER_PORT:-}" ] && jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length==1' "$C" >/dev/null 2>&1; then
+    SALAMANDER_PORT=$(jq -r '.inbounds[]|select(.tag=="hy2-salamander")|.listen_port' "$C")
+    SALAMANDER_PASSWORD=$(jq -r '.inbounds[]|select(.tag=="hy2-salamander")|.obfs.password' "$C")
+    nft list table inet skyline 2>/dev/null | grep -q "udp dport $SALAMANDER_PORT accept" && SALAMANDER_ENABLE=1 || SALAMANDER_ENABLE=0
   fi
   if [ -z "${ROUTE_MONITOR:-}" ] && [ -r /usr/local/sbin/skyline-route-monitor.sh ]; then
     ROUTE_MONITOR=1; MONITOR_TARGETS=$(sed -nE 's/^TARGETS="([^"]*)".*/\1/p' /usr/local/sbin/skyline-route-monitor.sh | tr ' ' ','); MONITOR_KEEP_DAYS=$(sed -nE 's/^KEEP=([0-9]+).*/\1/p' /usr/local/sbin/skyline-route-monitor.sh)
@@ -117,16 +122,14 @@ SSH_TRANSITION=0
 grep -q 'dport 22 ' /etc/nftables.conf 2>/dev/null && SSH_TRANSITION=1
 export SSH_TRANSITION
 
-echo "== skyline-relay verify  (DOMAIN=$DOMAIN SSH_PORT=$SSH_PORT HY2_PORT=$HY2_PORT 备用端口=${FALLBACK_PORT:-无}$([ "$REALITY_ENABLE" = 1 ] && echo " REALITY=TCP $REALITY_PORT")${EXTRA_TCP_PORTS:+ 额外TCP=$EXTRA_TCP_PORTS}${EXTRA_UDP_PORTS:+ 额外UDP=$EXTRA_UDP_PORTS} SSH过渡=$SSH_TRANSITION$([ "$GOOGLE_VIA_WARP" = 1 ] && echo " Google→WARP"))"
+echo "== skyline-relay verify  (DOMAIN=$DOMAIN SSH_PORT=$SSH_PORT HY2_PORT=$HY2_PORT 备用端口=${FALLBACK_PORT:-无}$([ "$REALITY_ENABLE" = 1 ] && echo " REALITY=TCP $REALITY_PORT")${EXTRA_TCP_PORTS:+ 额外TCP=$EXTRA_TCP_PORTS}${EXTRA_UDP_PORTS:+ 额外UDP=$EXTRA_UDP_PORTS} SSH过渡=$SSH_TRANSITION Gemini=${GEMINI_EXIT:-direct} Google=${GOOGLE_EXIT:-direct} Translate=${TRANSLATE_EXIT:-inherit})"
 
 # ---------- A. 服务 ----------
 echo "-- 服务"
-for s in xray nftables fail2ban cron; do chk "systemd: $s active" systemctl is-active --quiet $s; done
-if [ "$REALITY_ENABLE" = 1 ]; then
-  chk "systemd: sb-reality(sing-box) active" systemctl is-active --quiet sb-reality
-  chk "systemd: sb-reality enabled" systemctl is-enabled --quiet sb-reality
-  ! systemctl is-active --quiet xray@reality && ok "systemd: xray@reality 未运行" || bad "systemd: xray@reality 正在运行（应由 sb-reality 提供 REALITY）"
-fi
+for s in skyline-box nftables fail2ban cron; do chk "systemd: $s active" systemctl is-active --quiet $s; done
+chk "systemd: skyline-box enabled" systemctl is-enabled --quiet skyline-box
+! systemctl is-active --quiet xray 2>/dev/null && ok "systemd: 旧 xray 单元未运行" || wrn "systemd: 旧 xray 单元仍在运行（应已下线）"
+! systemctl is-active --quiet sb-reality 2>/dev/null && ok "systemd: 旧 sb-reality 单元未运行" || wrn "systemd: 旧 sb-reality 单元仍在运行（应已并入 skyline-box）"
 chk "systemd: skyline-cert-check.timer active" systemctl is-active --quiet skyline-cert-check.timer
 [ "$AUTO_UPDATES" = 1 ] && chk "systemd: apt-daily-upgrade.timer active" systemctl is-active --quiet apt-daily-upgrade.timer
 SSHU=ssh; systemctl cat ssh.service >/dev/null 2>&1 || SSHU=sshd
@@ -137,14 +140,9 @@ if [ $SKIP_WARP = 0 ]; then chk "systemd: warp-svc active" systemctl is-active -
 
 # ---------- B. 版本 ----------
 echo "-- 版本钉死"
-xv=$(/usr/local/bin/xray version 2>/dev/null | awk 'NR==1{print $2}')
-[ "$xv" = "$XRAY_VERSION" ] && ok "xray $xv" || bad "xray 版本 '$xv' != 钉死 $XRAY_VERSION"
-[ "$(sha256sum /usr/local/bin/xray | cut -d' ' -f1)" = "$XRAY_BIN_SHA256_AMD64" ] && ok "xray 二进制 sha256 匹配" || bad "xray 二进制 sha256 不匹配"
-if [ "$REALITY_ENABLE" = 1 ]; then
-  sv=$(/usr/local/bin/sing-box version 2>/dev/null | awk 'NR==1{print $3}')
-  [ "$sv" = "$SINGBOX_VERSION" ] && ok "sing-box $sv" || bad "sing-box 版本 '$sv' != 钉死 $SINGBOX_VERSION"
-  [ "$(sha256sum /usr/local/bin/sing-box 2>/dev/null | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ] && ok "sing-box 二进制 sha256 匹配" || bad "sing-box 二进制 sha256 不匹配"
-fi
+sv=$(/usr/local/bin/sing-box version 2>/dev/null | awk 'NR==1{print $3}')
+[ "$sv" = "$SINGBOX_VERSION" ] && ok "sing-box $sv" || bad "sing-box 版本 '$sv' != 钉死 $SINGBOX_VERSION"
+[ "$(sha256sum /usr/local/bin/sing-box 2>/dev/null | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ] && ok "sing-box 二进制 sha256 匹配" || bad "sing-box 二进制 sha256 不匹配"
 if [ $SKIP_WARP = 0 ]; then
   wv=$(dpkg-query -W -f='${Version}' cloudflare-warp 2>/dev/null || true)
   [ "$wv" = "$WARP_VERSION" ] && ok "cloudflare-warp $wv" || wrn "cloudflare-warp '$wv' != 钉死 $WARP_VERSION"
@@ -152,8 +150,8 @@ fi
 
 # ---------- C. 监听 / 防火墙 ----------
 echo "-- 端口与防火墙"
-chk "HY2 UDP $HY2_PORT 由 xray 监听" bash -c "ss -Hlunp 'sport = :$HY2_PORT' | grep -q xray"
-[ -n "${FALLBACK_PORT:-}" ] && chk "备用 UDP $FALLBACK_PORT 由 xray 监听" bash -c "ss -Hlunp 'sport = :$FALLBACK_PORT' | grep -q xray"
+chk "HY2 UDP $HY2_PORT 由 sing-box 监听" bash -c "ss -Hlunp 'sport = :$HY2_PORT' | grep -q sing-box"
+[ -n "${FALLBACK_PORT:-}" ] && chk "备用 UDP $FALLBACK_PORT 由 sing-box 监听" bash -c "ss -Hlunp 'sport = :$FALLBACK_PORT' | grep -q sing-box"
 chk "sshd 监听 TCP $SSH_PORT" bash -c "ss -Hltn 'sport = :$SSH_PORT' | grep -q ."
 if [ $SSH_TRANSITION = 0 ]; then chk "旧 SSH 22 已关闭(无监听)" bash -c "! ss -Hltn 'sport = :22' | grep -q ."; else wrn "SSH 22 仍在过渡放行（确认新端口可登录后运行 deploy-skyline.sh --close-ssh22）"; fi
 for xp in $(echo "${EXTRA_TCP_PORTS:-}" | tr ',' ' '); do chk "额外 TCP $xp 已在 nft inet skyline 放行 (EXTRA_TCP_PORTS)" bash -c "nft list chain inet skyline input | grep -q 'tcp dport $xp ct state new accept'"; done
@@ -224,37 +222,38 @@ if [ $SKIP_WARP = 0 ]; then
     [ "$dip" != "$wip" ] && ok "出口 IP 检查: 直连=$dip ≠ WARP=$wip" || bad "出口 IP 检查: 直连与 WARP 出口相同($dip)，AI 流量未经 WARP"
     [ "$dip" = "$SERVER_IP" ] && ok "直连出口 = SERVER_IP" || wrn "直连出口 $dip != SERVER_IP $SERVER_IP（NAT/多 IP？）"
   else wrn "出口 IP 检查：ipify 不可达（dip='$dip' wip='$wip'）"; fi
-  if [ "$GOOGLE_VIA_WARP" = 1 ]; then   # 参考基线（只提示不判失败）：本机直连 Google 是否被判成大陆
+  if exit_is_proxy "${GOOGLE_EXIT:-direct}" || exit_is_proxy "${GEMINI_EXIT:-direct}"; then
     gl=$(curl -sS -o /dev/null --max-time 10 -w '%{redirect_url}' https://www.google.com/ 2>/dev/null || true)
-    if grep -qiE 'google\.com\.hk|hkredirect|google\.cn' <<<"$gl"; then ok "基线: 本机直连 www.google.com 跳 google.com.hk（IP 被 Google 判成大陆，GOOGLE_VIA_WARP=1 有必要）"
-    else wrn "基线: 本机直连 www.google.com 未跳 hk（Google 可能已纠正 IP 地区；GOOGLE_VIA_WARP 仍开启，可考虑 --no-google-via-warp）"; fi
+    if grep -qiE 'google\.com\.hk|hkredirect|google\.cn' <<<"$gl"; then ok "基线: 本机直连 www.google.com 跳 google.com.hk（原生 IP 被 Google 判成大陆，分层出口走 WARP/落地有必要）"
+    else wrn "基线: 本机直连 www.google.com 未跳 hk（Google 可能已纠正 IP 地区；分层出口仍指向 WARP/落地）"; fi
   fi
   warp-cli --accept-tos settings 2>/dev/null | grep -q "WarpProxy on port $WARP_SOCKS_PORT" && ok "WARP 模式: proxy 端口 $WARP_SOCKS_PORT" || bad "WARP 不是 proxy 模式/端口不对"
 fi
 
-# ---------- F. Xray 配置静态断言（fail-closed）----------
-echo "-- Xray 路由断言"
-C=/usr/local/etc/xray/config.json
-chk "xray -test 配置有效" xray run -test -config "$C"
-chk "AI 域名 UDP → block" bash -c "jq -e '.routing.rules[]|select(.network==\"udp\" and .outboundTag==\"block\" and (.domain|length>0))' $C"
-chk "AI 域名 TCP → warp-official" bash -c "jq -e '.routing.rules[]|select(.network==\"tcp\" and .outboundTag==\"warp-official\" and (.domain|length>0))' $C"
-chk "无 balancer / fallback (fail-closed)" bash -c "jq -e '(.routing.balancers // []) | length == 0' $C"
-if diff <(jq -r '.routing.rules[]|select(.outboundTag=="warp-official" and has("domain"))|.domain[]' "$C" | sort) <(warp_domains_expected | sed 's/^/domain:/' | sort) >/dev/null; then ok "WARP 域名清单与工具包一致（AI$([ "$GOOGLE_VIA_WARP" = 1 ] && echo " + Google 全家")）"; else bad "WARP 域名清单与 config/ai-domains.txt$([ "$GOOGLE_VIA_WARP" = 1 ] && echo " + google-domains.txt") 不一致"; fi
-if [ "$GOOGLE_VIA_WARP" = 1 ]; then
-  chk "Google 全家 UDP(QUIC) → block / TCP → warp-official (GOOGLE_VIA_WARP=1)" bash -c "jq -e '([.routing.rules[]|select(.network==\"udp\" and .outboundTag==\"block\" and ((.domain // [])|index(\"domain:googleapis.com\")))]|length>=1) and ([.routing.rules[]|select(.network==\"tcp\" and .outboundTag==\"warp-official\" and ((.domain // [])|index(\"domain:google.com\")))]|length>=1)' $C"
+# ---------- F. sing-box 配置静态断言（fail-closed）----------
+echo "-- sing-box 路由断言"
+C=/usr/local/etc/sing-box/config.json
+chk "sing-box check 配置有效" /usr/local/bin/sing-box check -c "$C"
+chk "路由第 1 条是 sniff" bash -c "jq -e '.route.rules[0].action==\"sniff\"' $C"
+chk "路由第 2 条是私网 reject（no_drop）" bash -c "jq -e '.route.rules[1].ip_is_private==true and .route.rules[1].action==\"reject\" and .route.rules[1].no_drop==true' $C"
+chk "Claude 域名 UDP reject + TCP → warp（fail-closed）" bash -c "jq -e '([.route.rules[]|select(.network==\"udp\" and .action==\"reject\" and ((.domain_suffix // [])|index(\"claude.ai\")))]|length>=1) and ([.route.rules[]|select(.outbound==\"warp\" and ((.domain_suffix // [])|index(\"claude.ai\")))]|length>=1)' $C"
+chk "出站含 direct / warp / warp-v6，且无 balancer" bash -c "jq -e '([.outbounds[].tag]|index(\"direct\") and index(\"warp\") and index(\"warp-v6\")) and ((.route.balancers // [])|length==0)' $C"
+if exit_is_proxy "${GEMINI_EXIT:-direct}"; then
+  chk "Gemini → ${GEMINI_EXIT}（含 prefer_ipv6 resolve，若为 warp-v6）" bash -c "jq -e '[.route.rules[]|select((.outbound==\"warp-v6\" or .outbound==\"warp\" or .outbound==\"landing\") and ((.domain_suffix // [])|index(\"gemini.google.com\")))]|length>=1' $C"
 else
-  chk "Google 全家未走 WARP (GOOGLE_VIA_WARP=0)" bash -c "! jq -e '[.routing.rules[]|select(has(\"domain\"))|.domain[]]|index(\"domain:googleapis.com\")' $C"
+  chk "Gemini 未走 WARP（--gemini-exit=direct）" bash -c "! jq -e '[.route.rules[]|select((.outbound==\"warp\" or .outbound==\"warp-v6\") and ((.domain_suffix // [])|index(\"gemini.google.com\")))]|length>=1' $C"
+fi
+if exit_is_proxy "${GOOGLE_EXIT:-direct}"; then
+  chk "Google 全家 TCP → ${GOOGLE_EXIT}" bash -c "jq -e '[.route.rules[]|select((.outbound==\"warp-v6\" or .outbound==\"warp\" or .outbound==\"landing\") and ((.domain_suffix // [])|index(\"google.com\")))]|length>=1' $C"
+else
+  chk "Google 全家未走 WARP（--google-exit=direct）" bash -c "! jq -e '[.route.rules[]|select((.outbound==\"warp\" or .outbound==\"warp-v6\") and ((.domain_suffix // [])|index(\"googleapis.com\")))]|length>=1' $C"
 fi
 if [ "$STREAM_TUNE" = 1 ]; then
-  chk "长连接调优: Xray connIdle=1800 / direct keepalive 30s (STREAM_TUNE=1)" bash -c "jq -e '.policy.levels[\"0\"].connIdle==1800 and ([.outbounds[]|select(.tag==\"direct\")|.streamSettings.sockopt.tcpKeepAliveIdle]==[30])' $C"
+  chk "长连接调优: direct tcp_keep_alive 已配置 (STREAM_TUNE=1)" bash -c "jq -e '[.outbounds[]|select(.tag==\"direct\")|has(\"tcp_keep_alive\")]|any' $C"
 else
-  chk "长连接调优未启用 (STREAM_TUNE=0): 无 policy 覆盖" bash -c "jq -e '.policy == null' $C"
+  chk "长连接调优未启用 (STREAM_TUNE=0): direct 无 tcp_keep_alive" bash -c "jq -e '([.outbounds[]|select(.tag==\"direct\")|has(\"tcp_keep_alive\")]|any)|not' $C"
 fi
-if [ "$RITHMIC_PIN" = 1 ]; then
-  chk "Rithmic/ATAS 钉死 direct，且排在 WARP 规则之前 (RITHMIC_PIN=1)" bash -c "jq -e '([.routing.rules|to_entries[]|select(.value.outboundTag==\"direct\" and ((.value.domain // [])|index(\"domain:rithmic.com\")))|.key]|first) < ([.routing.rules|to_entries[]|select(.value.outboundTag==\"warp-official\")|.key]|first)' $C"
-else
-  chk "Rithmic/ATAS 钉死未启用 (RITHMIC_PIN=0)" bash -c "! jq -e '[.routing.rules[]|(.domain // [])[]]|index(\"domain:rithmic.com\")' $C"
-fi
+chk "Rithmic/ATAS 钉死 direct，且排在 WARP 规则之前（服务端永直出）" bash -c "jq -e '([.route.rules|to_entries[]|select(.value.outbound==\"direct\" and ((.value.domain_suffix // [])|index(\"rithmic.com\")))|.key]|first) < ([.route.rules|to_entries[]|select(.value.outbound==\"warp\" or .value.outbound==\"warp-v6\")|.key]|first)' $C"
 if [ "$TCP_TUNE" = 1 ]; then
   chk "TCP sysctl 调优文件存在 (TCP_TUNE=1): /etc/sysctl.d/99-skyline-tcp.conf" test -f /etc/sysctl.d/99-skyline-tcp.conf
   if ! systemd-detect-virt -cq 2>/dev/null; then
@@ -263,41 +262,28 @@ if [ "$TCP_TUNE" = 1 ]; then
 else
   chk "TCP sysctl 调优未启用 (TCP_TUNE=0): 无 99-skyline-tcp.conf" bash -c "[ ! -e /etc/sysctl.d/99-skyline-tcp.conf ]"
 fi
-if [ "$MASQ_MODE" != none ]; then chk "HY2 伪装(masquerade)已配置: $MASQ_MODE" bash -c "jq -e '.inbounds[]|select(.protocol==\"hysteria\")|.streamSettings.hysteriaSettings.masquerade.type==\"$MASQ_MODE\"' $C"; else wrn "HY2 未配置伪装(masquerade)"; fi
+if [ "$MASQ_MODE" != none ]; then chk "HY2 伪装(masquerade)已配置: $MASQ_MODE" bash -c "jq -e '[.inbounds[]|select(.tag==\"hy2-in\")|.masquerade.type==\"$MASQ_MODE\" or .masquerade==\"$MASQ_MODE\"]|any' $C"; else wrn "HY2 未配置伪装(masquerade)"; fi
 if [ "$ACCESS_LOG" = off ]; then
-  chk "xray 访问日志已关闭" bash -c "jq -e '.log.access==\"none\"' $C"
-  [ ! -s /var/log/xray/access.log ] && ok "无遗留访问日志内容" || wrn "/var/log/xray/access.log 仍有内容（deploy-skyline.sh 会清空）"
+  chk "访问日志级别非 debug/info（默认关闭）" bash -c "jq -e '.log.level==\"warn\" or .log.level==\"error\"' $C"
 fi
 if [ "$REALITY_ENABLE" = 1 ]; then
-  SB=/etc/sing-box-reality/config.json
+  SB="$C"
   chk "REALITY: sing-box 监听 TCP $REALITY_PORT" bash -c "ss -Hltnp 'sport = :$REALITY_PORT' | grep -q sing-box"
   [ "$REALITY_PORT" = 443 ] || chk "REALITY: nft 放行 TCP $REALITY_PORT (REALITY_PORT)" bash -c "nft list chain inet skyline input | grep -q 'tcp dport $REALITY_PORT ct state new accept'"
-  chk "REALITY: sing-box check 配置有效" /usr/local/bin/sing-box check -c "$SB"
-  [ "$(stat -c '%a %U:%G' "$SB" 2>/dev/null)" = "640 root:xray" ] && ok "REALITY: config.json 权限 640 root:xray" || bad "REALITY: config.json 权限异常: $(stat -c '%a %U:%G' "$SB" 2>/dev/null)"
-  chk "REALITY: AI 域名 UDP reject / TCP → warp-official(与 HY2 同样路由)" bash -c "jq -e '([.route.rules[]|select(.outbound==\"warp-official\" and (.domain_suffix|length>0))]|length>=1) and ([.route.rules[]|select(.action==\"reject\" and .network==\"udp\" and (.domain_suffix|length>0))]|length>=1)' $SB"
-  chk "REALITY: 第一条规则 sniff、第二条私网 reject、final=direct" bash -c "jq -e '.route.rules[0].action==\"sniff\" and .route.rules[1].ip_is_private==true and .route.rules[1].action==\"reject\" and .route.final==\"direct\"' $SB"
-  if diff <(jq -r '.route.rules[]|select(.outbound=="warp-official")|.domain_suffix[]' "$SB" | sort) <(warp_domains_expected | sort) >/dev/null; then ok "REALITY: WARP 域名清单与工具包一致（AI$([ "$GOOGLE_VIA_WARP" = 1 ] && echo " + Google 全家")）"; else bad "REALITY: WARP 域名清单与工具包不一致"; fi
-  if [ "$GOOGLE_VIA_WARP" = 1 ]; then
-    chk "REALITY: Google 全家 UDP(QUIC) reject / TCP → warp-official (GOOGLE_VIA_WARP=1)" bash -c "jq -e '([.route.rules[]|select(.action==\"reject\" and .network==\"udp\" and ((.domain_suffix // [])|index(\"googleapis.com\")))]|length>=1) and ([.route.rules[]|select(.outbound==\"warp-official\" and ((.domain_suffix // [])|index(\"google.com\")))]|length>=1)' $SB"
-  else
-    chk "REALITY: Google 全家未走 WARP (GOOGLE_VIA_WARP=0)" bash -c "! jq -e '[.route.rules[]|select(has(\"domain_suffix\"))|.domain_suffix[]]|index(\"googleapis.com\")' $SB"
-  fi
-  if [ "$STREAM_TUNE" = 1 ]; then
-    chk "REALITY 长连接调优: 入站 keepalive 60s / direct 30s" bash -c "jq -e '.inbounds[0].tcp_keep_alive==\"60s\" and ([.outbounds[]|select(.tag==\"direct\")|.tcp_keep_alive]==[\"30s\"])' $SB"
-  fi
-  if [ "$RITHMIC_PIN" = 1 ]; then
-    chk "REALITY: Rithmic/ATAS 钉死 direct 在 WARP 规则前 (RITHMIC_PIN=1)" bash -c "jq -e '([.route.rules|to_entries[]|select(.value.outbound==\"direct\" and ((.value.domain_suffix // [])|index(\"rithmic.com\")))|.key]|first) < ([.route.rules|to_entries[]|select(.value.outbound==\"warp-official\")|.key]|first)' $SB"
-  fi
-  [ -e /usr/local/etc/xray/reality.json ] && wrn "存在旧 xray REALITY 配置 /usr/local/etc/xray/reality.json（含私钥；禁止自动清理，必须独立迁移评审）"
+  chk "REALITY: 主配置含 reality-in 入站" bash -c "jq -e '[.inbounds[]|select(.tag==\"reality-in\")]|length==1' $SB"
+  [ "$(stat -c '%a %U:%G' "$SB" 2>/dev/null)" = "640 root:xray" ] && ok "主配置权限 640 root:xray" || bad "主配置权限异常: $(stat -c '%a %U:%G' "$SB" 2>/dev/null)"
+    [ -e /usr/local/etc/xray/reality.json ] && wrn "存在旧 xray REALITY 配置 /usr/local/etc/xray/reality.json（含私钥；禁止自动清理，必须独立迁移评审）"
   [ -e /etc/systemd/system/xray@.service ] && wrn "存在旧 xray 实例模板 /etc/systemd/system/xray@.service（禁止自动清理，必须独立迁移评审）"
   rcn=$(timeout 15 openssl s_client -connect 127.0.0.1:$REALITY_PORT -servername "$REALITY_DEST" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null || true)
   [ -n "$rcn" ] && ok "REALITY: 未授权探测看到的是真实站点证书 ($rcn)" || wrn "REALITY: 探测未拿到目标站证书（目标不可达或被限速？）"
 
   # ---- REALITY 端到端：sing-box 客户端 与 Xray 客户端都要能连上（回环到本机公网 IP:$REALITY_PORT），AI 域名必须 warp=on ----
   # 为什么两个都测：Xray 26.10.21 的 REALITY 服务端曾拒绝 sing-box 1.14.4 客户端（手机 NetProxy 用 sing-box），只测 Xray 客户端会漏报。
-  echo "-- REALITY 端到端 (sing-box 客户端 + xray 客户端)"
+  echo "-- REALITY 端到端 (sing-box 客户端；若本机仍有 xray 二进制则顺带回归客户端兼容)"
   if [ -z "${REALITY_PUBLIC_KEY:-}" ] && [ -n "${REALITY_PRIVATE_KEY:-}" ]; then
-    REALITY_PUBLIC_KEY=$(/usr/local/bin/xray x25519 -i "$REALITY_PRIVATE_KEY" 2>/dev/null | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]')
+    if command -v xray >/dev/null; then
+      REALITY_PUBLIC_KEY=$(xray x25519 -i "$REALITY_PRIVATE_KEY" 2>/dev/null | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]')
+    fi
   fi
   RT=$(mktemp -d); chmod 700 "$RT"
   RTARGET=$SERVER_IP; ip -o addr 2>/dev/null | grep -qw "$SERVER_IP" || RTARGET=127.0.0.1
@@ -314,7 +300,8 @@ if [ "$REALITY_ENABLE" = 1 ]; then
            streamSettings:{network:"tcp",security:"reality",realitySettings:{serverName:$d,fingerprint:"chrome",publicKey:$pk,shortId:$sid}}}]}'
     fi
   }
-  for kind in singbox xray; do
+  kinds=(singbox); command -v xray >/dev/null && kinds+=(xray)
+  for kind in "${kinds[@]}"; do
     rp=$(shuf -i 40000-49999 -n1)
     reality_client_cfg $kind "$rp" > "$RT/$kind.json"
     if [ $kind = singbox ]; then /usr/local/bin/sing-box run -c "$RT/$kind.json" >"$RT/$kind.log" 2>&1 & else /usr/local/bin/xray run -config "$RT/$kind.json" >"$RT/$kind.log" 2>&1 & fi
@@ -329,19 +316,17 @@ if [ "$REALITY_ENABLE" = 1 ]; then
     elif [ $SKIP_WARP = 1 ]; then wrn "REALITY[$kind 客户端]: 非 AI 站点不可达（--skip-warp，测试环境可能无外网）: $(tail -n2 "$RT/$kind.log" | tr '\n' ' ' | sed -E 's/[0-9a-f]{8}-[0-9a-f-]{27}/<id>/g' | cut -c1-200)"
     else bad "REALITY[$kind 客户端]: 连不上 REALITY 入站（认证失败/服务端拒绝？）: $(tail -n2 "$RT/$kind.log" | tr '\n' ' ' | sed -E 's/[0-9a-f]{8}-[0-9a-f-]{27}/<id>/g' | cut -c1-200)"; fi
     if [ $SKIP_WARP = 0 ]; then
-      got=""; for ai in claude.ai chatgpt.com; do
+      got=""; ai=claude.ai
         at=$(curl -fsS --max-time 15 $RP "https://$ai/cdn-cgi/trace" 2>/dev/null || true)
-        grep -q '^warp=on' <<<"$at" && { got=$ai; break; }
-      done
-      [ -n "$got" ] && ok "REALITY[$kind 客户端]: AI 域名 $got 经 WARP (warp=on)" || bad "REALITY[$kind 客户端]: AI 域名(claude.ai/chatgpt.com)没有得到 warp=on"
-      [ "$GOOGLE_VIA_WARP" = 1 ] && google_e2e "REALITY[$kind 客户端] Google→WARP" "$RP"
+        grep -q '^warp=on' <<<"$at" && got=$ai
+      [ -n "$got" ] && ok "REALITY[$kind 客户端]: AI 域名 $got 经 WARP (warp=on)" || bad "REALITY[$kind 客户端]: AI 域名(claude.ai)没有得到 warp=on"
+      exit_is_proxy "${GOOGLE_EXIT:-direct}" && google_e2e "REALITY[$kind 客户端] Google→WARP" "$RP"
     fi
     kill "$cp_" 2>/dev/null; wait "$cp_" 2>/dev/null
   done
   rm -rf "$RT"
 fi
-chk "第一条规则是私网 block" bash -c "jq -e '.routing.rules[0].outboundTag==\"block\"' $C"
-chk "默认出站 = direct(第一个 outbound)" bash -c "jq -e '.outbounds[0].tag==\"direct\"' $C"
+chk "默认出站 = direct" bash -c "jq -e '.route.final==\"direct\" and ([.outbounds[]|select(.tag==\"direct\")]|length==1)' $C"
 
 # ---------- F2. HY2 端到端：sing-box hysteria2 客户端回环连 HY2 入站（主端口 + 备用端口）----------
 if [ -x /usr/local/bin/sing-box ] && [ -n "${HY2_PASSWORD:-}" ]; then
@@ -363,17 +348,16 @@ if [ -x /usr/local/bin/sing-box ] && [ -n "${HY2_PASSWORD:-}" ]; then
     elif [ $SKIP_WARP = 1 ]; then wrn "HY2[UDP $hp]: 非 AI 站点不可达（--skip-warp，测试环境可能无外网）"
     else bad "HY2[UDP $hp]: sing-box 客户端连不上 HY2 入站: $(tail -n2 "$HT/hy2-$hp.log" | tr '\n' ' ' | sed -E "s#$HY2_PASSWORD#<pw>#g" | cut -c1-200)"; fi
     if [ $SKIP_WARP = 0 ]; then
-      got=""; for ai in claude.ai chatgpt.com; do
+      got=""; ai=claude.ai
         at=$(curl -fsS --max-time 15 $RP "https://$ai/cdn-cgi/trace" 2>/dev/null || true)
-        grep -q '^warp=on' <<<"$at" && { got=$ai; break; }
-      done
+        grep -q '^warp=on' <<<"$at" && got=$ai
       [ -n "$got" ] && ok "HY2[UDP $hp]: AI 域名 $got 经 WARP (warp=on)" || bad "HY2[UDP $hp]: AI 域名没有得到 warp=on"
-      [ "$GOOGLE_VIA_WARP" = 1 ] && google_e2e "HY2[UDP $hp] Google→WARP" "$RP"
+      exit_is_proxy "${GOOGLE_EXIT:-direct}" && google_e2e "HY2[UDP $hp] Google→WARP" "$RP"
     fi
     kill "$cp_" 2>/dev/null; wait "$cp_" 2>/dev/null
   done
   rm -rf "$HT"
-else wrn "跳过 HY2 端到端（缺 /usr/local/bin/sing-box 或 HY2 密码；默认部署会装 sing-box，--no-reality 时不装）"; fi
+else wrn "跳过 HY2 端到端（缺 /usr/local/bin/sing-box 或 HY2 密码）"; fi
 
 # ---------- F3. 调优 / 冷备 / 监测（tuning-research 2026-10）----------
 echo "-- fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"
@@ -385,7 +369,7 @@ else
 fi
 if [ -n "${SALAMANDER_PORT:-}" ]; then
   if [ "${SALAMANDER_ENABLE:-0}" = 1 ]; then
-    chk "Salamander 冷备: xray-salamander active" systemctl is-active --quiet xray-salamander
+    chk "Salamander 冷备: 主配置含 hy2-salamander 入站" bash -c "jq -e '[.inbounds[]|select(.tag==\"hy2-salamander\")]|length==1' $C"
     chk "Salamander 冷备: 监听 UDP $SALAMANDER_PORT" bash -c "ss -Hlun 'sport = :$SALAMANDER_PORT' | grep -q ."
     chk "Salamander 冷备: nft 放行 UDP $SALAMANDER_PORT" bash -c "nft list table inet skyline | grep -q 'udp dport $SALAMANDER_PORT accept'"
     if [ -x /usr/local/bin/sing-box ] && [ -n "${SALAMANDER_PASSWORD:-}" ]; then
@@ -400,9 +384,7 @@ if [ -n "${SALAMANDER_PORT:-}" ]; then
       kill "$cp_" 2>/dev/null; wait "$cp_" 2>/dev/null; rm -rf "$HT"
     fi
   else
-    ! systemctl is-active --quiet xray-salamander && ok "Salamander 冷备: 未运行（SALAMANDER_ENABLE=0，冷备）" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但 xray-salamander 在运行"
-    ! systemctl is-enabled --quiet xray-salamander 2>/dev/null && ok "Salamander 冷备: 未设开机自启" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但已 enable"
-    ! ss -Hlun "sport = :$SALAMANDER_PORT" | grep -q . && ok "Salamander 冷备: UDP $SALAMANDER_PORT 无监听" || bad "Salamander 冷备: UDP $SALAMANDER_PORT 有进程监听"
+    jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length==1' "$C" >/dev/null 2>&1 && ok "Salamander 冷备: 主配置已含入站（SALAMANDER_ENABLE=0，nft 未放行）" || wrn "Salamander 冷备: SALAMANDER_PORT 已设但主配置无入站"
     ! nft list table inet skyline 2>/dev/null | grep -q "dport $SALAMANDER_PORT " && ok "Salamander 冷备: nft 未放行 UDP $SALAMANDER_PORT" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但 nft 放行了 $SALAMANDER_PORT"
   fi
   [ -n "${SALAMANDER_PASSWORD:-}" ] && ok "Salamander 冷备: 混淆密码已在 secrets" || bad "Salamander 冷备: 缺 SALAMANDER_PASSWORD"
@@ -422,7 +404,7 @@ if [ -n "${REALITY_DEST_BACKUP:-}" ]; then
 fi
 
 # ---------- 主机稳定性 / 精简（SWAP_MB / JOURNAL_MAX / LEAN_SERVICES / OOMScoreAdjust）----------
-for s in xray sb-reality; do
+for s in skyline-box skyline-ws; do
   pid=$(systemctl show "$s" -p MainPID --value 2>/dev/null); [ -n "$pid" ] && [ "$pid" != 0 ] || continue
   want=$(systemctl show "$s" -p OOMScoreAdjust --value 2>/dev/null)
   [ "$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)" = "$want" ] && ok "$s oom_score_adj=$want（与 unit 一致）" || wrn "$s 运行中进程 oom_score_adj 与 unit($want) 不一致（tools/apply-host-tune.sh --apply）"
@@ -446,7 +428,7 @@ if [ "${LEAN_SERVICES:-0}" = 1 ]; then
 fi
 
 # ---------- 陈旧备份副本 ----------
-stale=$(find /root /usr/local/etc/xray -maxdepth 1 -type f \( -name '*.bak' -o -name '*.orig' -o -name '*.old' -o -name '*.debug' \) 2>/dev/null | tr '\n' ' ')
+stale=$(find /root /usr/local/etc/sing-box /usr/local/etc/xray -maxdepth 1 -type f \( -name '*.bak' -o -name '*.orig' -o -name '*.old' -o -name '*.debug' \) 2>/dev/null | tr '\n' ' ')
 [ -z "$stale" ] && ok "无遗留 .bak/.orig 凭据副本" || wrn "存在陈旧副本: $stale（tools/cleanup-stale.sh 查看/销毁）"
 
 # ---------- G. 文件漂移（线上 vs 期望渲染）----------
@@ -471,9 +453,8 @@ done < <(find "$EXP" -type f -print0 | sort -z)
 if [ $FAILCLOSED = 1 ]; then
   echo "-- fail-closed 动态测试（会短暂停止 warp-svc！）"
   T=$(mktemp -d); port=$(shuf -i 50000-59999 -n1)
-  jq --argjson p "$port" '.inbounds=[{tag:"fc-test",listen:"127.0.0.1",port:$p,protocol:"socks",settings:{auth:"noauth",udp:false},sniffing:{enabled:true,destOverride:["http","tls"]}}]
-      | .routing.rules |= map(if has("inboundTag") then .inboundTag=["fc-test"] else . end) | .log={loglevel:"warning"}' "$C" > "$T/c.json"
-  xray run -config "$T/c.json" >/dev/null 2>&1 & xp=$!
+  jq --argjson p "$port" '.inbounds=[{type:"socks",tag:"fc-test",listen:"127.0.0.1",listen_port:$p}] | .log={level:"warn",timestamp:true}' "$C" > "$T/c.json"
+  /usr/local/bin/sing-box run -c "$T/c.json" >/dev/null 2>&1 & xp=$!
   sleep 2
   P="--socks5-hostname 127.0.0.1:$port"
   curl -sS -o /dev/null --max-time 15 $P https://claude.ai/ && ok "WARP 开启: claude.ai 经 WARP 可达" || wrn "WARP 开启时 claude.ai 不可达（可能被对方拦截，不一定是配置问题）"

@@ -1,8 +1,7 @@
-# 可选（GOOGLE_VIA_WARP=1 / --google-via-warp）：Google 全家域名，服务端与 AI 域名同样处理（后缀匹配，含子域）：
-#   TCP → WARP（fail-closed，WARP 挂了就不通，绝不回落 direct）；UDP（含 QUIC/HTTP3）→ 丢弃，逼客户端回落 TCP。
-# 用途：VPS 的 IP 被 Google 判成中国大陆（google.com 跳 google.com.hk），手机 Gemini/Play 等 App 走到非 AI 名单的 Google 接口判地区失败。
-# 为什么不用 geosite:google：sing-box 1.12+ 已移除 geosite（REALITY 由 sing-box 提供），两个内核用同一份显式清单才能保持一致、可逐字比对。
-# --- 核心 / API / 静态 / 账号 / Play / 推送 ---
+# Google 全家桶（Play / 搜索 / Maps / YouTube / 账号 / 静态资源等，后缀匹配）。
+# 由 --google-exit 选择出口（默认 direct；送中机如需避开送中/QUIC 问题选 warp-v6）。
+# Gemini / 翻译由更靠前的独立规则覆盖，不会被本清单截胡。
+# 不再使用已移除的 geosite，以便与服务端规则逐字对照。
 google.com
 googleapis.com
 gstatic.com

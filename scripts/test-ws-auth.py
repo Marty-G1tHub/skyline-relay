@@ -37,24 +37,29 @@ class Target(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    for tool in ("xray", "sing-box", "curl", "openssl"):
+    for tool in ("sing-box", "curl", "openssl"):
         if not shutil.which(tool):
             raise SystemExit(f"缺少必要测试工具： {tool}")
     children = []
     servers = []
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
-        env = dict(os.environ, SKYLINE_DIR=str(t / "primary"))
+        clean = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/tmp"),
+                 "LANG": os.environ.get("LANG", "C.UTF-8"), "SKYLINE_DIR": str(t / "primary")}
         # 标准输出只有合成测试配置，保存在源码目录之外。
         config = json.loads(subprocess.check_output(
             ["bash", "-c", '. lib/common.sh; . lib/ws.sh; SERVER_IP=203.0.113.10; '
-             'HY2_PASSWORD=TESTPASSWORD; resolve_params; WS_UUID=$(cat /proc/sys/kernel/random/uuid); '
-             'WS_PATH=/auth-test; WS_PORT=18080; ws_server'], cwd=ROOT, env=env))
+             'HY2_PASSWORD=TESTPASSWORD; WS_BACKUP_MODE=off; IPV4_ONLY_DIRECT=on; resolve_params; '
+             'WS_UUID=$(cat /proc/sys/kernel/random/uuid); '
+             'WS_PATH=/auth-test; WS_PORT=18080; ws_server'], cwd=ROOT, env=clean))
         ws_port = free_port()
-        config["inbounds"][0]["port"] = ws_port
-        config["log"]["loglevel"] = "debug"
-        test_uuid = config["inbounds"][0]["settings"]["clients"][0]["id"]
-        config["routing"]["rules"].insert(0, {"type": "field", "ip": ["127.0.0.1/32"], "outboundTag": "direct"})
+        config["inbounds"][0]["listen_port"] = ws_port
+        config["log"] = {"level": "debug", "timestamp": True}
+        test_uuid = config["inbounds"][0]["users"][0]["uuid"]
+        # 私网拒绝之前放行本机回环目标，仅用于本测试，不会进入生产配置。
+        rules = config.setdefault("route", {}).setdefault("rules", [])
+        insert_at = 1 if rules and rules[0].get("action") == "sniff" else 0
+        rules.insert(insert_at, {"ip_cidr": ["127.0.0.1/32"], "outbound": "direct"})
         (t / "server.json").write_text(json.dumps(config))
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                         "-keyout", str(t / "key.pem"), "-out", str(t / "cert.pem"),
@@ -97,18 +102,14 @@ def main():
 
         try:
             target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
-            # Xray最终出站也保护私网，因此仅在测试中限制为
-            # 一个假站点端口的例外，不能应用于生产配置。
-            for outbound in config["outbounds"]:
-                if outbound["tag"] == "direct":
-                    outbound["settings"]["finalRules"] = [{"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": target.server_port}]
+            # 回环目标已在路由层放行；此处不再改生产出站。
             (t / "server.json").write_text(json.dumps(config))
             relay = Server(("127.0.0.1", 0), Relay)
             servers.extend([target, relay])
             for server in servers:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             log = (t / "server.log").open("w")
-            backend = subprocess.Popen(["xray", "run", "-config", str(t / "server.json")], stdout=log, stderr=log)
+            backend = subprocess.Popen(["sing-box", "run", "-c", str(t / "server.json")], stdout=log, stderr=log)
             children.append(backend)
             time.sleep(0.5)
             assert backend.poll() is None, "后端提前退出"

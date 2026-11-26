@@ -13,7 +13,7 @@ scripts/install-hooks.sh
 ./deploy.sh --ssh-port 40022
 ```
 
-新装默认 HY2 UDP 443、备用 UDP 24443、端口跳跃，以及独立回环 WS 备用；不默认部署 REALITY。原有 WARP AI fail-closed、可选 Google 路由、安全加固与证书能力保留。旧机沿用已有选择，不自动补装新备用。安装器是全栈工具，不能用于未经批准的旧机“顺手升级”。
+新装默认由 **sing-box 1.14.4 单进程**承载 HY2 UDP 443、备用 UDP 24443、端口跳跃，以及独立回环 VLESS+WS 备用；不默认部署 REALITY。Claude 默认走 WARP（fail-closed），ChatGPT / Grok 默认直出；Google 分层出口默认直出，送中机可分别指定 Gemini / 通用 Google / 翻译走 `warp-v6`、`warp` 或干净落地。电脑和手机由服务端统一兜底：全局拒 UDP 443（可关）、无公网 IPv6 时自动拒绝裸 IPv6。旧机沿用已有选择，不自动补装新备用。安装器是全栈工具，不能用于未经批准的旧机“顺手升级”。
 
 | 选项 | 行为 |
 |---|---|
@@ -26,7 +26,7 @@ scripts/install-hooks.sh
 
 ## 现有主力的独立备用
 
-只对已验收的v2主力使用以下工具。旧安装先读[迁移边界](docs/migration-v2.md)，不能把新版覆盖进去。先只读盘点，取得新增独立服务授权，确认已安装固定版本的 Xray/sing-box、python3 及主栈状态：
+只对已验收的 v2 主力使用以下工具。旧安装先读[迁移边界](docs/migration-v2.md)，不能把新版覆盖进去。先只读盘点，取得新增独立服务授权，确认已安装固定版本的 sing-box 1.14.4、python3 及主栈状态：
 
 ```bash
 tools/ws-backup.sh --mode quick --render-dir ./out/ws
@@ -46,6 +46,21 @@ tools/ws-backup.sh --verify
 - **正式 domain**：用户已有并获授权的域名、可信证书和兼容 WS 的 CDN/隧道，将 HTTPS 443 的 WS 请求转发至服务器 `http://127.0.0.1:18080`，保留路径。先取得工具生成的受限状态中的路径，再完成入口配置并运行 `--verify`。这个外部入口需自行按提供商文档配置；本项目不创建账号或长期隧道。共享CDN终止 TLS，是额外信任方。
 
 正确凭据需经过真实 HTTPS 入口完成 VLESS/WS 认证与数据面访问，错误凭据必须失败。未验证就绪或运行实例已变化，生成器省略该备用并告警，不能交付虚假可用节点。正式模式也不会假装外部入口已配置。
+
+## 服务端出口参数（新装 / 重装）
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--gemini-exit direct\|warp-v6\|warp\|landing` | `direct` | Gemini / DeepMind（完整 v2fly `google-deepmind` 名单，排在通用 Google 之前）。送中机建议 `warp-v6` |
+| `--google-exit direct\|warp-v6\|warp\|landing` | `direct` | 其余 Google 全家桶（Play / 搜索 / Maps / YouTube 等）。送中机建议 `warp-v6` |
+| `--translate-exit inherit\|direct\|warp-v6\|warp\|landing` | `inherit` | 默认跟随 `--google-exit`（送中机方案 B：网页翻译与 Gemini / Play / 搜索一并走 `warp-v6`） |
+| `--quic-reject global\|google\|off` | `global` | 服务端拒绝 UDP 443（`no_drop: true`），避免手机未禁 QUIC 时报协议错误 |
+| `--ipv4-only-direct auto\|on\|off` | `auto` | 无公网 IPv6 或 `on` 时，在代理出站之后拒绝裸 IPv6，并给 DNS / direct 加 `ipv4_only` |
+| `--clean-landing socks5://host:port` | 关闭 | 可选干净落地（fail-closed）。任一 `*-exit=landing` 却未提供本项时，脚本拒绝生成，绝不静默回落 |
+
+旧的 `--google-via-warp` 仅在未显式指定上述新参数时，映射为送中机方案 B（`--gemini-exit warp-v6 --google-exit warp-v6 --translate-exit inherit`）；若与新参数冲突则报错退出。
+
+**边界：** 单台送中机无法保证 Chrome 内置翻译（`translate.googleapis.com` / `translate-pa.googleapis.com`）一定可用——原生出口可能 403，WARP 可能 429。需要该能力时，把 `--translate-exit landing` 指向另一台干净 IP 的 SOCKS5（例如已验收的干净机），或由客户端把翻译域名指到干净节点。网页版 Google 翻译在方案 B 下已实测可用。Rithmic / ATAS 在服务端永远钉死原生直出，不受 WARP 或 `--clean-landing` 影响。
 
 ## 订阅与验证
 

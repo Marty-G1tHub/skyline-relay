@@ -17,7 +17,7 @@
 - `./deploy.sh --ssh-port 40022`：仅用于获准的全新主机；新装 HY2 主力、临时 WS 备用，不开启 REALITY。
 - `./deploy.sh --ssh-port 40022 --ws-backup off`：明确只装主力；不能宣称已有 VLESS 备用。
 - `./deploy.sh --ssh-port 40022 --with-reality`：只有用户明确要求 REALITY 时使用。
-- `tools/ws-backup.sh --mode quick`：为已有v2主力新增独立临时备用；需要已安装的 Xray、sing-box、python3、systemd 和主栈状态；不重启旧服务、不修改 SSH/防火墙/WARP。
+- `tools/ws-backup.sh --mode quick`：为已有 v2 主力新增独立临时备用；需要已安装的 sing-box 1.14.4、python3、systemd 和主栈状态；`--backend sidecar`（默认）不重启主力，`--backend main` 把 WS 写入主进程。
 - `tools/ws-backup.sh --mode domain --hostname proxy.example.com`：已配置外部 HTTPS 入口时增加后端；不负责创建该入口。
 - `tools/ws-backup.sh --mode quick --render-dir ./out/ws`：仅渲染，不下载、不启动服务。
 - `tools/ws-backup.sh --verify`：仅验证现有备用与当前隧道，不启动/重启服务；实际公网 TLS/WS/VLESS/HTTPS 正确凭据成功、错误凭据失败后才写就绪状态。
@@ -29,7 +29,7 @@
 - 修改前核对工作树和 AGENTS；不得覆盖他人未提交内容。项目只使用占位符、文档保留地址；真实 IP、域名、凭据、订阅不得进入仓库、提交信息或报告。
 - 新 clone 安装 `scripts/install-hooks.sh`。提交前跑 `scripts/test-local.sh`、`scripts/test-ws.sh`、`python3 scripts/test-ws-auth.py` 、`scripts/test-namespace.sh`、`scripts/test-rootless.sh` 和 `scripts/scan-secrets.sh`；扫描含工作树、全历史和待推送提交，禁止跳钩子、强推或改写已推送历史。
 - `scripts/test-container.sh` 会构建隔离 systemd 容器，环境不具备时明确 SKIP，不能把渲染通过说成全新主机部署通过。`scripts/test-live-diff.sh` 需要 SSH，本地代码任务不能擅自执行。
-- 新备用保留 AI/Google 的 WARP fail-closed、私网保护、固定 SOCKS 路由；不复制另一主机整份配置。WARP 故障注入会影响主力，必须另获授权。
+- 新装由 sing-box 1.14.4 单进程承载 HY2 + 可选 WS + 按需 REALITY。Claude 默认 WARP fail-closed；ChatGPT / Grok 默认直出；Google 用 `--gemini-exit` / `--google-exit` / `--translate-exit` 分层（默认 direct，送中机常用 `warp-v6`）。服务端默认全局拒 UDP 443，并无公网 IPv6 时自动兜底。需要 Chrome 内置翻译时用 `--clean-landing`，不得假定单台送中机一定能过。不复制另一主机整份配置。WARP 故障注入会影响主力，必须另获授权。
 - HY2 客户端默认 0/0 或省略带宽，采用 BBR；不凭标称带宽强设 Brutal。生成 OpenClash/Mihomo yaml 必须遵循定版模板与红线（不得擅自改 DNS/TUN/sniffer/规则顺位）。RITHMIC_PIN=1 时电脑优化版使用独立 Rithmic select 组（规则指向该组，不写死 PROXY 或客户端 DIRECT）；普通版与手机 json 不含行情规则。
 - 变更前备份实际对象，私密目录700/文件600。独立备用拒绝接管同名旧服务或已有配置；失败停止本次新服务，保留受限恢复状态，不删除旧栈。恢复、清理和自启需另行明确授权。
 - 每次启动/重启备用或隧道后先验证再重新生成订阅。生成器核对服务 InvocationID，拒绝输出过期缓存地址。JSON 临时性依赖节点标签说明，不假设客户端支持自定义元数据。

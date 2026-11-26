@@ -19,8 +19,9 @@ ws_ready() {
   WS_PORT=$(jq -r .port "$WS_DIR/state.json")
   ws_validate
   [[ "$WS_HOST" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$WS_HOST" == *.* ]] || return 1
-  systemctl is-active --quiet skyline-ws.service || return 1
-  [ "$(systemctl show skyline-ws.service -p InvocationID --value)" = "$(jq -r .backend_invocation "$WS_DIR/state.json")" ] || return 1
+  WS_BACKEND_UNIT=$(jq -r '.backend_unit // "skyline-ws.service"' "$WS_DIR/state.json")
+  systemctl is-active --quiet "$WS_BACKEND_UNIT" || return 1
+  [ "$(systemctl show "$WS_BACKEND_UNIT" -p InvocationID --value)" = "$(jq -r .backend_invocation "$WS_DIR/state.json")" ] || return 1
   if [ "$WS_MODE" = quick ]; then
     [[ "$WS_HOST" =~ ^[a-z0-9-]+\.trycloudflare\.com$ ]] || return 1
     systemctl is-active --quiet skyline-quick.service || return 1
@@ -35,13 +36,7 @@ ws_mihomo() {
   jq -cn --arg h "$WS_HOST" --arg u "$WS_UUID" --arg p "$WS_PATH" --arg n "$WS_NAME" \
     '{name:$n,type:"vless",server:$h,port:443,uuid:$u,network:"ws",tls:true,udp:true,servername:$h,"skip-cert-verify":false,"ws-opts":{path:$p,headers:{Host:$h}}}'
 }
-# 完整复用HY2的路由及出站，仅替换入站监听和日志。
+# 完整复用主进程的路由及出站，仅渲染回环 VLESS+WS 入站（独立 sidecar 用）。
 ws_server() {
-  render_xray_config | jq --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" '
-    .log={loglevel:"warning",access:"none"}
-    | .inbounds=[{tag:"ws-backup",listen:"127.0.0.1",port:$port,protocol:"vless",
-        settings:{clients:[{id:$u}],decryption:"none"},
-        streamSettings:{network:"ws",security:"none",wsSettings:{path:$p}},
-        sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true}}]
-    | .routing.rules |= map(if has("inboundTag") then .inboundTag=["ws-backup"] else . end)'
+  SINGBOX_INBOUNDS=ws WS_BACKUP_MODE="${WS_BACKUP_MODE:-quick}" render_singbox_config
 }

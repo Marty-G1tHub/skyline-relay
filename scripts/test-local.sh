@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 本地（无需 VPS）测试：shellcheck、模板渲染矩阵、xray -test、nft -c、mihomo -t、订阅端点冒烟、脱敏扫描。
-# 需要: bash jq openssl python3 curl；可选: shellcheck xray nft(需 sudo) mihomo。缺的工具会 SKIP 并说明。
+# 本地（无需 VPS）测试：shellcheck、模板渲染矩阵、sing-box check、nft -c、mihomo -t、订阅端点冒烟、脱敏扫描。
+# 需要: bash jq openssl python3 curl；可选: shellcheck sing-box nft(需 sudo) mihomo。缺的工具会 SKIP 并说明。
 set -uo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."  || exit 1
+export PATH="/home/box/bin:$PATH"
 P=0; F=0; S=0
 ok(){ P=$((P+1)); echo "  PASS  $*"; }; bad(){ F=$((F+1)); echo "  FAIL  $*"; }; skip(){ S=$((S+1)); echo "  SKIP  $*"; }
 # 提取 yaml 中指定策略组的 proxies 成员行（缩进 6 空格）
@@ -89,7 +90,7 @@ if command -v shellcheck >/dev/null; then
   for t in warp-watchdog.sh cert-reload.sh renew-cert.sh skyline-cert-check.sh skyline-fq-tune.sh skyline-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
 else skip "shellcheck 未安装"; fi
 
-echo "== 渲染矩阵 (deploy-skyline.sh --dry-run: 含 xray -test 与 nft -c)"
+echo "== 渲染矩阵 (deploy-skyline.sh --dry-run: 含 sing-box check 与 nft -c)"
 i=0
 while IFS='|' read -r name args; do
   i=$((i+1))
@@ -119,38 +120,42 @@ else skip "nft -c（需要 root/sudo 与 nft）"; fi
 grep -q 'dport 22 ' "$T/r1/etc/nftables.conf" && ok "默认(过渡): nftables 同时放行 22" || bad "过渡态应放行 22"
 grep -q 'dport 22 ' "$T/r6/etc/nftables.conf" && bad "--close-ssh22: 不应放行 22" || ok "--close-ssh22: nftables 不含 22"
 grep -q '^Port 22$' "$T/r6/etc/ssh/sshd_config.d/10-skyline-port.conf" && bad "--close-ssh22: sshd drop-in 仍含 Port 22" || ok "--close-ssh22: sshd drop-in 不含 Port 22"
-jq -e '[.inbounds[].tag]==["hy2-xr","hy2-xr-tmp"]' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 两个入站 tag 都进了所有路由规则" && \
-  jq -e '[.routing.rules[].inboundTag]|all(.==["hy2-xr","hy2-xr-tmp"])' "$T/r3/usr/local/etc/xray/config.json" >/dev/null && ok "备用端口: 路由规则 inboundTag 完整" || bad "备用端口渲染"
-jq -e '.routing.rules|map(select(.outboundTag=="static-socks"))|length==1' "$T/r4/usr/local/etc/xray/config.json" >/dev/null && ok "静态SOCKS: 规则 + 出站齐全, 无 fallback" || bad "静态SOCKS 渲染"
-# ---- 新功能断言（矩阵序号: 7=全部选项 8=跳跃 9=REALITY 10=跳跃+REALITY+备用+socks 11=string 12=none+日志on 13=AI-IP）----
-X() { echo "$T/r$1/usr/local/etc/xray/config.json"; }
-jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade|.type=="proxy" and .rewriteHost==true' "$(X 1)" >/dev/null && ok "默认: masquerade=proxy(HTTP/3 站点反代)" || bad "默认 masquerade"
-jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$(X 3)" >/dev/null && ok "备用端口: 两个 HY2 入站都有 masquerade" || bad "备用端口 masquerade 缺失"
-jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade.type=="string"' "$(X 11)" >/dev/null && ok "--masq string" || bad "--masq string"
-jq -e '.inbounds[0].streamSettings.hysteriaSettings.masquerade==null' "$(X 12)" >/dev/null && ok "--masq none: 无 masquerade" || bad "--masq none"
-jq -e '.log.access=="none"' "$(X 1)" >/dev/null && ok "默认: 访问日志关闭" || bad "默认访问日志应关闭"
-jq -e '.log.access=="/var/log/xray/access.log"' "$(X 12)" >/dev/null && ok "--access-log on 生效" || bad "--access-log on"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.tag]==["hy2-in","hy2-fallback"]' "$T/r3/usr/local/etc/sing-box/config.json" >/dev/null && ok "备用端口: 两个 HY2 入站" || bad "备用端口渲染"
+jq -e '([.outbounds[].tag]|index("static-socks")!=null) and ([.route.rules[]|select(.outbound=="static-socks")]|length==1)' "$T/r4/usr/local/etc/sing-box/config.json" >/dev/null && ok "静态SOCKS: 规则 + 出站齐全, 无 fallback" || bad "静态SOCKS 渲染"
+# ---- 新功能断言（矩阵序号: 7=全部选项 8=跳跃 9=REALITY 10=跳跃+REALITY+备用+socks 11=string 12=none+日志on）----
+X() { echo "$T/r$1/usr/local/etc/sing-box/config.json"; }
+jq -e '([.inbounds[]|select(.type=="hysteria2")|.masquerade.type]|all(.=="proxy")) and ([.inbounds[]|select(.type=="hysteria2")|.masquerade.rewrite_host]|all(.==true))' "$(X 1)" >/dev/null && ok "默认: masquerade=proxy(HTTP/3 站点反代)" || bad "默认 masquerade"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.masquerade.type]|all(.=="proxy")' "$(X 3)" >/dev/null && ok "备用端口: 两个 HY2 入站都有 masquerade" || bad "备用端口 masquerade 缺失"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.masquerade.type]|all(.=="string")' "$(X 11)" >/dev/null && ok "--masq string" || bad "--masq string"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|has("masquerade")]|all(.==false)' "$(X 12)" >/dev/null && ok "--masq none: 无 masquerade" || bad "--masq none"
+jq -e '.log.level=="warn" and (has("output")|not)' "$(X 1)" >/dev/null && ok "默认: 访问日志关闭" || bad "默认访问日志应关闭"
+jq -e '.log.level=="info" and .log.output=="/var/log/skyline/box.log"' "$(X 12)" >/dev/null && ok "--access-log on 生效" || bad "--access-log on"
 grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/r8/etc/nftables.conf" && ok "跳跃: nft redirect 25000-29999→443" || bad "跳跃 nft 规则缺失"
 grep -q 'redirect' "$T/r1/etc/nftables.conf" && bad "默认不应有 redirect" || ok "默认: 无端口跳跃规则"
 grep -q 'delete table inet skyline_nat' "$T/r1/etc/nftables.conf" && ok "nft 每次先 delete skyline_nat（幂等/可关闭跳跃）" || bad "缺少 delete table inet skyline_nat"
-# REALITY 由 sing-box 提供（Xray 26.10.21 的 REALITY 服务端会拒绝 sing-box 1.14.4 客户端；不要改回 xray@reality）
-SB9="$T/r9/etc/sing-box-reality/config.json"; SB10="$T/r10/etc/sing-box-reality/config.json"
-[ -f "$SB9" ] && ok "REALITY: sing-box config.json 已渲染" || bad "REALITY: 缺 sing-box config.json"
-[ -f "$T/r9/etc/systemd/system/sb-reality.service" ] && ok "REALITY: sb-reality.service 已渲染" || bad "REALITY: 缺 sb-reality.service"
-[ -f "$T/r9/usr/local/etc/xray/reality.json" ] || [ -f "$T/r9/etc/systemd/system/xray@.service" ] && bad "REALITY: 不应再渲染 xray reality.json / xray@.service" || ok "REALITY: 无旧 xray reality.json / xray@.service"
-[ -f "$T/r1/etc/sing-box-reality/config.json" ] && bad "默认不应渲染 REALITY 配置" || ok "默认: 无 REALITY"
-jq -e '.inbounds|length==1 and .[0].type=="vless" and .[0].tag=="reality-in" and .[0].listen=="::" and .[0].listen_port==443 and .[0].users[0].flow=="xtls-rprx-vision" and .[0].tls.reality.enabled==true and .[0].tls.reality.handshake.server_port==443' "$SB9" >/dev/null && ok "REALITY: sing-box vless+reality+vision@443" || bad "REALITY 入站结构"
-jq -e '.route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and .route.rules[1].action=="reject" and .route.final=="direct" and ([.outbounds[].tag]==["direct","warp-official"])' "$SB9" >/dev/null && ok "REALITY: sniff / 私网 reject / final=direct / warp-official 出站" || bad "REALITY 路由骨架"
-diff <(jq -r '.route.rules[]|select(.outbound=="warp-official")|.domain_suffix[]' "$SB9") <(grep -vE '^\s*(#|$)' config/ai-domains.txt | sed 's/^domain://;s/[[:space:]].*//') >/dev/null && ok "REALITY: AI 域名清单 = config/ai-domains.txt" || bad "REALITY AI 域名清单不一致"
-jq -e '[.route.rules[]|select(.action=="reject" and .network=="udp")]|length==1' "$SB9" >/dev/null && ok "REALITY: AI 域名 UDP reject" || bad "REALITY UDP reject"
-jq -e '([.route.rules[]|select(.outbound=="static-socks")]|length==1) and (([.outbounds[].tag]|index("static-socks"))!=null)' "$SB10" >/dev/null && ok "REALITY: 继承 static-socks 规则与出站" || bad "REALITY static-socks"
-if command -v sing-box >/dev/null; then for n in 9 10; do sing-box check -c "$T/r$n/etc/sing-box-reality/config.json" >"$T/sbc$n" 2>&1 && ok "sing-box check: REALITY 矩阵 $n" || { bad "sing-box check: REALITY 矩阵 $n"; head -5 "$T/sbc$n"; }; done; else skip "sing-box 未安装"; fi
-! grep -q 'xray@reality' templates/renew-cert.sh.tpl && grep -q 'for u in sb-reality skyline-sub' templates/renew-cert.sh.tpl && ok "renew-cert 模板重启 sb-reality" || bad "renew-cert 模板未包含 sb-reality"
-grep -q '^ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box-reality/config.json$' "$T/r9/etc/systemd/system/sb-reality.service" && grep -q '^User=xray$' "$T/r9/etc/systemd/system/sb-reality.service" && ok "sb-reality.service: ExecStart/User 正确" || bad "sb-reality.service 内容"
+# REALITY 写入主进程 skyline-box，与 HY2 共用同一份配置
+SB9="$(X 9)"; SB10="$(X 10)"
+[ -f "$SB9" ] && ok "主配置已渲染" || bad "缺主配置"
+[ -f "$T/r9/etc/systemd/system/skyline-box.service" ] && ok "skyline-box.service 已渲染" || bad "缺 skyline-box.service"
+[ -f "$T/r9/usr/local/etc/xray/reality.json" ] || [ -f "$T/r9/etc/systemd/system/xray@.service" ] || [ -f "$T/r9/etc/sing-box-reality/config.json" ] && bad "不应再渲染旧 REALITY 分进程文件" || ok "无旧分进程 REALITY 文件"
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$(X 1)" >/dev/null && ok "默认: 无 REALITY 入站" || bad "默认不应含 REALITY"
+jq -e '[.inbounds[]|select(.tag=="reality-in")|.type=="vless" and .listen=="::" and .listen_port==443 and .users[0].flow=="xtls-rprx-vision" and .tls.reality.enabled==true and .tls.reality.handshake.server_port==443]|all(.)' "$SB9" >/dev/null && ok "REALITY: 主进程 vless+reality+vision@443" || bad "REALITY 入站结构"
+jq -e '.route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and .route.rules[1].action=="reject" and .route.rules[1].no_drop==true and .route.final=="direct" and ([.outbounds[].tag]|index("direct")!=null) and ([.outbounds[].tag]|index("warp")!=null) and ([.outbounds[].tag]|index("warp-v6")!=null)' "$SB9" >/dev/null && ok "路由骨架: sniff / 私网 reject no_drop / final=direct / warp+warp-v6" || bad "路由骨架"
+jq -e '[.route.rules[]|select(.outbound=="warp")|.domain_suffix[]?]|index("anthropic.com")!=null' "$SB9" >/dev/null && ok "Claude 默认走 warp" || bad "Claude 未走 warp"
+jq -e '[.route.rules[]|select(.action=="reject" and .network=="udp" and .port==443 and .no_drop==true)]|length>=1' "$SB9" >/dev/null && ok "默认全局拒绝 UDP 443（no_drop）" || bad "缺全局 QUIC 拒绝"
+jq -e '([.route.rules[]|select(.outbound=="static-socks")]|length==1) and (([.outbounds[].tag]|index("static-socks"))!=null)' "$SB10" >/dev/null && ok "组合: 继承 static-socks 规则与出站" || bad "static-socks"
+if command -v sing-box >/dev/null; then
+  for n in 1 3 4 7 9 10 11 12; do
+    scripts/check-rendered-singbox.sh "$(X $n)" && ok "sing-box check: 矩阵 $n" || bad "sing-box check: 矩阵 $n"
+  done
+else skip "sing-box 未安装"; fi
+grep -q 'skyline-box' templates/renew-cert.sh.tpl && grep -q 'skyline-sub' templates/renew-cert.sh.tpl && ! grep -q 'sb-reality' templates/renew-cert.sh.tpl && ok "renew-cert 模板按需停 skyline-box / skyline-sub" || bad "renew-cert 模板未更新"
+grep -q '^ExecStart=/usr/local/bin/sing-box run -c /usr/local/etc/sing-box/config.json$' "$T/r9/etc/systemd/system/skyline-box.service" && grep -q '^User=xray$' "$T/r9/etc/systemd/system/skyline-box.service" && ok "skyline-box.service: ExecStart/User 正确" || bad "skyline-box.service 内容"
 grep -q '^SINGBOX_TGZ_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^SINGBOX_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && ok "versions.env: sing-box 版本+sha256 已钉死" || bad "versions.env 缺 sing-box 钉死"
-jq -e '[.inbounds[].port]|index(443)!=null and (map(select(.==443))|length==1)' "$(X 10)" >/dev/null && ok "HY2 配置不含 TCP 443 REALITY 入站" || bad "HY2 配置含 REALITY"
-jq -e '[.inbounds[].port]|sort==[443,24443]' "$(X 10)" >/dev/null && ok "组合: HY2 主入站+备用入站不变" || bad "组合 HY2 入站变化"
-[ -f "$T/r7/etc/systemd/system/skyline-sub.service" ] && [ ! -f "$T/r7/etc/sing-box-reality/config.json" ] && ok "订阅端点与 REALITY 不同时渲染" || bad "订阅/REALITY 互斥渲染"
+! grep -qE '^XRAY_VERSION=|^XRAY_ZIP_' config/versions.env && ok "versions.env: 已移除 Xray 版本钉死" || bad "versions.env 仍含 Xray 钉死"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.listen_port]|sort==[443,24443]' "$(X 10)" >/dev/null && ok "组合: HY2 主入站+备用入站不变" || bad "组合 HY2 入站变化"
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==1' "$(X 10)" >/dev/null && ok "组合: REALITY 与 HY2 同进程" || bad "组合缺 REALITY 入站"
+[ -f "$T/r7/etc/systemd/system/skyline-sub.service" ] && jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$(X 7)" >/dev/null && ok "订阅端点与 REALITY 不同时渲染" || bad "订阅/REALITY 互斥渲染"
 # REALITY+订阅必须被拒绝
 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --with-subscription --render-dir "$T/x" >/dev/null 2>&1 && bad "REALITY+订阅应被拒绝" || ok "REALITY 与订阅端点互斥(拒绝)"
 # 跳跃段与已用端口冲突必须被拒绝
@@ -159,8 +164,8 @@ jq -e '[.inbounds[].port]|sort==[443,24443]' "$(X 10)" >/dev/null && ok "组合:
 # AI IP 兜底
 printf '198.51.100.1/32\n2001:db8::1/128\n' > "$T/aiips.txt"
 AI_IPS_FILE="$T/aiips.txt" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --ai-ip-rules --render-dir "$T/ai" >/dev/null 2>&1
-jq -e '[.routing.rules[]|select(has("ip") and .outboundTag!="block" or (has("ip") and .network=="udp"))]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: UDP→block + TCP→warp 规则生成" || bad "AI IP 规则"
-jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==2' "$T/ai/usr/local/etc/xray/config.json" >/dev/null && ok "AI IP 兜底: 域名规则仍在、顺序在后" || bad "AI IP 规则结构"
+jq -e '([.route.rules[]|select((.ip_cidr!=null) and .network=="udp" and .action=="reject")]|length==1) and ([.route.rules[]|select((.ip_cidr!=null) and .network=="tcp" and .outbound=="warp")]|length==1)' "$T/ai/usr/local/etc/sing-box/config.json" >/dev/null && ok "AI IP 兜底: UDP→reject + TCP→warp" || bad "AI IP 规则"
+jq -e '[.route.rules[]|select(.outbound=="warp")|.domain_suffix[]?]|index("anthropic.com")!=null' "$T/ai/usr/local/etc/sing-box/config.json" >/dev/null && ok "AI IP 兜底: Claude 域名规则仍在" || bad "AI IP 规则结构"
 # sshd 加固 / sysctl / 自动更新
 grep -q '^AllowTcpForwarding no' "$T/r1/etc/ssh/sshd_config.d/20-skyline-hardening.conf" && grep -q '^MaxAuthTries 3' "$T/r1/etc/ssh/sshd_config.d/20-skyline-hardening.conf" && ok "sshd 加固 drop-in" || bad "sshd 加固 drop-in"
 # --key-only：渲染、默认不渲染、安全闸、持久化
@@ -197,7 +202,7 @@ for bad_args in "--extra-tcp-ports abc" "--extra-udp-ports 70000" "--extra-tcp-p
 done
 # REALITY 换端口 (--reality-port)：sing-box 监听新端口、回源仍 443、nft 额外放行新端口且 443/tcp 保留；非法值拒绝
 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --extra-tcp-ports 9527 --render-dir "$T/rp" >"$T/orp" 2>&1 && ok "dry-run: --reality-port 8443" || { bad "dry-run: --reality-port 8443"; tail -5 "$T/orp"; }
-jq -e '.inbounds[0].listen_port==8443 and .inbounds[0].tls.reality.handshake.server_port==443' "$T/rp/etc/sing-box-reality/config.json" >/dev/null && ok "REALITY 端口: sing-box 监听 8443，回源目标仍 :443" || bad "REALITY 端口: sing-box 配置"
+jq -e '[.inbounds[]|select(.tag=="reality-in")|.listen_port==8443 and .tls.reality.handshake.server_port==443]|all(.)' "$T/rp/usr/local/etc/sing-box/config.json" >/dev/null && ok "REALITY 端口: 主进程监听 8443，回源目标仍 :443" || bad "REALITY 端口: sing-box 配置"
 grep -q 'tcp dport 8443 ct state new accept comment "reality (REALITY_PORT)"' "$T/rp/etc/nftables.conf" && grep -q 'tcp dport 443 accept' "$T/rp/etc/nftables.conf" && ok "REALITY 端口: nft 放行 TCP 8443，443/tcp 保留(证书)" || bad "REALITY 端口: nft"
 grep -q 'REALITY_PORT' "$T/r9/etc/nftables.conf" && bad "默认 REALITY(443) 不应有额外 REALITY_PORT 规则" || ok "默认 REALITY 443: 无额外 nft 规则"
 grep -qE '^STATE_VARS=.* REALITY_PORT( |")' lib/common.sh && ok "REALITY_PORT 在 STATE_VARS（重跑保持）" || bad "REALITY_PORT 未持久化"
@@ -206,101 +211,97 @@ for bad_args in "--reality-port abc" "--reality-port 40022" "--reality-port 4000
   # shellcheck disable=SC2086
   ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality $bad_args --render-dir "$T/x" >/dev/null 2>&1 && bad "应被拒绝: $bad_args" || ok "REALITY 端口校验拒绝: $bad_args"
 done
-./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/skyline-sub.service" ] && [ -f "$T/rps/etc/sing-box-reality/config.json" ] && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-fallback --with-reality --reality-port 8443 --with-subscription --render-dir "$T/rps" >/dev/null 2>&1 && [ -f "$T/rps/etc/systemd/system/skyline-sub.service" ] && jq -e '[.inbounds[]|select(.tag=="reality-in")|.listen_port==8443]|all(.)' "$T/rps/usr/local/etc/sing-box/config.json" >/dev/null && ok "REALITY 在 8443 时可与订阅端点(443)共存" || bad "REALITY 8443 + 订阅 应允许"
 # ---- 一键新装默认(REALITY关闭)：./deploy-skyline.sh --ssh-port N 不带任何其它开关 ----
 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/full" >"$T/ofull" 2>&1 && ok "dry-run: 一键默认(全栈)" || { bad "dry-run: 一键默认(全栈)"; tail -8 "$T/ofull"; }
-FX="$T/full/usr/local/etc/xray/config.json"; FS="$T/full/etc/sing-box-reality/config.json"
-jq -e '[.inbounds[].port]|sort==[443,24443]' "$FX" >/dev/null && ok "一键默认: HY2 UDP 443 + 24443" || bad "一键默认: HY2 端口"
-jq -e '[.inbounds[]|.streamSettings.hysteriaSettings.masquerade.type]|all(.=="proxy")' "$FX" >/dev/null && ok "一键默认: masquerade=proxy" || bad "一键默认: masquerade"
+FX="$T/full/usr/local/etc/sing-box/config.json"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.listen_port]|sort==[443,24443]' "$FX" >/dev/null && ok "一键默认: HY2 UDP 443 + 24443" || bad "一键默认: HY2 端口"
+jq -e '[.inbounds[]|select(.type=="hysteria2")|.masquerade.type]|all(.=="proxy")' "$FX" >/dev/null && ok "一键默认: masquerade=proxy" || bad "一键默认: masquerade"
+jq -e '[.inbounds[]|select(.tag=="ws-backup")]|length==1' "$FX" >/dev/null && ok "一键默认: 主进程含回环 VLESS+WS 入站" || bad "一键默认: 缺 WS 入站"
 grep -q 'udp dport 25000-29999 counter redirect to :443' "$T/full/etc/nftables.conf" && ok "一键默认: 端口跳跃 25000-29999→443" || bad "一键默认: 端口跳跃"
-[ ! -f "$FS" ] && [ ! -f "$T/full/etc/systemd/system/sb-reality.service" ] && ok "新装默认不部署 REALITY" || bad "新装 REALITY 应 opt-in"
-jq -e '[.routing.rules[]|select(.outboundTag=="warp-official")]|length==1' "$FX" >/dev/null && ok "默认 HY2 AI→WARP" || bad "默认 HY2 AI 路由"
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$FX" >/dev/null && [ ! -f "$T/full/etc/systemd/system/sb-reality.service" ] && ok "新装默认不部署 REALITY" || bad "新装 REALITY 应 opt-in"
+jq -e '[.route.rules[]|select(.outbound=="warp")|.domain_suffix[]?]|index("anthropic.com")!=null' "$FX" >/dev/null && ok "默认 Claude→WARP" || bad "默认 Claude 路由"
 # 只给 --with-subscription：REALITY 自动关闭而不是报冲突
-./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && [ ! -f "$T/fsub/etc/sing-box-reality/config.json" ] && [ -f "$T/fsub/etc/systemd/system/skyline-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-subscription --render-dir "$T/fsub" >/dev/null 2>&1 && jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$T/fsub/usr/local/etc/sing-box/config.json" >/dev/null && [ -f "$T/fsub/etc/systemd/system/skyline-sub.service" ] && ok "--with-subscription 单独使用: REALITY 自动关闭" || bad "--with-subscription 应自动关闭 REALITY"
 # 显式 --no-* 生效
-./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --render-dir "$T/fno" >/dev/null 2>&1 && [ ! -f "$T/fno/etc/sing-box-reality/config.json" ] && ! grep -q redirect "$T/fno/etc/nftables.conf" && jq -e '[.inbounds[].port]==[443]' "$T/fno/usr/local/etc/xray/config.json" >/dev/null && ok "--no-reality/--no-hop/--no-fallback 生效" || bad "--no-* 开关"
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-hop --no-fallback --ws-backup off --render-dir "$T/fno" >/dev/null 2>&1 && jq -e '([.inbounds[]|select(.tag=="reality-in")]|length==0) and ([.inbounds[]|select(.type=="hysteria2")|.listen_port]==[443])' "$T/fno/usr/local/etc/sing-box/config.json" >/dev/null && ! grep -q redirect "$T/fno/etc/nftables.conf" && ok "--no-reality/--no-hop/--no-fallback/--ws-backup off 生效" || bad "--no-* 开关"
 # 随机 SSH 端口不落在跳跃段
 okr=1; for _ in $(seq 1 30); do p=$(HOP_RANGE=25000-29999 bash -c '. ./lib/common.sh; pick_random_ssh_port' 2>/dev/null); [ "${p:-0}" -ge 25000 ] && [ "${p:-0}" -le 29999 ] && okr=0; done; [ $okr = 1 ] && ok "随机 SSH 端口避开跳跃段" || bad "随机 SSH 端口落进跳跃段"
-# ---- --google-via-warp：Google 全家（config/google-domains.txt）在 Xray 与 sing-box 都 UDP 丢弃 + TCP→WARP；默认关闭时渲染不变 ----
-./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
-GX="$T/gw/usr/local/etc/xray/config.json"; GS="$T/gw/etc/sing-box-reality/config.json"
+# ---- 出口参数：旧 --google-via-warp 映射为送中机方案 B；默认 Google 为 direct ----
+./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --ipv4-only-direct on --render-dir "$T/gw" >"$T/ogw" 2>&1 && ok "dry-run: --google-via-warp(全栈)" || { bad "dry-run: --google-via-warp"; tail -8 "$T/ogw"; }
+GX="$T/gw/usr/local/etc/sing-box/config.json"
 GL() { grep -vE '^\s*(#|$)' config/google-domains.txt | sed 's/[[:space:]]*#.*$//; s/[[:space:]]//g'; }
 [ "$(GL | sort | uniq -d | wc -l)" = 0 ] && ok "google-domains.txt 无重复" || bad "google-domains.txt 有重复"
 GL | grep -qxE 'google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|gvt1\.com|youtube\.com|android\.com|gmail\.com|google\.com\.hk' && [ "$(GL | grep -cxE 'google\.com|googleapis\.com|gstatic\.com|googleusercontent\.com|gvt1\.com|youtube\.com|android\.com|gmail\.com|google\.com\.hk')" = 9 ] && ok "google-domains.txt 含核心域名(google.com/googleapis/gstatic/gvt1/youtube/android/gmail/google.com.hk…)" || bad "google-domains.txt 缺核心域名"
-jq -e --argjson g "$(GL | jq -R '"domain:"+.' | jq -s .)" '([.routing.rules[]|select(.network=="udp" and .outboundTag=="block" and .domain==$g)]|length==1) and ([.routing.rules[]|select(.network=="tcp" and .outboundTag=="warp-official" and .domain==$g)]|length==1) and ([.routing.rules[]|select(has("inboundTag"))|.inboundTag]|all(.==["hy2-xr","hy2-xr-tmp"]))' "$GX" >/dev/null && ok "--google-via-warp: Xray Google UDP→block + TCP→warp（两个 HY2 入站）" || bad "--google-via-warp: Xray 规则"
-jq -e --argjson g "$(GL | jq -R . | jq -s .)" '([.route.rules[]|select(.action=="reject" and .network=="udp" and .domain_suffix==$g)]|length==1) and ([.route.rules[]|select(.outbound=="warp-official" and .domain_suffix==$g)]|length==1) and .route.final=="direct"' "$GS" >/dev/null && ok "--google-via-warp: sing-box REALITY Google UDP reject + TCP→warp，final=direct" || bad "--google-via-warp: sing-box 规则"
-jq -e '[.outbounds[].tag]==["direct","warp-official","block"] and ((.routing.balancers // [])|length==0)' "$GX" >/dev/null && ok "--google-via-warp: 无新增出站/balancer（fail-closed）" || bad "--google-via-warp: 出站变化"
-command -v sing-box >/dev/null && { sing-box check -c "$GS" >/dev/null 2>&1 && ok "--google-via-warp: sing-box check" || bad "--google-via-warp: sing-box check"; }
-grep -qE '^STATE_VARS=.* GOOGLE_VIA_WARP( |")' lib/common.sh && ok "GOOGLE_VIA_WARP 在 STATE_VARS（重跑保持）" || bad "GOOGLE_VIA_WARP 未持久化"
-! jq -e '[.routing.rules[]|select(has("domain"))|.domain[]]|index("domain:googleapis.com")' "$FX" >/dev/null && ! jq -e '[.route.rules[]|select(has("domain_suffix"))|.domain_suffix[]]|index("googleapis.com")' "$FS" >/dev/null && ok "默认(未开 --google-via-warp): 无 Google 规则" || bad "默认不应有 Google 规则"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/gw0" >/dev/null 2>&1
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
+jq -e '([.route.rules[]|select(.outbound=="warp-v6" and ((.domain_suffix // [])|index("google.com")))]|length>=1) and ([.route.rules[]|select(.action=="resolve" and .strategy=="prefer_ipv6" and ((.domain_suffix // [])|index("google.com")))]|length>=1) and ([.route.rules[]|select(.outbound=="warp-v6" and ((.domain_suffix // [])|index("gemini.google.com")))]|length>=1) and .route.final=="direct"' "$GX" >/dev/null && ok "--google-via-warp: 映射为 Google/Gemini → warp-v6（prefer_ipv6）" || bad "--google-via-warp: 出口规则"
+jq -e '([.outbounds[].tag]|index("warp")!=null) and ([.outbounds[].tag]|index("warp-v6")!=null) and ([.outbounds[].tag]|index("direct")!=null)' "$GX" >/dev/null && ok "--google-via-warp: 含 warp / warp-v6 / direct 出站" || bad "--google-via-warp: 出站变化"
+scripts/check-rendered-singbox.sh "$GX" && ok "--google-via-warp: sing-box check" || bad "--google-via-warp: sing-box check"
+grep -qE '^STATE_VARS=.* GOOGLE_EXIT( |")' lib/common.sh && grep -qE '^STATE_VARS=.* GEMINI_EXIT( |")' lib/common.sh && ok "GEMINI_EXIT / GOOGLE_EXIT 在 STATE_VARS（重跑保持）" || bad "新出口参数未持久化"
+! jq -e '[.route.rules[]|select(.outbound=="warp-v6" or .outbound=="warp")|.domain_suffix[]?]|index("google.com")' "$FX" >/dev/null && ok "默认(未开送中出口): Google 不走 WARP" || bad "默认不应把 Google 送进 WARP"
+FIXWS="HY2_PASSWORD=fixedfixedfixedfixed WS_UUID=00000000-0000-4000-8000-000000000001 WS_PATH=/idempath12"
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/gw0" >/dev/null 2>&1
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-google-via-warp --render-dir "$T/gw1" >/dev/null 2>&1
 diff -r "$T/gw0" "$T/gw1" >/dev/null && ok "--no-google-via-warp = 默认渲染（逐字节一致）" || bad "--no-google-via-warp 渲染与默认不同"
 GOOGLE_VIA_WARP=2 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "GOOGLE_VIA_WARP=2 应被拒绝" || ok "GOOGLE_VIA_WARP 非 0|1 被拒绝"
-# ---- 三个可选调优（默认全关、互相独立）：--stream-tune 通用 keepalive / --tcp-tune 通用 TCP sysctl / --rithmic-pin Rithmic/ATAS 钉死 direct ----
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
-SX="$T/st/usr/local/etc/xray/config.json"; SBX="$T/st/etc/sing-box-reality/config.json"
-jq -e '.policy.levels["0"].connIdle==1800 and ([.outbounds[]|select(.tag=="direct")|.streamSettings.sockopt]==[{"tcpKeepAliveIdle":30,"tcpKeepAliveInterval":15}]) and ([.outbounds[].tag]==["direct","warp-official","block"])' "$SX" >/dev/null && ok "--stream-tune: Xray connIdle 1800 + direct keepalive，无新增出站" || bad "--stream-tune: Xray policy/sockopt"
+# ---- 调优开关：--stream-tune / --tcp-tune / --rithmic-pin（后者仅影响客户端；服务端始终钉死 Rithmic）----
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --with-reality --google-via-warp --stream-tune --tcp-tune --rithmic-pin --ipv4-only-direct on --render-dir "$T/st" >"$T/ost" 2>&1 && ok "dry-run: 三项全开(+google-via-warp)" || { bad "dry-run: 三项全开"; tail -8 "$T/ost"; }
+SX="$T/st/usr/local/etc/sing-box/config.json"
 C1=$(grep -vE '^\s*(#|$)' config/direct-pin-cidrs.txt | sed 's/[[:space:]]*#.*$//' | head -1)
-jq -e --arg c1 "$C1" '(.routing.rules[1].outboundTag=="direct" and (.routing.rules[1].domain|index("domain:rithmic.com")) and (.routing.rules[1].domain|index("domain:atas.net"))) and (.routing.rules[2].outboundTag=="direct" and (.routing.rules[2].ip|index($c1))) and ([.routing.rules[]|select(.outboundTag=="warp-official")]|length==2) and (.routing.rules[0].outboundTag=="block")' "$SX" >/dev/null && ok "--rithmic-pin: Xray 私网 block 后紧跟 Rithmic/ATAS 域名+网段 → direct（WARP 规则之前）" || bad "--rithmic-pin: Xray 钉死规则顺序"
-jq -e --arg c1 "$C1" '.inbounds[0].tcp_keep_alive=="60s" and .inbounds[0].tcp_keep_alive_interval=="15s" and ([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and (.route.rules[2].domain_suffix|index("theomne.com")) and .route.rules[2].outbound=="direct" and (.route.rules[3].ip_cidr|index($c1)) and .route.final=="direct"' "$SBX" >/dev/null && ok "三项全开: sing-box 入站 keepalive 60s / direct 30s + 钉死 direct（sniff/私网之后、WARP 之前）" || bad "三项全开: sing-box 规则"
-command -v sing-box >/dev/null && { sing-box check -c "$SBX" >/dev/null 2>&1 && ok "三项全开: sing-box check" || { bad "三项全开: sing-box check"; sing-box check -c "$SBX" 2>&1 | tail -3; }; }
+jq -e --arg c1 "$C1" '([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"]) and ([.inbounds[]|select(.tag=="reality-in")|.tcp_keep_alive]==["60s"]) and .route.rules[0].action=="sniff" and .route.rules[1].ip_is_private==true and ([.route.rules[]|select(.outbound=="direct" and ((.domain_suffix // [])|index("rithmic.com")))]|length>=1) and ([.route.rules[]|select(.outbound=="direct" and ((.ip_cidr // [])|index($c1)))]|length>=1)' "$SX" >/dev/null && ok "三项全开: keepalive + Rithmic/ATAS 钉死 direct（sniff/私网之后）" || bad "三项全开: 路由/保活"
+scripts/check-rendered-singbox.sh "$SX" && ok "三项全开: sing-box check" || bad "三项全开: sing-box check"
 for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh && ok "$v 在 STATE_VARS（重跑保持）" || bad "$v 未持久化"; done
 TF="$T/st/etc/sysctl.d/99-skyline-tcp.conf"
 grep -q '^net.ipv4.tcp_slow_start_after_idle=0' "$TF" && grep -q '^net.ipv4.tcp_mtu_probing=1' "$TF" && grep -q '^net.ipv4.tcp_keepalive_time=300' "$TF" && ! grep -q 'tcp_' "$T/st/etc/sysctl.d/99-skyline-net.conf" && ok "--tcp-tune: TCP 调优只在独立的 99-skyline-tcp.conf（99-skyline-net.conf 不含）" || bad "--tcp-tune: sysctl 文件"
 # 单独开某一项不带出其它项
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --stream-tune --render-dir "$T/sto" >/dev/null 2>&1
-jq -e '.policy.levels["0"].connIdle==1800 and ([.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not)' "$T/sto/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/sto/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --stream-tune：无 Rithmic 钉死、无 TCP sysctl" || bad "--stream-tune 带出了其它项"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rithmic-pin --render-dir "$T/rpo" >/dev/null 2>&1
-jq -e '.policy==null and ([.outbounds[]|select(.tag=="direct")|has("streamSettings")]==[false]) and (.routing.rules[1].domain|index("domain:rithmic.com"))' "$T/rpo/usr/local/etc/xray/config.json" >/dev/null && [ ! -e "$T/rpo/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --rithmic-pin：只有钉死规则，无 connIdle/keepalive/sysctl" || bad "--rithmic-pin 带出了其它项"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --tcp-tune --render-dir "$T/tto" >/dev/null 2>&1
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --stream-tune --render-dir "$T/sto" >/dev/null 2>&1
+jq -e '([.outbounds[]|select(.tag=="direct")|.tcp_keep_alive]==["30s"])' "$T/sto/usr/local/etc/sing-box/config.json" >/dev/null && [ ! -e "$T/sto/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --stream-tune：有 keepalive、无 TCP sysctl" || bad "--stream-tune 带出了其它项"
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rithmic-pin --render-dir "$T/rpo" >/dev/null 2>&1
+jq -e '([.outbounds[]|select(.tag=="direct")|has("tcp_keep_alive")]==[false]) and ([.route.rules[]|select(.outbound=="direct")|.domain_suffix[]?]|index("rithmic.com")!=null)' "$T/rpo/usr/local/etc/sing-box/config.json" >/dev/null && [ ! -e "$T/rpo/etc/sysctl.d/99-skyline-tcp.conf" ] && ok "只开 --rithmic-pin：服务端有 Rithmic 钉死、无 keepalive/sysctl" || bad "--rithmic-pin 带出了其它项"
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --tcp-tune --render-dir "$T/tto" >/dev/null 2>&1
 [ "$(diff -r "$T/gw0" "$T/tto" 2>&1)" = "Only in $T/tto/etc/sysctl.d: 99-skyline-tcp.conf" ] && ok "只开 --tcp-tune：与默认相比只多 99-skyline-tcp.conf" || bad "--tcp-tune 改动了其它文件"
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-stream-tune --no-tcp-tune --no-rithmic-pin --render-dir "$T/st0" >/dev/null 2>&1
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-stream-tune --no-tcp-tune --no-rithmic-pin --render-dir "$T/st0" >/dev/null 2>&1
 diff -r "$T/gw0" "$T/st0" >/dev/null && ok "--no-stream-tune --no-tcp-tune --no-rithmic-pin = 默认渲染（逐字节一致）" || bad "关闭三项的渲染与默认不同"
 for v in STREAM_TUNE TCP_TUNE RITHMIC_PIN; do env "$v=2" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && bad "$v=2 应被拒绝" || ok "$v 非 0|1 被拒绝"; done
 # 旧版 state.env（STREAM_TUNE=1，无 RITHMIC_PIN/TCP_TUNE 键）= 三项全开（已部署机器行为不变）；显式 --no-rithmic-pin 优先
 mkdir -p "$T/leg"; printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
-SKYLINE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --render-dir "$T/legr" >/dev/null 2>&1
-HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/allr" >/dev/null 2>&1
+SKYLINE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --ws-backup off --render-dir "$T/legr" >/dev/null 2>&1
+HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-fallback --no-hop --ws-backup off --stream-tune --tcp-tune --rithmic-pin --render-dir "$T/allr" >/dev/null 2>&1
 diff -r "$T/legr" "$T/allr" >/dev/null && ok "旧版 state.env(STREAM_TUNE=1) 迁移 = 三项全开（逐字节一致）" || bad "旧版 state 迁移渲染不同"
 printf 'STREAM_TUNE=1\n' > "$T/leg/state.env"
 SKYLINE_DIR_DRY="$T/leg" HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-rithmic-pin --render-dir "$T/legn" >/dev/null 2>&1
-jq -e '[.routing.rules[]|(.domain // [])[]]|index("domain:rithmic.com")|not' "$T/legn/usr/local/etc/xray/config.json" >/dev/null && ok "旧版 state + --no-rithmic-pin：钉死被关闭" || bad "旧版 state 下 --no-rithmic-pin 无效"
-# 默认渲染与拆分前的基线版本逐字节一致（有基线提交时）
-BASE=2b385c2
-if git cat-file -e "$BASE^{commit}" 2>/dev/null && git worktree add -q --detach "$T/base" "$BASE" 2>/dev/null; then
-  python3 scripts/normalize-test-fixture.py "$T/base" || { bad "历史测试副本命名归一化"; exit 1; }
-  for args in "--no-reality" "--no-reality --google-via-warp --hop-range 25000-29999"; do
-    # shellcheck disable=SC2086
-    (cd "$T/base" && HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/b0" >/dev/null 2>&1); HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 $args --render-dir "$T/n0" >/dev/null 2>&1
-    # 历史副本已仅在临时目录归一化命名；保留的功能差异是OOMScoreAdjust，不是在线迁移
-    diff -r --exclude=renew-cert.sh -I '^Description=' -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" >/dev/null && ok "渲染与历史基线一致（命名归一化；除中文描述、OOM及单独验收的续期安全变更；$args）" || { bad "默认渲染与基线 $BASE 不同（$args）"; diff -r --exclude=renew-cert.sh -I '^Description=' -I '^OOMScoreAdjust=-500$' "$T/b0" "$T/n0" | head -5; }
-  done
-  git worktree remove --force "$T/base" >/dev/null 2>&1 || true
-else skip "基线 $BASE 不可用"; fi
+jq -e '[.route.rules[]|select(.outbound=="direct")|.domain_suffix[]?]|index("rithmic.com")!=null' "$T/legn/usr/local/etc/sing-box/config.json" >/dev/null && ok "服务端始终钉死 Rithmic（--no-rithmic-pin 只影响客户端）" || bad "Rithmic 服务端直出缺失"
+# 全面切换 sing-box 1.14.4 后，不再与历史 Xray 渲染树做逐字节对比。
+skip "已不再与 Xray 历史基线逐字节对比（架构已切换）"
 bash -n tools/apply-stream-tune.sh && ok "tools/apply-stream-tune.sh 语法" || bad "tools/apply-stream-tune.sh 语法"
 grep -q -- '--disable' tools/apply-stream-tune.sh && grep -q 'tcp_tune_remove' tools/apply-stream-tune.sh && ok "apply-stream-tune.sh 提供 --disable（含 TCP sysctl 恢复）" || bad "apply-stream-tune.sh 缺 --disable"
 # 幂等：同参数渲染两次必须字节一致（HY2 密码固定）
-for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
+for k in 1 2; do HY2_PASSWORD=fixedfixedfixedfixed WS_UUID=00000000-0000-4000-8000-000000000001 WS_PATH=/idempath12 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --render-dir "$T/idem$k" >/dev/null 2>&1; done
 diff -r "$T/idem1" "$T/idem2" >/dev/null && ok "渲染幂等（同参数两次输出一致）" || bad "渲染不幂等"
 # 模板里不应出现未替换占位符
 grep -rl '@@[A-Z_]*@@' "$T"/r*/ 2>/dev/null | grep -q . && bad "渲染结果仍含 @@占位符@@" || ok "无残留占位符"
 
+echo "== sing-box 出口参数矩阵"
+. scripts/test-singbox-route.sh
+
 echo "== 调优/冷备/监测选项（tuning-research 2026-10：fq / BBR / 随机跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测）"
 DR() { HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --hop-range 25000-29999 "$@"; }
-TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 xray -test salamander.json）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
-grep -q 'xray -test OK (salamander.json)' "$T/tun.o" && ok "dry-run 对 salamander.json 跑了 xray -test" || skip "xray 未安装，salamander.json 未 -test"
-for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service usr/local/sbin/skyline-route-monitor.sh etc/systemd/system/skyline-route-monitor.service etc/systemd/system/skyline-route-monitor.timer; do
+TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 Salamander 入站）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
+grep -q 'sing-box check OK' "$T/tun.o" && ok "dry-run 对主配置跑了 sing-box check" || skip "sing-box 未安装或未输出 check OK"
+for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service usr/local/sbin/skyline-route-monitor.sh etc/systemd/system/skyline-route-monitor.service etc/systemd/system/skyline-route-monitor.timer; do
   [ -f "$TA/$f" ] && ok "渲染: $f" || bad "缺少渲染: $f"
 done
-for f in skyline-fq-tune.service xray-salamander.service skyline-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
+for f in skyline-fq-tune.service skyline-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
 grep -q '^LIMIT=1000$' "$TA/usr/local/sbin/skyline-fq-tune.sh" && grep -q '^ExecStop=/usr/local/sbin/skyline-fq-tune.sh reset$' "$TA/etc/systemd/system/skyline-fq-tune.service" && grep -q '^After=network-online.target' "$TA/etc/systemd/system/skyline-fq-tune.service" && ok "fq: LIMIT=1000、After=network-online、ExecStop 恢复 100" || bad "fq 渲染内容"
-SJ="$TA/usr/local/etc/xray/salamander.json"
-jq -e '(.inbounds|length==1) and .inbounds[0].tag=="hy2-salamander" and .inbounds[0].port==20443 and .inbounds[0].streamSettings.finalmask.udp[0].type=="salamander" and (.inbounds[0].streamSettings.finalmask.udp[0].settings.password|length==40)' "$SJ" >/dev/null && ok "salamander.json: 单入站 hy2-salamander@20443 + finalmask salamander" || bad "salamander.json 入站"
-jq -e '[.routing.rules[]|select(has("inboundTag"))|.inboundTag]|all(.==["hy2-salamander"])' "$SJ" >/dev/null && jq -e '.log.error=="/var/log/xray/salamander-error.log"' "$SJ" >/dev/null && ok "salamander.json: 路由 inboundTag 改为 hy2-salamander、独立日志" || bad "salamander.json 路由/日志"
-diff <(jq -S 'del(.inbounds,.log)|walk(if type=="object" and has("inboundTag") then del(.inboundTag) else . end)' "$SJ") <(jq -S 'del(.inbounds,.log)|walk(if type=="object" and has("inboundTag") then del(.inboundTag) else . end)' "$TA/usr/local/etc/xray/config.json") >/dev/null && ok "salamander.json: 路由/出站与主配置一致（AI→WARP 等同样生效）" || bad "salamander.json 路由/出站与主配置不一致"
-jq -e '[.inbounds[].streamSettings.finalmask // empty]|length==0' "$TA/usr/local/etc/xray/config.json" >/dev/null && ok "主 xray 配置不含 finalmask（主 HY2 不受冷备影响）" || bad "主配置被加了 finalmask"
-grep -q 'salamander.json' "$TA/etc/systemd/system/xray-salamander.service" && grep -q '^RuntimeDirectory=xray-salamander' "$TA/etc/systemd/system/xray-salamander.service" && ok "xray-salamander.service 指向独立配置" || bad "xray-salamander.service"
+SJ="$TA/usr/local/etc/sing-box/config.json"
+jq -e '[.inbounds[]|select(.tag=="hy2-salamander")|.listen_port==20443 and .obfs.type=="salamander" and (.obfs.password|length==40)]|all(.)' "$SJ" >/dev/null && ok "主配置含 hy2-salamander@20443 + obfs salamander" || bad "Salamander 入站"
+jq -e '[.inbounds[]|select(.tag=="hy2-in")|has("obfs")]|all(.==false)' "$SJ" >/dev/null && ok "主 HY2 入站不含 salamander 混淆" || bad "主 HY2 被加了混淆"
+[ ! -e "$TA/etc/systemd/system/xray-salamander.service" ] && ok "不再渲染独立 xray-salamander 服务" || bad "仍渲染了 xray-salamander.service"
 grep -q 'dport 20443' "$TA/etc/nftables.conf" && bad "SALAMANDER_ENABLE=0 时 nft 不应放行 20443" || ok "冷备默认: nft 不放行 UDP 20443"
 DR --salamander-port 20443 --salamander-enable --render-dir "$T/tun2" >"$T/tun2.o" 2>&1 && grep -q 'udp dport 20443 accept' "$T/tun2/etc/nftables.conf" && ok "--salamander-enable: nft 放行 UDP 20443" || bad "--salamander-enable nft"
 diff <(grep -v 'dport 20443' "$T/tun2/etc/nftables.conf") "$TA/etc/nftables.conf" >/dev/null && ok "启用冷备只多出一条 nft 规则（SSH 等其余规则不变）" || bad "启用冷备改动了其它 nft 规则"
@@ -454,7 +455,7 @@ bash -n tools/speedtest-port.sh && grep -q 'runtime only' tools/speedtest-port.s
 echo "== 回程监测: warp-svc 内存快照"
 ( export SKYLINE_DIR="$T/k"; . lib/common.sh; MONITOR_TARGETS_SP="192.0.2.1" MONITOR_KEEP_DAYS=30 MONITOR_NT_GEO="-g en" render_tpl templates/skyline-route-monitor.sh.tpl ) > "$T/rm.sh" 2>/dev/null
 bash -n "$T/rm.sh" && grep -q 'smaps_rollup' "$T/rm.sh" && grep -q 'warp-mem.tsv' "$T/rm.sh" && ! grep -qE 'systemctl (restart|stop|kill).*warp' "$T/rm.sh" && ok "监测脚本记录 warp-svc RSS/PSS/Swap（只记录不重启）" || bad "warp-svc 内存快照"
-echo "== reality 密钥与 xray 一致"
+echo "== reality 密钥与参考工具推导一致"
 if command -v xray >/dev/null || [ -x /workspace/tools/xray ]; then
   XB=$(command -v xray || echo /workspace/tools/xray)
   ( . lib/common.sh; REALITY_ENABLE=1; reality_keygen; got=$("$XB" x25519 -i "$REALITY_PRIVATE_KEY" | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]'); [ "$got" = "$REALITY_PUBLIC_KEY" ] ) && ok "openssl 生成的 x25519 公私钥与 xray 推导一致" || bad "x25519 公私钥不一致"
@@ -508,7 +509,7 @@ grep -q -- '-d disable-geoip --table' "$TB/usr/local/sbin/skyline-route-monitor.
 grep -q -- '-g en --table' "$TA/usr/local/sbin/skyline-route-monitor.sh" && ! grep -q 'RandomizedDelaySec' "$TA/etc/systemd/system/skyline-route-monitor.timer" && ok "回程监测默认（GEOIP=1、无随机延迟）与旧版一致" || bad "回程监测默认变了"
 grep -qx 'vm.swappiness=10' "$TB/etc/sysctl.d/99-skyline-swap.conf" && grep -qx 'SystemMaxUse=50M' "$TB/etc/systemd/journald.conf.d/50-skyline.conf" && ok "SWAP_MB / JOURNAL_MAX 渲染" || bad "SWAP_MB / JOURNAL_MAX 渲染"
 [ ! -e "$T/r1/etc/sysctl.d/99-skyline-swap.conf" ] && [ ! -e "$T/r1/etc/systemd/journald.conf.d/50-skyline.conf" ] && ok "默认: 无 swap / journald 文件" || bad "默认渲染出现 swap/journald 文件"
-for u in xray.service sb-reality.service xray-salamander.service; do grep -qx 'OOMScoreAdjust=-500' "templates/$u.tpl" && ok "$u: OOMScoreAdjust=-500" || bad "$u 缺 OOMScoreAdjust"; done
+grep -qx 'OOMScoreAdjust=-500' templates/skyline-box.service.tpl && ok "skyline-box.service: OOMScoreAdjust=-500" || bad "skyline-box.service 缺 OOMScoreAdjust"
 for v in REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES; do grep -qE "^STATE_VARS=.* $v( |\")" lib/common.sh || bad "$v 未持久化"; done; ok "审计修复新变量都在 STATE_VARS"
 for t in apply-host-tune tidy-backups; do bash -n "tools/$t.sh" && "tools/$t.sh" --help >/dev/null 2>&1 && ok "tools/$t.sh 语法 + --help" || bad "tools/$t.sh"; done
 D="$T/tidy"; mkdir -p "$D/skyline"; for h in 01 02 03 04; do mkdir "$D/skyline-backup-routemon-20261030-${h}0000"; touch -d "2026-10-30 $h:00" "$D/skyline-backup-routemon-20261030-${h}0000"; done

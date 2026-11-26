@@ -1,5 +1,5 @@
-# 单一数据源：服务端 Xray 路由 + 客户端 OpenClash 的 AI 域名列表（后缀匹配，含子域）。
-# 服务端: AI 域名 UDP 丢弃（逼客户端回落 TCP），TCP 走 WARP（fail-closed）。
+# 客户端 OpenClash 的 AI 域名列表（后缀匹配，含子域）。服务端已拆分为 claude/openai/grok 与 google-deepmind。
+# 本文件供 gen-clients.sh 生成电脑端规则，不决定服务端出口。
 openai.com
 chatgpt.com
 oaistatic.com
@@ -15,3 +15,5 @@ anthropic.com
 claude.ai
 claude.com
 claudeusercontent.com
+x.ai
+grok.com

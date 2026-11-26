@@ -1,0 +1,7 @@
+# ChatGPT / OpenAI 域名（后缀匹配，含子域）。
+# 服务端默认原生直出，不走 WARP。
+openai.com
+chatgpt.com
+oaistatic.com
+oaiusercontent.com
+sora.com

@@ -2,7 +2,7 @@
 # 回滚：把 deploy-skyline.sh 某次运行前备份的配置文件放回原位。
 #   tools/rollback.sh --list          列出备份
 #   tools/rollback.sh <备份目录名>     还原（例如 20261027-120000），并重载相关服务
-# 只回滚“被覆盖过的配置文件”（xray 配置、nftables、sshd drop-in、fail2ban 等），不卸载软件。
+# 只回滚“被覆盖过的配置文件”（sing-box 主配置、nftables、sshd drop-in、fail2ban 等），不卸载软件。旧备份里的 Xray 路径仅作兼容读取。
 # 要完全撤销 SSH 端口变更：还原后确认 sshd 同时监听 22，再按需调整。
 set -euo pipefail
 # shellcheck source=lib/common.sh
@@ -17,19 +17,29 @@ B="$SKYLINE_DIR/backup/$1/rootfs"
 ( [ -d "$B" ] && cd "$B" && find . -type f || true ) | while read -r f; do
   dst="/${f#./}"; echo "还原 $dst"; install -D -m "$(stat -c %a "$B/$f")" "$B/$f" "$dst"
 done
-# 先停掉 REALITY 实例（sb-reality = sing-box；它的 unit 文件可能马上被删，之后就没法 disable --now 了）
-if grep -qs 'sing-box-reality/config.json\|sb-reality.service' "$SKYLINE_DIR/backup/$1/created.list" 2>/dev/null; then systemctl disable --now sb-reality >/dev/null 2>&1 || systemctl stop sb-reality >/dev/null 2>&1 || true; fi
+# 先停掉可能被这次回滚删掉的单元，避免 unit 文件先消失后无法 disable。
+if grep -qsE 'sing-box-reality/config.json|sb-reality.service' "$SKYLINE_DIR/backup/$1/created.list" 2>/dev/null; then systemctl disable --now sb-reality >/dev/null 2>&1 || systemctl stop sb-reality >/dev/null 2>&1 || true; fi
+if grep -qsE 'skyline-box.service|/usr/local/etc/sing-box/config.json' "$SKYLINE_DIR/backup/$1/created.list" 2>/dev/null; then systemctl stop skyline-box >/dev/null 2>&1 || true; fi
 # 这次部署“新建”的文件（备份里没有旧版本）：删除，回到部署前的状态
 if [ -s "$SKYLINE_DIR/backup/$1/created.list" ]; then
-  while read -r nf; do case "$nf" in /usr/local/etc/xray/config.json) continue;; esac; [ -f "$nf" ] && { echo "删除新建文件 $nf"; rm -f "$nf"; }; done < "$SKYLINE_DIR/backup/$1/created.list"
+  while read -r nf; do case "$nf" in /usr/local/etc/xray/config.json|/usr/local/etc/sing-box/config.json) continue;; esac; [ -f "$nf" ] && { echo "删除新建文件 $nf"; rm -f "$nf"; }; done < "$SKYLINE_DIR/backup/$1/created.list"
 fi
+chown root:xray /usr/local/etc/sing-box/config.json 2>/dev/null || true
 chown root:xray /usr/local/etc/xray/config.json 2>/dev/null || true
-command -v xray >/dev/null && xray run -test -config /usr/local/etc/xray/config.json >/dev/null 2>&1 || echo "警告: xray 配置校验未通过" >&2
+if [ -f /usr/local/etc/sing-box/config.json ] && command -v sing-box >/dev/null; then
+  sing-box check -c /usr/local/etc/sing-box/config.json >/dev/null 2>&1 || echo "警告: sing-box 配置校验未通过" >&2
+elif [ -f /usr/local/etc/xray/config.json ] && command -v xray >/dev/null; then
+  xray run -test -config /usr/local/etc/xray/config.json >/dev/null 2>&1 || echo "警告: 旧版 xray 配置校验未通过" >&2
+fi
 systemctl daemon-reload
 nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf || echo "警告: nftables 未重载" >&2
 sshd -t && systemctl reload-or-restart ssh 2>/dev/null || systemctl reload-or-restart sshd 2>/dev/null || true
-systemctl restart fail2ban xray || true
-# REALITY 只由 sb-reality(sing-box) 提供；xray@reality 保持 masked，回滚不会取消 mask（Xray REALITY 服务端会拒绝 sing-box 客户端）
+systemctl restart fail2ban || true
+if [ -f /usr/local/etc/sing-box/config.json ] && [ -f /etc/systemd/system/skyline-box.service ]; then
+  systemctl restart skyline-box 2>/dev/null || true
+elif [ -f /usr/local/etc/xray/config.json ]; then
+  systemctl restart xray 2>/dev/null || true
+fi
 if [ -f /etc/sing-box-reality/config.json ] && [ -f /etc/systemd/system/sb-reality.service ]; then systemctl restart sb-reality 2>/dev/null || true
 else systemctl disable --now sb-reality >/dev/null 2>&1 || true; fi
 # 端口跳跃表：还原后的 nftables.conf 若不含 skyline_nat（旧版没有 delete table 语句），显式移除

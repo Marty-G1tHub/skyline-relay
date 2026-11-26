@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # skyline-relay 一键部署
 #   一条命令装全套（全新 Ubuntu 上 `./deploy-skyline.sh --ssh-port <端口>` 即可，全部默认值 = 作者线上状态）：
-#   Xray HY2（UDP 443 + 备用 UDP 24443，masquerade 反代真实 HTTP/3 站点，LE 证书 <IP>.sslip.io + 续期/到期告警）
-#   + 端口跳跃（UDP 25000-29999 → 443，nft inet skyline_nat）+ 独立普通 TLS/WS 备用（默认 quick 临时测试；REALITY 仅明确选择）
-#   + WARP 本地代理 127.0.0.1:40000（AI 域名 TCP→WARP / UDP 丢弃，Xray 与 sing-box 都 fail-closed；可选 --google-via-warp 把 Google 全家也这样处理）
+#   sing-box 1.14.4 单进程：HY2 主力（UDP 443 + 备用 UDP 24443，masquerade 反代真实 HTTP/3 站点，LE 证书 <IP>.sslip.io + 续期/到期告警）
+#   + 端口跳跃（UDP 25000-29999 → 443，nft inet skyline_nat）+ 普通 TLS/WS 备用（默认 quick 临时测试，回环入站；REALITY 仅明确选择）
+#   + WARP 本地代理 127.0.0.1:40000（Claude 默认 TCP→WARP / UDP 丢弃，fail-closed；Google 分层出口见 --gemini-exit / --google-exit / --translate-exit）
 #   + nftables 默认拒绝 + Fail2ban + SSH 加固 + sysctl 调优 + unattended-upgrades
 #   结束时自动：verify-skyline.sh（含 REALITY 与 HY2 的回环客户端端到端）→ gen-clients.sh（客户端文件写到 /root/skyline/clients，权限 600）
 # 幂等：可重复运行；已满足的步骤跳过。必须 root，在目标 VPS 上运行（Ubuntu 22.04/24.04，Debian 12）。
@@ -29,31 +29,34 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --close-ssh22           关闭旧 SSH 22（默认只在“当前正通过新端口连接”或 state 已记录关闭时才关）
   --masq proxy|string|none  HY2 伪装（默认 proxy：被探测时反代到真实 HTTP/3 站点，见 --masq-url）
   --masq-url URL          proxy 模式的反代目标（默认 https://www.wikipedia.org）
-  --access-log on|off     xray 访问日志（默认 off：不记录谁访问了什么；排障时可临时 on）
+  --access-log on|off     访问日志（默认 off=warn 只写 journald；on=info 写入 /var/log/skyline/box.log）
   --hop-range A-B         端口跳跃：把 UDP A-B 重定向到 HY2 端口，并在客户端配置里附加 -HOP 节点（全新部署默认 25000-29999）
   --no-hop                全新部署时不开端口跳跃
   --extra-tcp-ports L     额外放行的入站 TCP 端口（逗号分隔，如 9527）；写入 nft inet skyline 并记入 state.env，重跑保持（给同机其它服务用，如测速端）
   --extra-udp-ports L     额外放行的入站 UDP 端口（逗号分隔）
   --no-extra-ports        清空额外放行端口
   --no-subscription       停用并关闭已启用的订阅端点（切到 REALITY 前用）
-  --with-reality          在 TCP 443 上开 VLESS+REALITY（由 sing-box 提供，sb-reality.service）。全新部署默认关闭，仅用户明确要求时启用；与 --with-subscription 互斥
+  --with-reality          在 TCP 443 上开 VLESS+REALITY（写入主进程 skyline-box）。全新部署默认关闭，仅用户明确要求时启用；与 --with-subscription 互斥
   --no-reality            不新增 REALITY（已有状态不因新默认自动改变）
   --ws-backup MODE        新装备用：quick（默认，临时）|domain|off；不卸载已有备用
   --ws-hostname HOST      domain 模式已配置的 HTTPS/CDN 入口域名
   --reality-port N        REALITY 的 TCP 监听端口（默认 443；例如 443 被运营商 SYN-ACK 干扰时换 8443）；非 443 时 nft 自动放行该端口，443/tcp 仍保持放行（证书签发/续期用），并记入 state.env
   --reality-dest HOST     REALITY 伪装目标（默认 addons.mozilla.org，须支持 TLS1.3+h2）
-  --google-via-warp       Google 全家域名（config/google-domains.txt：google.* / googleapis / gstatic / YouTube / Play / Firebase 等）也走 WARP：
-                          TCP → WARP（fail-closed），UDP/QUIC 丢弃（WARP SOCKS 不支持 UDP，客户端回落 TCP）；HY2 与 REALITY 都生效。
-                          用于 Google 把 VPS IP 判成中国大陆（google.com 跳 google.com.hk、手机 Gemini App 报“所在地区不支持”）。记入 state.env 的 GOOGLE_VIA_WARP，重跑保持
-  --no-google-via-warp    关闭上面的选项（默认关闭；只有 AI 域名走 WARP）
+  --gemini-exit MODE      Gemini / DeepMind 出口：direct（默认）|warp-v6|warp|landing。送中机建议 warp-v6
+  --google-exit MODE      其余 Google 全家桶（Play/搜索/Maps/YouTube 等）出口：direct（默认）|warp-v6|warp|landing。送中机建议 warp-v6
+  --translate-exit MODE   Google 翻译出口：inherit（默认，跟随 --google-exit）|direct|warp-v6|warp|landing
+  --quic-reject MODE      拦截 UDP 443：global（默认，全局禁 QUIC）|google（仅 Google 全家桶）|off
+  --ipv4-only-direct MODE 无公网 IPv6 兜底：auto（默认，部署时检测）|on|off。on/auto 且无 IPv6 时拒绝裸 IPv6 并强制 direct 只解析 A 记录
+  --clean-landing URL     干净落地 SOCKS5（socks5://host:port 或 host:port，可带用户名密码）。任一 *-exit=landing 时必填，否则拒绝生成，不会静默回落
+  --google-via-warp       已弃用：等价于 --gemini-exit=warp-v6 --google-exit=warp-v6 --translate-exit=inherit（送中机方案 B）
+  --no-google-via-warp    已弃用：保持默认 direct（与新参数冲突时拒绝）
   以下三项默认全部关闭、互相独立（记入 state.env，重跑保持；已部署机器单独开关用 tools/apply-stream-tune.sh，不动 sshd/fail2ban/nft）：
-  --stream-tune           通用长连接保活（行情/WebSocket 等长时间挂着的连接）：Xray connIdle 1800s、两核 TCP keepalive 30s/15s。STREAM_TUNE
+  --stream-tune           通用长连接保活（行情/WebSocket 等长时间挂着的连接）：sing-box 入站 TCP keepalive 60s/15s，direct 出站 30s/15s。STREAM_TUNE
   --no-stream-tune        关闭
   --tcp-tune              通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf：空闲不慢启动、MTU 探测、keepalive、16MB 缓冲上限）。TCP_TUNE
   --no-tcp-tune           关闭（删文件并恢复启用前的 sysctl 值）
-  --rithmic-pin           Rithmic/ATAS 专用：config/direct-pin-*.txt 钉死本机 direct（排在 WARP 规则前），
-                          gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（独立 Rithmic select 组，规则指向该组）。不用 Rithmic 不要开。RITHMIC_PIN
-  --no-rithmic-pin        关闭
+  --rithmic-pin           仅影响客户端：gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（独立 Rithmic select 组）。服务端始终钉死 Rithmic/ATAS 为 direct。RITHMIC_PIN
+  --no-rithmic-pin        关闭客户端优化版（不影响服务端直出钉死）
   --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $SKYLINE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
   --no-auto-updates       不启用 unattended-upgrades（默认启用：仅安全更新、不自动重启、不动 cloudflare-warp）
   --no-ssh-hardening      不写 sshd 加固 drop-in（X11/转发/MaxAuthTries/LoginGraceTime/ClientAlive）
@@ -67,7 +70,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --fq-flow-limit N       开机后把网卡 fq qdisc 的 flow_limit 调到 N（推荐 1000；内核默认 100，HY2 单流突发易被 fq 丢包）。FQ_FLOW_LIMIT；单独开关用 tools/apply-fq-tune.sh
   --no-fq-flow-limit      关闭（停用 skyline-fq-tune 并恢复 100）
   --reality-dest-backup HOST  记录 REALITY 备用伪装目标（不切换；tools/switch-reality-dest.sh --apply 一键切换）。REALITY_DEST_BACKUP
-  --salamander-port N     准备 HY2+Salamander 冷备（独立服务 xray-salamander + 独立 UDP 端口；默认不启用、端口不开）。SALAMANDER_PORT
+  --salamander-port N     准备 HY2+Salamander 冷备（主进程额外 UDP 入站；默认不启用、nft 不放行）。SALAMANDER_PORT
   --salamander-enable / --salamander-disable  冷备启用（服务运行 + nft 放行）/ 停用。SALAMANDER_ENABLE；单独开关用 tools/salamander.sh
   --no-salamander         移除冷备（停服务、删配置；SALAMANDER_PORT 清空）
   --route-monitor         每晚回程监测（nexttrace 官方版 sha256 钉死 + ping；/root/skyline/monitor，保留 30 天）。ROUTE_MONITOR；需要 --monitor-targets
@@ -85,7 +88,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --skip-cert             不申请 Let's Encrypt，改用自签名证书（容器/测试/无公网场景）
   --skip-warp             不安装 WARP（AI TCP 规则仍指向 127.0.0.1:40000 → fail-closed，AI 站点将不可达）
   --skip-ssh              不改 sshd（不动 SSH 端口；nftables 仍放行 --ssh-port）
-  --dry-run               只渲染配置到 --render-dir 并做 xray -test / sing-box check / nft -c，不改系统、不联网
+  --dry-run               只渲染配置到 --render-dir 并做 sing-box check / nft -c，不改系统、不联网
   --render-dir DIR        dry-run 输出目录（默认 ./out/render）
   -h, --help
 USAGE
@@ -126,6 +129,12 @@ while [ $# -gt 0 ]; do
     --ai-ip-rules) AI_IP_RULES=1; shift;;
     --google-via-warp) GOOGLE_VIA_WARP=1; shift;;
     --no-google-via-warp) GOOGLE_VIA_WARP=0; shift;;
+    --gemini-exit) GEMINI_EXIT="$2"; GEMINI_EXIT_SET=1; shift 2;;
+    --google-exit) GOOGLE_EXIT="$2"; GOOGLE_EXIT_SET=1; shift 2;;
+    --translate-exit) TRANSLATE_EXIT="$2"; TRANSLATE_EXIT_SET=1; shift 2;;
+    --quic-reject) QUIC_REJECT="$2"; shift 2;;
+    --ipv4-only-direct) IPV4_ONLY_DIRECT="$2"; shift 2;;
+    --clean-landing) CLEAN_LANDING="$2"; shift 2;;
     --stream-tune) STREAM_TUNE=1; shift;;
     --no-stream-tune) STREAM_TUNE=0; shift;;
     --tcp-tune) TCP_TUNE=1; shift;;
@@ -217,9 +226,8 @@ if [ -z "${HY2_PASSWORD:-}" ]; then HY2_PASSWORD=$(rand_hex 20); log "已生成 
 if [ "${WITH_SUB:-0}" = 1 ] && [ -z "${SUB_TOKEN:-}" ]; then SUB_TOKEN=$(rand_token); fi
 if [ "$REALITY_ENABLE" = 1 ]; then reality_keygen; log "REALITY 参数已就绪（私钥在 $SECRETS_FILE）"; fi
 if [ -n "$SALAMANDER_PORT" ] && [ -z "${SALAMANDER_PASSWORD:-}" ]; then SALAMANDER_PASSWORD=$(rand_hex 20); log "已生成 Salamander 混淆密码（保存在 $SECRETS_FILE）"; fi
-[ "$SKIP_WARP" = 1 ] && warn "--skip-warp: AI 流量将 fail-closed（不可达），直到安装 WARP"
-[ "$SKIP_WARP" = 1 ] && [ "$GOOGLE_VIA_WARP" = 1 ] && warn "--skip-warp + --google-via-warp: Google 全家也将 fail-closed（不可达），直到安装 WARP"
-[ "$GOOGLE_VIA_WARP" = 1 ] && log "Google 全家域名走 WARP（TCP，fail-closed；UDP/QUIC 丢弃）：config/google-domains.txt"
+[ "$SKIP_WARP" = 1 ] && warn "--skip-warp: 走 WARP/warp-v6 的流量将 fail-closed（不可达），直到安装 WARP"
+log "出口：gemini=$GEMINI_EXIT google=$GOOGLE_EXIT translate=$TRANSLATE_EXIT quic-reject=$QUIC_REJECT ipv4-only-direct=$IPV4_ONLY_DIRECT（实际 $IPV4_ONLY_EFFECTIVE）"
 CERT_DIR="/etc/xray/certs/$DOMAIN"
 SUB_ROOT="/var/lib/skyline-sub"
 
@@ -237,27 +245,20 @@ if [ "$DRY_RUN" = 1 ]; then
   export SSH_TRANSITION
   render_all "$RENDER_DIR"
   log "渲染完成。校验："
-  if command -v xray >/dev/null; then
-    # 配置里引用了 /etc/xray/certs 与 /var/log/xray（dry-run 机器上不存在）→ 用临时目录 + 临时自签证书做 -test
+  _sb=$(command -v sing-box || true)
+  [ -n "$_sb" ] || { [ -x /home/box/bin/sing-box ] && _sb=/home/box/bin/sing-box; }
+  if [ -n "$_sb" ]; then
+    # 配置引用了 /etc/xray/certs 与 /var/log/skyline（dry-run 机器上未必存在）→ 用临时自签证书做 check
     _td=$(mktemp -d); mkdir -p "$_td/certs/$DOMAIN" "$_td/log"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=$DOMAIN" \
       -keyout "$_td/certs/$DOMAIN/key.pem" -out "$_td/certs/$DOMAIN/fullchain.pem" 2>/dev/null
-    sed -e "s#/etc/xray/certs#$_td/certs#g" -e "s#/var/log/xray#$_td/log#g" "$RENDER_DIR/usr/local/etc/xray/config.json" > "$_td/c.json"
-    xray run -test -config "$_td/c.json" >"$_td/out" 2>&1 || { cat "$_td/out" >&2; rm -rf "$_td"; die "xray -test (config.json) 失败"; }
-    log "  xray -test OK (config.json)"
-    if [ -f "$RENDER_DIR/usr/local/etc/xray/salamander.json" ]; then
-      sed -e "s#/etc/xray/certs#$_td/certs#g" -e "s#/var/log/xray#$_td/log#g" "$RENDER_DIR/usr/local/etc/xray/salamander.json" > "$_td/s.json"
-      xray run -test -config "$_td/s.json" >"$_td/out" 2>&1 || { cat "$_td/out" >&2; rm -rf "$_td"; die "xray -test (salamander.json) 失败"; }
-      log "  xray -test OK (salamander.json)"
-    fi
+    sed -e "s#/etc/xray/certs#$_td/certs#g" -e "s#/var/log/skyline#$_td/log#g" \
+      "$RENDER_DIR/usr/local/etc/sing-box/config.json" > "$_td/c.json"
+    _out=$("$_sb" check -c "$_td/c.json" 2>&1) || { printf '%s\n' "$_out" >&2; rm -rf "$_td"; die "sing-box check 失败"; }
+    printf '%s\n' "$_out" | grep -qi deprecated && { printf '%s\n' "$_out" >&2; rm -rf "$_td"; die "sing-box check 出现 deprecated 警告"; }
+    log "  sing-box check OK（无 deprecated）"
     rm -rf "$_td"
-  else warn "  未安装 xray，跳过 xray -test"; fi
-  if [ -f "$RENDER_DIR/etc/sing-box-reality/config.json" ]; then
-    if command -v sing-box >/dev/null; then
-      sing-box check -c "$RENDER_DIR/etc/sing-box-reality/config.json" >"$SKYLINE_DIR/sbc.out" 2>&1 || { cat "$SKYLINE_DIR/sbc.out" >&2; die "sing-box check (REALITY) 失败"; }
-      log "  sing-box check OK (REALITY)"
-    else warn "  未安装 sing-box，跳过 sing-box check"; fi
-  fi
+  else warn "  未安装 sing-box，跳过 sing-box check"; fi
   if command -v nft >/dev/null; then if [ "$(id -u)" -ne 0 ]; then warn "  非 root，跳过 nft -c"; else nft -c -f "$RENDER_DIR/etc/nftables.conf" && log "  nft -c OK" || die "nft -c 失败"; fi; else warn "  未安装 nft，跳过"; fi
   log "dry-run 结束（未改动系统）。SERVER_IP=$SERVER_IP DOMAIN=$DOMAIN SSH_PORT=$SSH_PORT HY2_PORT=$HY2_PORT"
   exit 0
@@ -321,43 +322,26 @@ if [ "$FQ_FLOW_LIMIT" != 0 ]; then
   fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: skyline-fq-tune 已启用（$(/usr/local/sbin/skyline-fq-tune.sh status | tail -1)）"
 else fq_tune_remove; fi
 
-# ---------- 3. Xray ----------
-step "3/10 Xray $XRAY_VERSION"
+# ---------- 3. sing-box 1.14.4 ----------
+step "3/10 sing-box $SINGBOX_VERSION"
 getent passwd xray >/dev/null || useradd --system --user-group --no-create-home --home-dir /var/empty --shell /usr/sbin/nologin xray
 mkdir -p /var/empty
-need_xray=1
-if [ -x /usr/local/bin/xray ] && [ "$(sha256sum /usr/local/bin/xray | cut -d' ' -f1)" = "$XRAY_BIN_SHA256_AMD64" ]; then need_xray=0; fi
-if [ "$need_xray" = 1 ]; then
+if [ -x /usr/local/bin/sing-box ] && [ "$(sha256sum /usr/local/bin/sing-box | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ]; then log "  sing-box 已是钉死版本"
+else
   T=$(mktemp -d)
-  curl -fsSL --retry 3 -o "$T/xray.zip" "$XRAY_ZIP_URL_AMD64" || die "下载 Xray 失败"
-  [ "$(sha256sum "$T/xray.zip" | cut -d' ' -f1)" = "$XRAY_ZIP_SHA256_AMD64" ] || die "Xray zip sha256 校验失败（版本钉死，拒绝安装）"
-  unzip -q -o "$T/xray.zip" -d "$T/x"
-  [ "$(sha256sum "$T/x/xray" | cut -d' ' -f1)" = "$XRAY_BIN_SHA256_AMD64" ] || die "xray 二进制 sha256 校验失败"
-  install -m 755 "$T/x/xray" /usr/local/bin/xray
-  install -d -m 755 -o xray -g xray /usr/local/share/xray
-  install -m 644 -o xray -g xray "$T/x/geoip.dat" /usr/local/share/xray/geoip.dat
-  install -m 644 -o xray -g xray "$T/x/geosite.dat" /usr/local/share/xray/geosite.dat
-  rm -rf "$T"; log "  已安装 xray $XRAY_VERSION（sha256 已校验）"; CHANGED=1
-else log "  xray 已是钉死版本"; fi
-if [ "$REALITY_ENABLE" = 1 ] || [ "$WS_BACKUP_MODE" != off ]; then
-  step "3b/10 sing-box $SINGBOX_VERSION（REALITY 可选服务端 / WS 验证客户端）"
-  if [ -x /usr/local/bin/sing-box ] && [ "$(sha256sum /usr/local/bin/sing-box | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ]; then log "  sing-box 已是钉死版本"
-  else
-    T=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$T/sb.tgz" "$SINGBOX_URL_AMD64" || die "下载 sing-box 失败"
-    [ "$(sha256sum "$T/sb.tgz" | cut -d' ' -f1)" = "$SINGBOX_TGZ_SHA256_AMD64" ] || die "sing-box tar.gz sha256 校验失败（版本钉死，拒绝安装）"
-    tar -xzf "$T/sb.tgz" -C "$T"
-    [ "$(sha256sum "$T"/sing-box-*/sing-box | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ] || die "sing-box 二进制 sha256 校验失败"
-    install -m 755 "$T"/sing-box-*/sing-box /usr/local/bin/sing-box
-    rm -rf "$T"; log "  已安装 sing-box $SINGBOX_VERSION（sha256 已校验）"; CHANGED=1
-  fi
+  curl -fsSL --retry 3 -o "$T/sb.tgz" "$SINGBOX_URL_AMD64" || die "下载 sing-box 失败"
+  [ "$(sha256sum "$T/sb.tgz" | cut -d' ' -f1)" = "$SINGBOX_TGZ_SHA256_AMD64" ] || die "sing-box tar.gz sha256 校验失败（版本钉死，拒绝安装）"
+  tar -xzf "$T/sb.tgz" -C "$T"
+  [ "$(sha256sum "$T"/sing-box-*/sing-box | cut -d' ' -f1)" = "$SINGBOX_BIN_SHA256_AMD64" ] || die "sing-box 二进制 sha256 校验失败"
+  install -m 755 "$T"/sing-box-*/sing-box /usr/local/bin/sing-box
+  rm -rf "$T"; log "  已安装 sing-box $SINGBOX_VERSION（sha256 已校验）"; CHANGED=1
 fi
-install -d -m 700 -o xray -g xray /var/log/xray
-install -d -m 750 -o root -g xray /usr/local/etc/xray
+install -d -m 700 -o xray -g xray /var/log/skyline
+install -d -m 750 -o root -g xray /usr/local/etc/sing-box
 install -d -m 755 /etc/xray /etc/xray/certs "$CERT_DIR"
-install_file "$R/etc/logrotate.d/xray-skyline" /etc/logrotate.d/xray-skyline 644 || true
-if install_file "$R/etc/systemd/system/xray.service" /etc/systemd/system/xray.service 644; then systemctl daemon-reload; fi
-systemctl enable xray >/dev/null 2>&1
+install_file "$R/etc/logrotate.d/skyline-box" /etc/logrotate.d/skyline-box 644 || true
+if install_file "$R/etc/systemd/system/skyline-box.service" /etc/systemd/system/skyline-box.service 644; then systemctl daemon-reload; fi
+systemctl enable skyline-box >/dev/null 2>&1
 
 # ---------- 4. nftables（先放行新 SSH 端口，再谈关 22）----------
 step "4/10 nftables 默认拒绝 (SSH $SSH_PORT$([ "$SSH_TRANSITION" = 1 ] && echo ' + 22 过渡'), 443/tcp, $HY2_PORT/udp${HOP_RANGE:+, 跳跃 $HOP_RANGE/udp→$HY2_PORT})"
@@ -538,7 +522,7 @@ if [ "$CERT_OK" = 0 ]; then
     # 443/tcp 必须空闲（tls-alpn-01 standalone）
     if ss -Hltn 'sport = :443' | grep -q .; then
       if [ "${WITH_SUB:-0}" = 1 ] && systemctl is-active --quiet skyline-sub; then systemctl stop skyline-sub; SUB_RESTART=1
-      elif systemctl is-active --quiet sb-reality 2>/dev/null; then systemctl stop sb-reality; REALITY_RESTART=1
+      elif systemctl is-active --quiet skyline-box 2>/dev/null && ss -Hltnp 'sport = :443' 2>/dev/null | grep -q sing-box; then systemctl stop skyline-box; BOX_RESTART=1
       else die "TCP 443 已被占用，tls-alpn-01 无法签发"; fi
     fi
     if [ ! -x /root/.acme.sh/acme.sh ]; then
@@ -555,7 +539,7 @@ if [ "$CERT_OK" = 0 ]; then
     $AC --install-cert -d "$DOMAIN" --ecc --fullchain-file "$CERT_DIR/fullchain.pem" --key-file "$CERT_DIR/key.pem" --reloadcmd "$SKYLINE_DIR/cert-reload.sh"
     rm -f "$CERT_DIR/SELF_SIGNED"
     [ "${SUB_RESTART:-0}" = 1 ] && systemctl start skyline-sub || true
-    [ "${REALITY_RESTART:-0}" = 1 ] && systemctl start sb-reality || true
+    [ "${BOX_RESTART:-0}" = 1 ] && systemctl start skyline-box || true
   fi
   CHANGED=1
 fi
@@ -571,45 +555,40 @@ for u in skyline-cert-check.service skyline-cert-check.timer; do install_file "$
 systemctl daemon-reload; systemctl enable --now skyline-cert-check.timer >/dev/null 2>&1
 /usr/local/sbin/skyline-cert-check.sh || warn "  skyline-cert-check: 证书状态告警（见 journalctl -t skyline-cert-check）"
 
-# ---------- 9. Xray 配置 → 测试 → 重启 ----------
-step "9/10 Xray 配置"
+# ---------- 9. sing-box 主配置 → 校验 → 重启 ----------
+step "9/10 skyline-box（sing-box）配置"
 chown root:xray "$CERT_DIR/key.pem"
-T=$(mktemp --suffix=.json); cp "$R/usr/local/etc/xray/config.json" "$T"
-xray run -test -config "$T" >/dev/null 2>&1 || { xray run -test -config "$T" || true; die "xray -test 失败，未改动线上配置"; }
-chown -R xray:xray /var/log/xray  # xray -test 以 root 运行会创建 root 属主的日志文件，服务(User=xray)随后无法写入
-if install_file "$T" /usr/local/etc/xray/config.json 640 root:xray; then XRAY_CHANGED=1; else XRAY_CHANGED=0; fi
+T=$(mktemp --suffix=.json); cp "$R/usr/local/etc/sing-box/config.json" "$T"
+if ! sing-box check -c "$T" >"$T.out" 2>&1; then cat "$T.out" >&2; rm -f "$T" "$T.out"; die "sing-box check 失败，未改动线上配置"; fi
+if grep -qi deprecated "$T.out"; then cat "$T.out" >&2; rm -f "$T" "$T.out"; die "sing-box check 出现 deprecated 警告，未改动线上配置"; fi
+rm -f "$T.out"
+chown -R xray:xray /var/log/skyline
+if install_file "$T" /usr/local/etc/sing-box/config.json 640 root:xray; then BOX_CHANGED=1; else BOX_CHANGED=0; fi
 rm -f "$T"
-if [ "$XRAY_CHANGED" = 1 ] || ! systemctl is-active --quiet xray; then
-  systemctl restart xray; sleep 2
-  if ! systemctl is-active --quiet xray; then
-    prev="$BACKUP_DIR/rootfs/usr/local/etc/xray/config.json"
-    if [ -f "$prev" ]; then install -m 640 -o root -g xray "$prev" /usr/local/etc/xray/config.json; systemctl restart xray; die "xray 启动失败，已回滚到上一个配置"; fi
-    journalctl -u xray -n 20 --no-pager >&2; die "xray 启动失败"
+if [ "$REALITY_ENABLE" = 1 ]; then
+  [ "${REALITY_SKIP_DEST_CHECK:-0}" = 1 ] || curl -fsS -o /dev/null --max-time 10 --tlsv1.3 --http2 "https://$REALITY_DEST/" || die "REALITY 目标 $REALITY_DEST 不可达 / 不支持 TLS1.3+h2，换一个 --reality-dest"
+fi
+if [ "$BOX_CHANGED" = 1 ] || ! systemctl is-active --quiet skyline-box; then
+  if [ "$REALITY_ENABLE" = 1 ]; then
+    ss -Hltn "sport = :$REALITY_PORT" | grep -q . && ! systemctl is-active --quiet skyline-box && die "TCP $REALITY_PORT 已被占用，REALITY 无法启动（skyline-sub?）"
+  fi
+  systemctl restart skyline-box; sleep 2
+  if ! systemctl is-active --quiet skyline-box; then
+    prev="$BACKUP_DIR/rootfs/usr/local/etc/sing-box/config.json"
+    if [ -f "$prev" ]; then install -m 640 -o root -g xray "$prev" /usr/local/etc/sing-box/config.json; systemctl restart skyline-box; die "skyline-box 启动失败，已回滚到上一个配置"; fi
+    journalctl -u skyline-box -n 20 --no-pager >&2; die "skyline-box 启动失败"
   fi
 fi
-log "  xray 运行中"
-
-# HY2 + Salamander 冷备（独立服务 xray-salamander；SALAMANDER_ENABLE=0 时只装配置/单元，不启动，nft 也不放行）
+ss -Hlunp "sport = :$HY2_PORT" | grep -q sing-box && log "  skyline-box 运行中（HY2 UDP $HY2_PORT）" || die "skyline-box 没有监听 UDP $HY2_PORT"
+if [ "$REALITY_ENABLE" = 1 ]; then
+  ss -Hltnp "sport = :$REALITY_PORT" | grep -q sing-box && log "  REALITY 监听 TCP $REALITY_PORT，dest=$REALITY_DEST" || die "skyline-box 没有监听 TCP $REALITY_PORT"
+fi
 if [ -n "$SALAMANDER_PORT" ]; then
-  T=$(mktemp --suffix=.json); cp "$R/usr/local/etc/xray/salamander.json" "$T"
-  xray run -test -config "$T" >/dev/null 2>&1 || { xray run -test -config "$T" || true; rm -f "$T"; die "xray -test (salamander.json) 失败"; }
-  chown -R xray:xray /var/log/xray
-  if install_file "$T" /usr/local/etc/xray/salamander.json 640 root:xray; then SA_CHANGED=1; else SA_CHANGED=0; fi
-  rm -f "$T"
-  if install_file "$R/etc/systemd/system/xray-salamander.service" /etc/systemd/system/xray-salamander.service 644; then systemctl daemon-reload; SA_CHANGED=1; fi
   if [ "$SALAMANDER_ENABLE" = 1 ]; then
-    systemctl enable xray-salamander >/dev/null 2>&1
-    if [ "$SA_CHANGED" = 1 ] || ! systemctl is-active --quiet xray-salamander; then systemctl restart xray-salamander; sleep 2; fi
-    systemctl is-active --quiet xray-salamander || { journalctl -u xray-salamander -n 20 --no-pager >&2; die "xray-salamander 启动失败（主 HY2 不受影响）"; }
-    log "  Salamander 冷备已启用: UDP $SALAMANDER_PORT"
+    ss -Hlunp "sport = :$SALAMANDER_PORT" | grep -q sing-box && log "  Salamander 冷备已启用: UDP $SALAMANDER_PORT" || die "Salamander 已启用但未监听 UDP $SALAMANDER_PORT"
   else
-    systemctl disable --now xray-salamander >/dev/null 2>&1 || true
-    log "  Salamander 冷备已准备（未启用；启用: $SKYLINE_DIR/kit/tools/salamander.sh --enable）"
+    log "  Salamander 冷备已写入配置（nft 未放行；启用: $SKYLINE_DIR/kit/tools/salamander.sh --enable）"
   fi
-elif [ -e /etc/systemd/system/xray-salamander.service ]; then
-  systemctl disable --now xray-salamander >/dev/null 2>&1 || true
-  for f in usr/local/etc/xray/salamander.json etc/systemd/system/xray-salamander.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; rm -f "/$f"; }; done
-  systemctl daemon-reload; log "  已移除 Salamander 冷备（SALAMANDER_PORT 为空）"; CHANGED=1
 fi
 
 # 每晚回程监测（ROUTE_MONITOR）
@@ -628,36 +607,14 @@ fi
 
 # 访问日志关闭(隐私)：清掉已有访问日志（覆写后删除轮转副本）
 if [ "$ACCESS_LOG" = off ]; then
-  for f in /var/log/xray/access.log /var/log/xray/access-reality.log; do [ -s "$f" ] && { shred -n1 -z "$f" 2>/dev/null || true; : > "$f"; log "  已清空 $f（访问日志已关闭）"; }; done
-  for f in /var/log/xray/access.log.* /var/log/xray/access-reality.log.*; do [ -e "$f" ] && { shred -u "$f" 2>/dev/null || rm -f "$f"; log "  已销毁 $f"; }; done
+  f=/var/log/skyline/box.log
+  [ -s "$f" ] && { shred -n1 -z "$f" 2>/dev/null || true; : > "$f"; log "  已清空 $f（访问日志已关闭）"; }
+  for f in /var/log/skyline/box.log.*; do [ -e "$f" ] && { shred -u "$f" 2>/dev/null || rm -f "$f"; log "  已销毁 $f"; }; done
 fi
 
 # 显式 --no-subscription：停掉并禁用 skyline-sub（释放 TCP 443，REALITY 需要）
 if [ "${NO_SUB:-0}" = 1 ] && systemctl is-enabled skyline-sub >/dev/null 2>&1; then systemctl disable --now skyline-sub >/dev/null 2>&1; log "  已停用订阅端点 skyline-sub（--no-subscription）"; CHANGED=1; fi
 
-# ---------- 9b. REALITY 实例 (TCP 443, 附加节点；sing-box 服务端) ----------
-# REALITY仅在明确要求时提供；已有旧版本必须独立迁移评审，禁止自动删配置或停服务。
-if [ "$REALITY_ENABLE" = 1 ]; then
-  step "9b REALITY (sb-reality = sing-box, TCP $REALITY_PORT)"
-  # 先确认伪装目标可达且支持 TLS1.3 + h2（否则 REALITY 握手回源会失败，且是被探测的特征）
-  [ "${REALITY_SKIP_DEST_CHECK:-0}" = 1 ] || curl -fsS -o /dev/null --max-time 10 --tlsv1.3 --http2 "https://$REALITY_DEST/" || die "REALITY 目标 $REALITY_DEST 不可达 / 不支持 TLS1.3+h2，换一个 --reality-dest"
-  install -d -m 750 -o root -g xray /etc/sing-box-reality
-  T=$(mktemp --suffix=.json); cp "$R/etc/sing-box-reality/config.json" "$T"
-  sing-box check -c "$T" >/dev/null 2>&1 || { sing-box check -c "$T" || true; rm -f "$T"; die "sing-box check (REALITY) 失败，未改动线上"; }
-  if install_file "$R/etc/systemd/system/sb-reality.service" /etc/systemd/system/sb-reality.service 644; then systemctl daemon-reload; fi
-  if install_file "$T" /etc/sing-box-reality/config.json 640 root:xray; then RE_CHANGED=1; else RE_CHANGED=0; fi
-  rm -f "$T"
-  # v2不接管或销毁旧REALITY配置；旧安装由部署前安全闸拒绝，不自动迁移。
-  systemctl daemon-reload
-  systemctl enable sb-reality >/dev/null 2>&1
-  if [ "$RE_CHANGED" = 1 ] || ! systemctl is-active --quiet sb-reality; then
-    systemctl stop sb-reality 2>/dev/null || true
-    ss -Hltn "sport = :$REALITY_PORT" | grep -q . && die "TCP $REALITY_PORT 已被占用，REALITY 无法启动（skyline-sub?）"
-    systemctl restart sb-reality; sleep 2
-    systemctl is-active --quiet sb-reality || { journalctl -u sb-reality -n 20 --no-pager >&2; die "sb-reality 启动失败（HY2 不受影响）"; }
-  fi
-  ss -Hltnp "sport = :$REALITY_PORT" | grep -q sing-box && log "  REALITY(sing-box) 监听 TCP $REALITY_PORT，dest=$REALITY_DEST" || die "sb-reality 没有监听 TCP $REALITY_PORT"
-elif systemctl is-active --quiet sb-reality 2>/dev/null; then warn "  sb-reality 正在运行但这次没带 --with-reality；保持不变（REALITY_ENABLE 已在 state 中记录则不会出现此提示）"; fi
 
 # ---------- 10. 辅助脚本 / 订阅 ----------
 step "10/10 辅助脚本与订阅"
@@ -688,7 +645,7 @@ if [ "${WITH_SUB:-0}" = 1 ]; then
 else
   if systemctl is-enabled skyline-sub >/dev/null 2>&1; then warn "  订阅端点之前已启用但这次没带 --with-subscription；保持不变"; fi
 fi
-oom_live_apply   # 已在运行的 xray/sb-reality 立即套用 unit 里的 OOMScoreAdjust（不重启）
+oom_live_apply   # 已在运行的 skyline-box 立即套用 unit 里的 OOMScoreAdjust（不重启）
 save_state
 
 # ---------- 验证 ----------
@@ -702,8 +659,8 @@ log "云厂商安全组 / 面板防火墙务必放行: TCP $SSH_PORT, TCP 443${R
 # 新增备用与既有栈独立；升级不因缺少新字段而新增/重启任何备用。
 if [ "$WS_BACKUP_MODE" != off ]; then
   if [ -e /etc/systemd/system/skyline-ws.service ]; then
-    log "WS 备用已存在：不重装、不重启；生成订阅时重新核对就绪状态"
-  elif ! "$KIT_DIR/tools/ws-backup.sh" --mode "$WS_BACKUP_MODE" ${WS_HOSTNAME:+--hostname "$WS_HOSTNAME"}; then
+    log "独立 WS 备用服务已存在：不重装、不重启；生成订阅时重新核对就绪状态"
+  elif ! "$KIT_DIR/tools/ws-backup.sh" --mode "$WS_BACKUP_MODE" --backend main ${WS_HOSTNAME:+--hostname "$WS_HOSTNAME"}; then
     warn "WS 备用未就绪；HY2 保留，不能宣称备用已验收"; rc=1
   fi
 fi

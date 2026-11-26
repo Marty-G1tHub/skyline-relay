@@ -1,0 +1,81 @@
+# 上游 v2fly domain-list-community 的 google-deepmind 完整名单。
+# 行首 full: 表示精确匹配（sing-box domain），其余为后缀匹配（domain_suffix）。
+# 必须排在通用 Google 全家桶规则之前，以便 --gemini-exit 可独立于 --google-exit。
+# 同步自 https://github.com/v2fly/domain-list-community 的 data/google-deepmind（含 Gemma）。
+
+# Google DeepMind
+deepmind.com
+deepmind.google
+
+# Google Generative Language API
+geller-pa.googleapis.com
+generativelanguage.googleapis.com
+proactivebackend-pa.googleapis.com
+robinfrontend-pa.googleapis.com
+
+# Google AI Studio
+full:ai.google.dev
+full:alkalicore-pa.clients6.google.com
+full:alkalimakersuite-pa.clients6.google.com
+full:webchannel-alkalimakersuite-pa.clients6.google.com
+generativeai.google
+makersuite.google.com
+
+ai.studio
+aistudio.google.com
+bard.google.com
+gemini.google
+gemini.google.com
+gemini.gstatic.com
+full:geminiweb-pa.clients.google.com
+full:geminiweb-pa.clients6.google.com
+
+# Gemini in Google Workspace apps
+full:appsgenaiserver-pa.clients.google.com
+full:appsgenaiserver-pa.clients6.google.com
+full:appsgenaiserver-pa.googleapis.com
+
+# Gemini Code Assist
+full:cloudaicompanion.googleapis.com
+full:cloudcode-pa.googleapis.com
+full:daily-cloudcode-pa.googleapis.com
+
+# NotebookLM
+full:notebooklm-pa.googleapis.com
+full:notebooklm.googleapis.com
+labstailwind.pa.googleapis.com
+notebook.google
+notebook.google.com
+notebooklm.google
+notebooklm.google.com
+
+# Jules
+jules.google
+jules.google.com
+
+# Google AI Labs
+labs.google
+labs.google.com
+flow.google
+flow.google.com
+aisandbox-pa.googleapis.com
+
+# Android Studio Gemini Code Assist
+aicode.googleapis.com
+aida.googleapis.com
+
+# Opal
+opal.google
+opal.google.com
+
+# Antigravity
+full:antigravity-pa.googleapis.com
+full:antigravity.googleapis.com
+antigravity.google
+antigravity-unleash.goog
+
+# Stitch
+stitch.withgoogle.com
+
+# Gemma
+gemma.ai

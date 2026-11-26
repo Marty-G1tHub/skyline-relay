@@ -1,0 +1,4 @@
+# Grok / xAI 域名（后缀匹配，含子域）。
+# 服务端默认原生直出，不走 WARP。
+x.ai
+grok.com

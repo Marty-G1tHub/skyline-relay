@@ -1,0 +1,6 @@
+# Google 翻译独立组（后缀匹配）。默认 inherit：跟随 --google-exit（送中机方案 B）。
+# 若设为独立 direct 且启用无公网 IPv6 兜底，会在直出前先拒绝 IPv6。
+# 单台送中机的 Chrome 内置翻译可能仍 403/429，需 --translate-exit=landing 接干净落地。
+translate.google.com
+translate.googleapis.com
+translate-pa.googleapis.com

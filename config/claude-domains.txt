@@ -1,0 +1,6 @@
+# Claude / Anthropic 域名（后缀匹配，含子域）。
+# 服务端默认 TCP 走 WARP（fail-closed）；若同时指定 --static-socks，这些域名改走固定 SOCKS5。
+anthropic.com
+claude.ai
+claude.com
+claudeusercontent.com

@@ -12,17 +12,17 @@ mkdir -p "$SKYLINE_DIR" "$WS_DIR" "$T/bin"
 . lib/common.sh
 # shellcheck source=lib/ws.sh
 . lib/ws.sh
-SERVER_IP=203.0.113.10; HY2_PASSWORD=TESTPASSWORD; SSH_PORT=40022; GOOGLE_VIA_WARP=1
+SERVER_IP=203.0.113.10; HY2_PASSWORD=TESTPASSWORD; SSH_PORT=40022; GOOGLE_VIA_WARP=1; IPV4_ONLY_DIRECT=on
 resolve_params
 WS_MODE=quick; WS_HOST=example.trycloudflare.com; WS_UUID=$(cat /proc/sys/kernel/random/uuid); WS_PATH=/test-path; WS_PORT=18080
 ws_server > "$T/server.json"
-xray run -test -config "$T/server.json" > "$T/xray.log" 2>&1
-jq -e '.inbounds|length==1 and .[0].listen=="127.0.0.1" and .[0].protocol=="vless" and .[0].streamSettings.network=="ws" and .[0].streamSettings.security=="none" and (.[0].settings.clients[0]|has("flow")|not)' "$T/server.json" >/dev/null
-# 路由及出站一致性涵盖Google、WARP失败关闭、私网保护及固定SOCKS。
-render_xray_config | jq -S '{outbounds,routing:(.routing|.rules|=map(del(.inboundTag)))}' > "$T/main-route"
-jq -S '{outbounds,routing:(.routing|.rules|=map(del(.inboundTag)))}' "$T/server.json" > "$T/ws-route"
+sing-box check -c "$T/server.json" > "$T/sb-ws.log" 2>&1
+jq -e '.inbounds|length==1 and .[0].listen=="127.0.0.1" and .[0].type=="vless" and .[0].transport.type=="ws" and (.[0].users[0]|has("flow")|not)' "$T/server.json" >/dev/null
+# 路由及出站一致性涵盖 Google 分层出口、WARP fail-closed、私网保护及固定 SOCKS。
+render_singbox_config | jq -S '{outbounds,route}' > "$T/main-route"
+jq -S '{outbounds,route}' "$T/server.json" > "$T/ws-route"
 cmp "$T/main-route" "$T/ws-route"
-GOOGLE_VIA_WARP=0 STATIC_SOCKS_HOST=127.0.0.1 STATIC_SOCKS_PORT=1080 ws_server > "$T/static.json"
+GOOGLE_VIA_WARP=0 GEMINI_EXIT=direct GOOGLE_EXIT=direct TRANSLATE_EXIT=inherit STATIC_SOCKS_HOST=127.0.0.1 STATIC_SOCKS_PORT=1080 ws_server > "$T/static.json"
 jq -e '[.outbounds[]|select(.tag=="static-socks")]|length==1' "$T/static.json" >/dev/null
 WS_NAME=VLESS-WS-QUICK-TEMP ws_outbound | jq '{outbounds:[.]}' > "$T/client.json"
 sing-box check -c "$T/client.json" > "$T/singbox.log" 2>&1
@@ -60,15 +60,16 @@ rm "$WS_DIR/state.json"
 ! grep -qE 'Restart=(always|on-failure)|WantedBy=' "$T/render/skyline-quick.service"
 ! grep -qE 'Restart=(always|on-failure)|WantedBy=' "$T/render/skyline-ws.service"
 # 通过实际安装器只读渲染核对新默认和旧字段，不只检查文字。
-SKYLINE_DIR_DRY="$T/fresh" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/new" > "$T/fresh.log" 2>&1
-[ ! -e "$T/new/etc/sing-box-reality/config.json" ]
+env -i PATH="$PATH" HOME="${HOME:-/tmp}" LANG="${LANG:-C.UTF-8}"   SKYLINE_DIR_DRY="$T/fresh" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/new" > "$T/fresh.log" 2>&1
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$T/new/usr/local/etc/sing-box/config.json" >/dev/null
 grep -q "TLS/WS备用=quick; REALITY=0" "$T/fresh.log"
 mkdir -p "$T/existing"
 printf 'REALITY_ENABLE=1\nHOP_RANGE=\nFALLBACK_PORT=\n' > "$T/existing/state.env"
 cp "$T/existing/state.env" "$T/state-before"
 SKYLINE_DIR_DRY="$T/existing" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/upgrade" > "$T/upgrade.log" 2>&1
 grep -q "TLS/WS备用=off; REALITY=1" "$T/upgrade.log"
-[ -s "$T/upgrade/etc/sing-box-reality/config.json" ]; cmp "$T/state-before" "$T/existing/state.env"
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==1' "$T/upgrade/usr/local/etc/sing-box/config.json" >/dev/null
+cmp "$T/state-before" "$T/existing/state.env"
 ! grep -q redirect "$T/upgrade/etc/nftables.conf"
 # 缺少新WS字段的旧状态保持关闭，不自动收编或安装。
 ( unset WS_BACKUP_MODE REALITY_ENABLE; SKYLINE_DIR="$T/existing"; STATE_FILE="$SKYLINE_DIR/state.env"; load_state; resolve_params; [ "$WS_BACKUP_MODE" = off ]; [ "$REALITY_ENABLE" = 1 ]; )
@@ -76,7 +77,8 @@ mkdir -p "$T/existing-off"
 printf 'REALITY_ENABLE=0\nWS_BACKUP_MODE=off\n' > "$T/existing-off/state.env"
 cp "$T/existing-off/state.env" "$T/off-before"
 SKYLINE_DIR_DRY="$T/existing-off" ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/off" > "$T/off.log" 2>&1
-[ ! -e "$T/off/etc/sing-box-reality/config.json" ]; cmp "$T/off-before" "$T/existing-off/state.env"
+jq -e '[.inbounds[]|select(.tag=="reality-in")]|length==0' "$T/off/usr/local/etc/sing-box/config.json" >/dev/null
+cmp "$T/off-before" "$T/existing-off/state.env"
 if ./deploy-skyline.sh --dry-run --ws-backup reality --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/invalid" > "$T/invalid.log" 2>&1; then
   echo '失败：WS模式不能静默变为REALITY'; exit 1
 fi

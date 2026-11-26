@@ -21,8 +21,8 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT GOOGLE_VIA_WARP STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME"
-SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD"
+STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME WS_PORT WS_BACKEND GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT CLEAN_LANDING"
+SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD WS_UUID WS_PATH"
 
 load_state() {
   local v saved=""
@@ -68,7 +68,8 @@ install_target_guard() {
     return 0
   fi
   local root="${1:-}" f
-  for f in "$root/usr/local/etc/xray/config.json" "$root/etc/sing-box-reality/config.json" "$root/usr/local/etc/xray/reality.json"; do
+  for f in "$root/usr/local/etc/sing-box/config.json" "$root/etc/systemd/system/skyline-box.service" \
+           "$root/usr/local/etc/xray/config.json" "$root/etc/sing-box-reality/config.json" "$root/usr/local/etc/xray/reality.json"; do
     [ ! -e "$f" ] || die "检测到已有代理配置：拒绝在未迁移的主机执行全量新装"
   done
   # 这里只检查状态文件存在，不读取未知目录内的秘密，也不修改/删除它们。
@@ -128,43 +129,59 @@ render_tpl() { # template-file ; reads variables from environment
 domains_list() { # file -> one domain per line (comments/blank stripped)
   grep -vE '^\s*(#|$)' "$1" | sed 's/[[:space:]]*#.*$//; s/[[:space:]]//g'
 }
-domains_json_xray() { domains_list "$1" | jq -R '"domain:"+.' | jq -s .; }
+domains_json_plain() { domains_list "$1" | jq -R . | jq -s .; }   # 纯域名数组
 
-# 可选 Google 全家走 WARP（GOOGLE_VIA_WARP=1）：清单 config/google-domains.txt；关闭时输出空数组
-google_domains_json() { # $1 = xray|plain
-  if [ "${GOOGLE_VIA_WARP:-0}" = 1 ]; then
-    if [ "$1" = xray ]; then domains_json_xray "$KIT_DIR/config/google-domains.txt"; else domains_list "$KIT_DIR/config/google-domains.txt" | jq -R . | jq -s .; fi
-  else echo '[]'; fi
+# Google / AI 出口由 GEMINI_EXIT、GOOGLE_EXIT、TRANSLATE_EXIT 控制（见 render_singbox_config）。
+# 旧变量 GOOGLE_VIA_WARP=1 仅作兼容入口，resolve_params 会映射为 warp-v6 方案 B 并给出提示。
+google_domains_json() { # $1 保留参数以兼容旧调用；始终输出 google-domains.txt 的纯域名数组
+  domains_json_plain "$KIT_DIR/config/google-domains.txt"
 }
 
-# 三个互相独立、默认全部关闭的可选项（不用 Rithmic / 不在意长连接的部署什么都不用开，渲染与原来逐字节一致）：
-#   STREAM_TUNE=1（--stream-tune）通用长连接保活：Xray policy connIdle 300s→1800s、direct 出站 TCP keepalive 30s/15s；
-#                 sing-box 入站 TCP keepalive 60s/15s（跨境段，空闲 60s 才探测，降低周期性空包特征）、direct 出站 30s/15s。与任何具体服务/线路无关。需要重启 xray + sb-reality。
-#   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf：slow_start_after_idle=0、mtu_probing、keepalive、
-#                 notsent_lowat、16MB rmem/wmem 上限）。只需 sysctl -p；关闭时删文件并恢复启用前的值。
-#   RITHMIC_PIN=1（--rithmic-pin）Rithmic/ATAS 专用：两核把 config/direct-pin-domains.txt + direct-pin-cidrs.txt 钉死 direct，
-#                 排在 AI/Google→WARP 规则之前；gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml。需要重启 xray + sb-reality。
+# 三个互相独立、默认全部关闭的可选项：
+#   STREAM_TUNE=1（--stream-tune）通用长连接保活：sing-box 入站 TCP keepalive 60s/15s，direct 出站 30s/15s。需要重启 skyline-box。
+#   TCP_TUNE=1   （--tcp-tune）通用 TCP sysctl（/etc/sysctl.d/99-skyline-tcp.conf）。
+#   RITHMIC_PIN=1（--rithmic-pin）仅影响客户端：gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml。
+#                 服务端始终把 config/direct-pin-domains.txt + direct-pin-cidrs.txt 钉死 direct。
 #   已部署机器单独开关：tools/apply-stream-tune.sh（--check / --apply / --disable，见脚本头部）。
-direct_pin_domains_json() { # $1 = xray|plain ; RITHMIC_PIN!=1 -> []
-  if [ "${RITHMIC_PIN:-0}" = 1 ]; then
-    if [ "$1" = xray ]; then domains_json_xray "$KIT_DIR/config/direct-pin-domains.txt"; else domains_json_plain "$KIT_DIR/config/direct-pin-domains.txt"; fi
-  else echo '[]'; fi
+direct_pin_domains_json() { # $1 忽略；始终输出直出钉死域名（供客户端等复用）
+  domains_json_plain "$KIT_DIR/config/direct-pin-domains.txt"
 }
-direct_pin_cidrs_json() { if [ "${RITHMIC_PIN:-0}" = 1 ]; then domains_list "$KIT_DIR/config/direct-pin-cidrs.txt" | jq -R . | jq -s .; else echo '[]'; fi; }
+direct_pin_cidrs_json() { domains_list "$KIT_DIR/config/direct-pin-cidrs.txt" | jq -R . | jq -s .; }
 
-xray_tags() { if [ -n "${FALLBACK_PORT:-}" ]; then echo '["hy2-xr","hy2-xr-tmp"]'; else echo '["hy2-xr"]'; fi; }
+# 是否存在公网 IPv6（全局单播 2000::/3，且能取得默认路由源地址）
+has_public_ipv6() {
+  local src
+  src=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}') || return 1
+  [ -n "$src" ] || return 1
+  case "$src" in
+    fe80:*|::1|fd*|fc*) return 1;;
+  esac
+  # 2000::/3 以 2 或 3 开头
+  case "$src" in 2*|3*) return 0;; *) return 1;; esac
+}
 
-# ---------- Xray 配置渲染 ----------
-# Hysteria2 伪装：非 HY2 流量(主动探测/浏览器)看到的东西。proxy=反代到真实 HTTP/3 站点；string=固定 404 页；none=不设(Xray 默认空响应)
+resolve_ipv4_only_effective() {
+  case "${IPV4_ONLY_DIRECT:-auto}" in
+    on) IPV4_ONLY_EFFECTIVE=on;;
+    off) IPV4_ONLY_EFFECTIVE=off;;
+    auto)
+      if has_public_ipv6; then IPV4_ONLY_EFFECTIVE=off; else IPV4_ONLY_EFFECTIVE=on; fi
+      ;;
+    *) die "IPV4_ONLY_DIRECT 只能是 auto|on|off";;
+  esac
+  export IPV4_ONLY_EFFECTIVE
+}
+
+# ---------- sing-box 1.14.4 单进程配置渲染 ----------
+# 主配置：HY2 主力 + 可选备用端口/Salamander + 可选回环 VLESS+WS + 可选 REALITY，共用同一套路由底座。
 masq_json() {
   case "${MASQ_MODE:-proxy}" in
-    proxy)  jq -n --arg u "${MASQ_URL:-https://www.wikipedia.org}" '{type:"proxy",url:$u,rewriteHost:true}';;
-    string) jq -n '{type:"string",content:"<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body></html>",headers:{"Content-Type":"text/html"},statusCode:404}';;
+    proxy)  jq -n --arg u "${MASQ_URL:-https://www.wikipedia.org}" '{type:"proxy",url:$u,rewrite_host:true}';;
+    string) jq -n '{type:"string",content:"<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body></html>",headers:{"Content-Type":"text/html"},status_code:404}';;
     none)   echo null;;
     *) die "MASQ_MODE 非法: ${MASQ_MODE}（proxy|string|none）";;
   esac
 }
-# AI 目的 IP 兜底(可选，AI_IP_RULES=1 且 $SKYLINE_DIR/ai-ips.txt 非空；由 tools/gen-ai-ips.sh 生成，不入库)：域名规则被绕过(如直连 IP / DoH 解析出的 IP)时仍走 WARP / 阻断 UDP
 ai_ips_json() {
   local f="${AI_IPS_FILE:-$SKYLINE_DIR/ai-ips.txt}"
   if [ "${AI_IP_RULES:-0}" = 1 ]; then
@@ -173,122 +190,31 @@ ai_ips_json() {
   else echo '[]'; fi
 }
 
-render_xray_config() { # -> stdout ; 需要 HY2_PASSWORD HY2_PORT DOMAIN [FALLBACK_PORT] [STATIC_SOCKS_*]
-  need_cmd jq
-  local cert_dir="/etc/xray/certs/$DOMAIN" base
-  base=$(CERT_DIR="$cert_dir" RENDER_KEEP_PLACEHOLDERS=1 render_tpl "$TPL_DIR/xray-config.json.tpl")
-  printf '%s' "$base" | jq \
-    --argjson hy2 "$HY2_PORT" \
-    --argjson fb "${FALLBACK_PORT:-null}" \
-    --argjson warp "$WARP_SOCKS_PORT" \
-    --argjson ai "$(domains_json_xray "$KIT_DIR/config/ai-domains.txt")" \
-    --argjson masq "$(masq_json)" \
-    --argjson aiip "$(ai_ips_json)" \
-    --argjson goog "$(google_domains_json xray)" \
-    --argjson pind "$(direct_pin_domains_json xray)" \
-    --argjson pinc "$(direct_pin_cidrs_json)" \
-    --arg stune "${STREAM_TUNE:-0}" \
-    --arg accesslog "${ACCESS_LOG:-off}" '
-      .inbounds[0].port = $hy2
-      | (if $masq != null then .inbounds[0].streamSettings.hysteriaSettings.masquerade = $masq else . end)
-      | (if $accesslog == "off" then .log.access = "none" else . end)
-      | (if $fb != null then .inbounds += [(.inbounds[0] | .tag = "hy2-xr-tmp" | .port = $fb)] else . end)
-      | ([.inbounds[].tag]) as $tags
-      | .outbounds |= map(if .tag == "warp-official" then .settings.port = $warp else . end)
-      | .routing.rules |= map(
-          (if .inboundTag == ["@@INBOUND_TAGS@@"] then .inboundTag = $tags else . end)
-          | (if .domain == ["@@AI_DOMAINS@@"] then .domain = $ai else . end))
-      | (if $stune == "1" then
-          .policy = {levels:{"0":{handshake:4, connIdle:1800, uplinkOnly:2, downlinkOnly:5}}}
-          | .outbounds |= map(if .tag == "direct" then .streamSettings = {sockopt:{tcpKeepAliveIdle:30, tcpKeepAliveInterval:15}} else . end)
-        else . end)
-      | (if ($pind | length) > 0 or ($pinc | length) > 0 then
-          .routing.rules = ([.routing.rules[0]]
-              + (if ($pind | length) > 0 then [{type:"field",inboundTag:$tags,domain:$pind,outboundTag:"direct"}] else [] end)
-              + (if ($pinc | length) > 0 then [{type:"field",inboundTag:$tags,ip:$pinc,outboundTag:"direct"}] else [] end)
-              + .routing.rules[1:])
-        else . end)
-      | (if ($goog | length) > 0 then .routing.rules += [
-          {type:"field",inboundTag:$tags,domain:$goog,network:"udp",outboundTag:"block"},
-          {type:"field",inboundTag:$tags,domain:$goog,network:"tcp",outboundTag:"warp-official"}] else . end)
-      | (if ($aiip | length) > 0 then .routing.rules += [
-          {type:"field",inboundTag:$tags,ip:$aiip,network:"udp",outboundTag:"block"},
-          {type:"field",inboundTag:$tags,ip:$aiip,network:"tcp",outboundTag:"warp-official"}] else . end)' \
-  | xray_apply_static_socks
+render_singbox_config() { # -> stdout
+  need_cmd python3
+  : "${HY2_PASSWORD:?}" "${HY2_PORT:?}" "${DOMAIN:?}"
+  resolve_ipv4_only_effective
+  local cert_dir="${CERT_DIR:-/etc/xray/certs/$DOMAIN}"
+  # 在子 shell 导出，避免污染调用方环境（否则 load_state 会把已导出的值压过 state.env）
+  (
+    export KIT_DIR SKYLINE_DIR CERT_DIR="$cert_dir" \
+      HY2_PASSWORD HY2_PORT DOMAIN FALLBACK_PORT SALAMANDER_PORT SALAMANDER_PASSWORD \
+      MASQ_MODE MASQ_URL ACCESS_LOG STREAM_TUNE UP_MBPS DOWN_MBPS \
+      WARP_SOCKS_PORT \
+      REALITY_ENABLE REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID REALITY_DEST REALITY_PORT \
+      WS_BACKUP_MODE WS_UUID WS_PATH WS_PORT \
+      GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT IPV4_ONLY_EFFECTIVE CLEAN_LANDING \
+      STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER STATIC_SOCKS_PASS \
+      AI_IP_RULES AI_IPS_FILE SINGBOX_INBOUNDS
+    python3 "$KIT_DIR/lib/render_singbox.py"
+  )
 }
 
-# HY2 + Salamander 冷备（SALAMANDER_PORT）：独立的单入站 Xray 配置（跑在独立服务 xray-salamander 上），
-# 路由/出站与主配置完全相同；入站 tag 改为 hy2-salamander、端口改为 SALAMANDER_PORT、加 finalmask.udp salamander；
-# 只保留主入站（不复制 FALLBACK 入站）；日志写独立文件。需要 SALAMANDER_PASSWORD。
-render_salamander_config() { # -> stdout
-  [ -n "${SALAMANDER_PORT:-}" ] && [ -n "${SALAMANDER_PASSWORD:-}" ] || die "render_salamander_config 需要 SALAMANDER_PORT 与 SALAMANDER_PASSWORD"
-  FALLBACK_PORT="" render_xray_config | jq --argjson p "$SALAMANDER_PORT" --arg pw "$SALAMANDER_PASSWORD" '
-      .inbounds = [.inbounds[0] | .tag = "hy2-salamander" | .port = $p
-                   | .streamSettings.finalmask = {udp: [{type: "salamander", settings: {password: $pw}}]}]
-      | .routing.rules |= map(if has("inboundTag") then .inboundTag = ["hy2-salamander"] else . end)
-      | .log.error = "/var/log/xray/salamander-error.log"
-      | (if .log.access != "none" then .log.access = "/var/log/xray/salamander-access.log" else . end)'
+# 独立 WS 备用（不改主进程时）只渲染回环 VLESS+WS 入站，路由/出站与主配置一致。
+render_ws_singbox_config() {
+  SINGBOX_INBOUNDS=ws render_singbox_config
 }
 
-# 把 static-socks 出站 + 规则插入（stdin -> stdout）。无 STATIC_SOCKS_HOST 则原样输出。
-xray_apply_static_socks() {
-  if [ -z "${STATIC_SOCKS_HOST:-}" ]; then cat; return 0; fi
-  jq --arg h "$STATIC_SOCKS_HOST" --argjson p "${STATIC_SOCKS_PORT:?}" \
-     --arg u "${STATIC_SOCKS_USER:-}" --arg w "${STATIC_SOCKS_PASS:-}" \
-     --argjson d "$(domains_json_xray "$KIT_DIR/config/static-socks-domains.txt")" '
-    (.routing.rules[0].inboundTag) as $tags
-    | .outbounds += [{tag:"static-socks",protocol:"socks",settings:({address:$h,port:$p} + (if $u != "" then {user:$u,pass:$w} else {} end))}]
-    | .routing.rules = ([.routing.rules[0]]
-        + [{type:"field",inboundTag:$tags,domain:$d,network:"tcp,udp",outboundTag:"static-socks"}]
-        + .routing.rules[1:])'
-}
-
-# VLESS+REALITY(TCP $REALITY_PORT，默认 443)：由 **sing-box**（钉死 $SINGBOX_VERSION）提供，unit = sb-reality.service，配置 /etc/sing-box-reality/config.json。
-# 为什么不是 Xray：Xray 26.10.21 的 REALITY 服务端会拒绝 sing-box 1.14.4 客户端（手机 NetProxy），参数相同的 Xray 客户端却能过。见 AGENTS.md。
-# 路由与 HY2 一致（私网 reject；AI 域名 UDP reject、TCP → WARP；可选 Google 全家同样处理；可选 static-socks；final=direct）。AI 域名清单取自 config/ai-domains.txt。
-domains_json_plain() { domains_list "$1" | jq -R . | jq -s .; }   # 纯域名数组(sing-box domain_suffix)
-render_reality_config() { # -> stdout ; 需要 REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID REALITY_DEST
-  need_cmd jq
-  : "${REALITY_UUID:?}" "${REALITY_PRIVATE_KEY:?}" "${REALITY_SHORT_ID:?}" "${REALITY_DEST:?}"
-  jq -n \
-    --arg uuid "$REALITY_UUID" --arg pk "$REALITY_PRIVATE_KEY" --arg sid "$REALITY_SHORT_ID" --arg dest "$REALITY_DEST" \
-    --argjson warp "$WARP_SOCKS_PORT" --argjson rport "${REALITY_PORT:-443}" \
-    --argjson ai "$(domains_json_plain "$KIT_DIR/config/ai-domains.txt")" \
-    --argjson goog "$(google_domains_json plain)" \
-    --argjson pind "$(direct_pin_domains_json plain)" \
-    --argjson pinc "$(direct_pin_cidrs_json)" \
-    --arg stune "${STREAM_TUNE:-0}" \
-    --argjson sd "$(if [ -n "${STATIC_SOCKS_HOST:-}" ]; then domains_json_plain "$KIT_DIR/config/static-socks-domains.txt"; else echo '[]'; fi)" \
-    --arg sh "${STATIC_SOCKS_HOST:-}" --argjson sp "${STATIC_SOCKS_PORT:-0}" --arg su "${STATIC_SOCKS_USER:-}" --arg sw "${STATIC_SOCKS_PASS:-}" '
-    {
-      log: {level:"warn", timestamp:true},
-      inbounds: [{
-        type:"vless", tag:"reality-in", listen:"::", listen_port:$rport,
-        users:[{uuid:$uuid, flow:"xtls-rprx-vision"}],
-        tls:{enabled:true, server_name:$dest,
-             reality:{enabled:true, handshake:{server:$dest, server_port:443}, private_key:$pk, short_id:[$sid]}}}
-        + (if $stune == "1" then {tcp_keep_alive:"60s", tcp_keep_alive_interval:"15s"} else {} end)],
-      outbounds: ([
-        ({type:"direct", tag:"direct"} + (if $stune == "1" then {tcp_keep_alive:"30s", tcp_keep_alive_interval:"15s"} else {} end)),
-        {type:"socks", tag:"warp-official", server:"127.0.0.1", server_port:$warp, version:"5"}]
-        + (if $sh != "" then [{type:"socks", tag:"static-socks", server:$sh, server_port:$sp, version:"5"}
-              + (if $su != "" then {username:$su, password:$sw} else {} end)] else [] end)),
-      route: {
-        rules: ([
-          {action:"sniff"},
-          {ip_is_private:true, action:"reject"}]
-          + (if ($pind | length) > 0 then [{domain_suffix:$pind, outbound:"direct"}] else [] end)
-          + (if ($pinc | length) > 0 then [{ip_cidr:$pinc, outbound:"direct"}] else [] end)
-          + (if $sh != "" then [{domain_suffix:$sd, outbound:"static-socks"}] else [] end)
-          + [
-          {domain_suffix:$ai, network:"udp", action:"reject"},
-          {domain_suffix:$ai, outbound:"warp-official"}]
-          + (if ($goog | length) > 0 then [
-          {domain_suffix:$goog, network:"udp", action:"reject"},
-          {domain_suffix:$goog, outbound:"warp-official"}] else [] end)),
-        final: "direct"}
-    }'
-}
 reality_keygen() { # 生成 REALITY_UUID / REALITY_PRIVATE_KEY / REALITY_PUBLIC_KEY / REALITY_SHORT_ID（仅当缺失；用 openssl，不依赖已安装 xray）
   local tmp
   [ -n "${REALITY_UUID:-}" ] || REALITY_UUID=$(cat /proc/sys/kernel/random/uuid)
@@ -357,13 +283,13 @@ keyonly_guard() {
 # 输出树根: $1。需要变量: DOMAIN SSH_PORT HY2_PORT HY2_PASSWORD [FALLBACK_PORT] [SSH_TRANSITION] [WITH_SUB] ...
 render_all() {
   local out="$1"
-  rm -rf "$out"; mkdir -p "$out"/{usr/local/etc/xray,etc/fail2ban/jail.d,etc/ssh/sshd_config.d,etc/systemd/system,etc/logrotate.d,etc/sysctl.d,usr/local/sbin,root/skyline}
-  render_xray_config                           > "$out/usr/local/etc/xray/config.json"
+  rm -rf "$out"; mkdir -p "$out"/{usr/local/etc/sing-box,etc/fail2ban/jail.d,etc/ssh/sshd_config.d,etc/systemd/system,etc/logrotate.d,etc/sysctl.d,usr/local/sbin,root/skyline,var/log/skyline}
+  render_singbox_config                        > "$out/usr/local/etc/sing-box/config.json"
   render_nftables                              > "$out/etc/nftables.conf"
   render_fail2ban                              > "$out/etc/fail2ban/jail.d/skyline.local"
   render_sshd_dropin                           > "$out/etc/ssh/sshd_config.d/10-skyline-port.conf"
-  render_tpl "$TPL_DIR/xray.service.tpl"       > "$out/etc/systemd/system/xray.service"
-  render_tpl "$TPL_DIR/logrotate-xray-skyline.tpl" > "$out/etc/logrotate.d/xray-skyline"
+  render_tpl "$TPL_DIR/skyline-box.service.tpl" > "$out/etc/systemd/system/skyline-box.service"
+  render_tpl "$TPL_DIR/logrotate-skyline-box.tpl" > "$out/etc/logrotate.d/skyline-box"
   render_tpl "$TPL_DIR/sysctl-99-bbr.conf.tpl" > "$out/etc/sysctl.d/99-bbr.conf"
   render_tpl "$TPL_DIR/sysctl-99-skyline-net.conf.tpl" > "$out/etc/sysctl.d/99-skyline-net.conf"
   if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-skyline-tcp.conf.tpl" > "$out/etc/sysctl.d/99-skyline-tcp.conf"; fi
@@ -372,10 +298,7 @@ render_all() {
     render_tpl "$TPL_DIR/skyline-fq-tune.service.tpl" > "$out/etc/systemd/system/skyline-fq-tune.service"
     chmod 700 "$out/usr/local/sbin/skyline-fq-tune.sh"
   fi
-  if [ -n "${SALAMANDER_PORT:-}" ]; then   # 配置与服务单元总是装上；SALAMANDER_ENABLE 只决定服务是否启用 + nft 是否放行
-    render_salamander_config                          > "$out/usr/local/etc/xray/salamander.json"
-    render_tpl "$TPL_DIR/xray-salamander.service.tpl" > "$out/etc/systemd/system/xray-salamander.service"
-  fi
+  # Salamander 冷备作为主进程的额外 HY2 入站写入同一份 config.json；nft 是否放行仍由 SALAMANDER_ENABLE 决定。
   if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
     render_route_monitor "$out/usr/local/sbin/skyline-route-monitor.sh" "$out/etc/systemd/system"
     chmod 700 "$out/usr/local/sbin/skyline-route-monitor.sh"
@@ -393,11 +316,7 @@ render_all() {
     render_tpl "$TPL_DIR/apt-20auto-upgrades.tpl"    > "$out/etc/apt/apt.conf.d/20auto-upgrades"
     render_tpl "$TPL_DIR/apt-52skyline-unattended.tpl"  > "$out/etc/apt/apt.conf.d/52skyline-unattended"
   fi
-  if [ "${REALITY_ENABLE:-0}" = 1 ]; then
-    mkdir -p "$out/etc/sing-box-reality"
-    printf %s "$(render_reality_config)" > "$out/etc/sing-box-reality/config.json"   # 无结尾换行：与线上现有文件逐字节一致
-    render_tpl "$TPL_DIR/sb-reality.service.tpl" > "$out/etc/systemd/system/sb-reality.service"
-  fi
+  # REALITY 作为主进程入站写入同一份 /usr/local/etc/sing-box/config.json，不再单独生成 sb-reality。
   render_tpl "$TPL_DIR/warp-watchdog.sh.tpl"   > "$out/usr/local/sbin/warp-watchdog.sh"
   render_tpl "$TPL_DIR/warp-watchdog.service.tpl" > "$out/etc/systemd/system/warp-watchdog.service"
   render_tpl "$TPL_DIR/warp-watchdog.timer.tpl"   > "$out/etc/systemd/system/warp-watchdog.timer"
@@ -438,11 +357,19 @@ resolve_params() { # 在 load_state 之后调用
   : "${SSH_CLOSED:=0}"
   : "${MASQ_MODE:=proxy}"
   : "${MASQ_URL:=https://www.wikipedia.org}"
-  : "${ACCESS_LOG:=off}"            # off=不记访问日志(隐私)；on=记 /var/log/xray/access.log
+  : "${ACCESS_LOG:=off}"            # off=warn（journald）；on=info 并写入 /var/log/skyline/box.log
   : "${HOP_RANGE:=}"                # 例 25000-29999；空=不启用端口跳跃
   : "${REALITY_ENABLE:=0}"
   : "${WS_BACKUP_MODE:=off}"
   : "${WS_HOSTNAME:=}"
+  : "${WS_PORT:=18080}"
+  : "${WS_BACKEND:=auto}"            # auto|main|sidecar；新装默认把 WS 放进主进程
+  : "${GEMINI_EXIT:=direct}"
+  : "${GOOGLE_EXIT:=direct}"
+  : "${TRANSLATE_EXIT:=inherit}"
+  : "${QUIC_REJECT:=global}"
+  : "${IPV4_ONLY_DIRECT:=auto}"
+  : "${CLEAN_LANDING:=}"
   case "$WS_BACKUP_MODE" in off|quick|domain) ;; *) die "WS_BACKUP_MODE: off|quick|domain";; esac
   if [ "$WS_BACKUP_MODE" = domain ]; then
     [[ "$WS_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$WS_HOSTNAME" == *.* ]] || die "domain 模式需要合法 WS_HOSTNAME"
@@ -450,10 +377,9 @@ resolve_params() { # 在 load_state 之后调用
   : "${REALITY_DEST:=addons.mozilla.org}"
   : "${REALITY_PORT:=443}"          # REALITY 入站 TCP 端口（可选 --reality-port；默认 443）
   : "${AI_IP_RULES:=0}"
-  : "${STREAM_TUNE:=0}"             # 1 = 通用长连接保活（connIdle/keepalive）；需重启 xray+sb-reality
+  : "${STREAM_TUNE:=0}"             # 1 = 通用长连接保活（TCP keepalive）；需重启 skyline-box
   : "${TCP_TUNE:=0}"                # 1 = 通用 TCP sysctl（99-skyline-tcp.conf）
-  : "${RITHMIC_PIN:=0}"             # 1 = Rithmic/ATAS 钉死 direct + 电脑优化版订阅；需重启 xray+sb-reality
-  : "${GOOGLE_VIA_WARP:=0}"         # 1 = Google 全家域名(config/google-domains.txt)也走 WARP（TCP，fail-closed）+ UDP 丢弃
+  : "${RITHMIC_PIN:=0}"             # 1 = 客户端另出电脑优化版订阅；服务端始终钉死 Rithmic/ATAS 为 direct
   : "${AUTO_UPDATES:=1}"
   : "${CERT_ALERT_DAYS:=14}"
   : "${FQ_FLOW_LIMIT:=0}"           # >0 = 开机后把网卡 fq qdisc 的 flow_limit 调到该值（推荐 1000）；0 = 不动（内核默认 100）
@@ -537,7 +463,43 @@ resolve_params() { # 在 load_state 之后调用
     done
   fi
   case "$REALITY_ENABLE" in 0|1) ;; *) die "REALITY_ENABLE 0|1";; esac
-  case "$GOOGLE_VIA_WARP" in 0|1) ;; *) die "GOOGLE_VIA_WARP 只能 0|1";; esac
+  # 兼容旧 --google-via-warp：仅当新出口参数仍是默认值时，映射为送中机方案 B。
+  case "${GOOGLE_VIA_WARP:-0}" in
+    0) ;;
+    1)
+      if [ "${GEMINI_EXIT_SET:-0}" = 1 ] || [ "${GOOGLE_EXIT_SET:-0}" = 1 ] || [ "${TRANSLATE_EXIT_SET:-0}" = 1 ]; then
+        if [ "$GEMINI_EXIT" = warp-v6 ] && [ "$GOOGLE_EXIT" = warp-v6 ] && [ "$TRANSLATE_EXIT" = inherit ]; then
+          warn "已弃用 --google-via-warp：与当前 --gemini-exit/--google-exit/--translate-exit 一致，按新参数生效"
+        else
+          die "同时指定了旧 --google-via-warp 与不同的 --gemini-exit/--google-exit/--translate-exit；请只使用新参数"
+        fi
+      else
+        GEMINI_EXIT=warp-v6
+        GOOGLE_EXIT=warp-v6
+        TRANSLATE_EXIT=inherit
+        warn "已弃用 --google-via-warp / GOOGLE_VIA_WARP=1：已映射为 --gemini-exit=warp-v6 --google-exit=warp-v6 --translate-exit=inherit"
+      fi
+      ;;
+    *) die "GOOGLE_VIA_WARP 只能 0|1（已弃用，请改用 --google-exit 等）";;
+  esac
+  case "$GEMINI_EXIT" in direct|warp-v6|warp|landing) ;; *) die "GEMINI_EXIT 只能是 direct|warp-v6|warp|landing";; esac
+  case "$GOOGLE_EXIT" in direct|warp-v6|warp|landing) ;; *) die "GOOGLE_EXIT 只能是 direct|warp-v6|warp|landing";; esac
+  case "$TRANSLATE_EXIT" in inherit|direct|warp-v6|warp|landing) ;; *) die "TRANSLATE_EXIT 只能是 inherit|direct|warp-v6|warp|landing";; esac
+  case "$QUIC_REJECT" in global|google|off) ;; *) die "QUIC_REJECT 只能是 global|google|off";; esac
+  case "$IPV4_ONLY_DIRECT" in auto|on|off) ;; *) die "IPV4_ONLY_DIRECT 只能是 auto|on|off";; esac
+  case "$WS_BACKEND" in auto|main|sidecar) ;; *) die "WS_BACKEND 只能是 auto|main|sidecar";; esac
+  local _exits="$GEMINI_EXIT $GOOGLE_EXIT $TRANSLATE_EXIT"
+  if [[ " $_exits " == *" landing "* ]] && [ -z "${CLEAN_LANDING:-}" ]; then
+    die "已选择 *-exit=landing，必须同时提供 --clean-landing（socks5://host:port 或 host:port），不会静默回落"
+  fi
+  if [ "${WS_BACKUP_MODE:-off}" != off ]; then
+    is_valid_port "${WS_PORT:-x}" || die "WS_PORT 非法"
+    if [ -z "${WS_UUID:-}" ]; then WS_UUID=$(cat /proc/sys/kernel/random/uuid); fi
+    if [ -z "${WS_PATH:-}" ]; then WS_PATH="/$(rand_hex 12)"; fi
+    [[ "$WS_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "WS_UUID 格式无效"
+    [[ "$WS_PATH" =~ ^/[a-zA-Z0-9_-]+$ ]] || die "WS_PATH 无效"
+  fi
+  resolve_ipv4_only_effective
   case "$STREAM_TUNE" in 0|1) ;; *) die "STREAM_TUNE 只能 0|1";; esac
   case "$TCP_TUNE" in 0|1) ;; *) die "TCP_TUNE 只能 0|1";; esac
   case "$RITHMIC_PIN" in 0|1) ;; *) die "RITHMIC_PIN 只能 0|1";; esac
@@ -711,9 +673,9 @@ lean_apply() { # LEAN_SERVICES=1：停用 VPS 用不到的服务（有多路径�
     rm -f "$mark"
   fi
 }
-oom_live_apply() { # 已在运行的 xray / sb-reality 进程立即套用 unit 里的 OOMScoreAdjust（unit 改动本身要下次启动才生效；这里不重启）
+oom_live_apply() { # 已在运行的 skyline-box / skyline-ws 进程立即套用 unit 里的 OOMScoreAdjust（unit 改动本身要下次启动才生效；这里不重启）
   local s pid want
-  for s in xray sb-reality xray-salamander; do
+  for s in skyline-box skyline-ws; do
     pid=$(systemctl show "$s" -p MainPID --value 2>/dev/null); [ -n "$pid" ] && [ "$pid" != 0 ] || continue
     want=$(systemctl show "$s" -p OOMScoreAdjust --value 2>/dev/null); [ -n "$want" ] || continue
     echo "$want" > "/proc/$pid/oom_score_adj" 2>/dev/null || warn "  无法设置 $s oom_score_adj"

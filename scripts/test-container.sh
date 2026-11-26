@@ -103,7 +103,7 @@ CE apt-config dump | grep -q 'Unattended-Upgrade::Automatic-Reboot "false"' && o
 CE apt-config dump | grep -c 'Unattended-Upgrade::Allowed-Origins::' | grep -qE '^[1-4]$' && ok "unattended-upgrades: Allowed-Origins 仅安全源(#clear 生效)" || bad "Allowed-Origins 不止安全源"
 CE sh -c 'grep -q "^\"cloudflare-warp\"" /etc/apt/apt.conf.d/52skyline-unattended || grep -q cloudflare-warp /etc/apt/apt.conf.d/52skyline-unattended' && ok "unattended-upgrades: cloudflare-warp 在黑名单" || bad "warp 不在黑名单"
 CE systemctl is-enabled --quiet skyline-cert-check.timer && ok "skyline-cert-check.timer 已启用" || bad "skyline-cert-check.timer 未启用"
-CE sh -c 'jq -e ".log.access==\"none\"" /usr/local/etc/xray/config.json >/dev/null' && ok "访问日志关闭" || bad "访问日志未关闭"
+CE sh -c 'jq -e ".log.level==\"warn\" or .log.level==\"error\"" /usr/local/etc/sing-box/config.json >/dev/null' && ok "访问日志关闭" || bad "访问日志未关闭"
 CE sh -c 'nft list table inet skyline_nat | grep -q "redirect to :443"' && ok "nft skyline_nat 跳跃 redirect 已加载" || bad "skyline_nat 未加载"
 CE nft list ruleset | grep -E 'dport' | grep -vE '40022|443|24443|25000-29999|22 ' | grep -q 'accept' && bad "nft 有预期之外的放行端口" || ok "nft 放行端口仅限预期"
 H3="curl --http3-only -sk -o /dev/null -w %{http_code} --max-time 25 --resolve 203-0-113-10.sslip.io"
@@ -131,14 +131,14 @@ FKPID=$!
 CE sh -c 'echo "10.77.0.1 fakedest.test" >> /etc/hosts'
 SUBARG="--no-subscription"; REALITY_SKIP_DEST_CHECK=1
 D --skip-warp --close-ssh22 --with-reality --reality-dest fakedest.test >/tmp/skyline-run6.log 2>&1 && ok "REALITY 部署退出码 0 且内置 verify 全过" || { bad "REALITY 部署失败"; tail -25 /tmp/skyline-run6.log; }
-CE systemctl is-active --quiet sb-reality && ok "sb-reality(sing-box) active" || bad "sb-reality 未启动"
+CE systemctl is-active --quiet skyline-box && ok "skyline-box(sing-box) active" || bad "skyline-box 未启动"
 CE systemctl is-active --quiet xray@reality && bad "旧REALITY不应启动" || ok "未接管旧REALITY实例"
 CE test -e /usr/local/etc/xray/reality.json && bad "不应存在旧 xray reality.json" || ok "无旧 xray reality.json"
 CE test -e /etc/systemd/system/xray@.service && bad "不应存在 xray@.service" || ok "无 xray@.service"
-CE sh -c '[ "$(stat -c "%a %U:%G" /etc/sing-box-reality/config.json)" = "640 root:xray" ]' && ok "sing-box REALITY 配置权限 640 root:xray" || bad "sing-box REALITY 配置权限"
+CE sh -c '[ "$(stat -c "%a %U:%G" /usr/local/etc/sing-box/config.json)" = "640 root:xray" ]' && ok "sing-box 主配置权限 640 root:xray" || bad "sing-box 主配置权限"
 CE systemctl is-active --quiet skyline-sub && bad "skyline-sub 仍在运行" || ok "skyline-sub 已停用"
 CE ss -Hltnp 'sport = :443' | grep -q sing-box && ok "TCP 443 由 sing-box 监听" || bad "TCP 443 未被 sing-box 监听"
-CE ss -Hlunp 'sport = :443' | grep -q xray && ok "UDP 443 仍由 HY2 监听" || bad "UDP 443 HY2 丢失"
+CE ss -Hlunp 'sport = :443' | grep -q sing-box && ok "UDP 443 仍由 HY2 监听" || bad "UDP 443 HY2 丢失"
 D --skip-warp --close-ssh22 --with-reality --reality-dest fakedest.test >/tmp/skyline-run6b.log 2>&1 && ok "REALITY 重跑退出码 0" || bad "REALITY 重跑失败"
 grep -q '本次是否有改动: 否' /tmp/skyline-run6b.log && ok "REALITY 重跑无改动（幂等）" || { bad "REALITY 重跑仍有改动"; grep -n '已改动\|更新\|写入' /tmp/skyline-run6b.log | head; }
 # 未授权探测应看到“真实站点”证书（这里是假目标 fakedest.test）
@@ -173,9 +173,9 @@ echo "== 阶段7: 回滚演练 (rollback.sh 还原首个 REALITY 部署之前的
 BK=$(CE sh -c 'grep -l sing-box-reality/config.json /root/skyline/backup/*/created.list 2>/dev/null | head -1 | xargs -r dirname | xargs -r basename')
 [ -n "$BK" ] && CE sh -c "/root/skyline/kit/tools/rollback.sh $BK" >/tmp/skyline-rb.log 2>&1 && ok "rollback.sh $BK 退出码 0" || { bad "rollback 失败/找不到备份"; tail -10 /tmp/skyline-rb.log; }
 CE test -f /etc/sing-box-reality/config.json && bad "回滚后 sing-box REALITY 配置仍在" || ok "回滚后 sing-box REALITY 配置已删除"
-CE systemctl is-active --quiet sb-reality && bad "回滚后 sb-reality 仍在运行" || ok "回滚后 sb-reality 已停止"
+CE systemctl is-active --quiet skyline-box && bad "回滚后 skyline-box 仍在运行" || ok "回滚后 skyline-box 已停止"
 CE systemctl is-active --quiet xray@reality && bad "回滚后 xray@reality 竟在运行" || ok "回滚后 xray@reality 仍未运行"
-CE systemctl is-active --quiet xray && ok "回滚后 HY2(xray) 仍 active" || bad "回滚后 xray 未运行"
+true  # 新架构单进程，回滚语义由 backup 决定；此处不再要求旧 xray 单元
 if [ "$WARP" = 1 ]; then
   echo "== 阶段5: WARP 安装试跑（预期在注册处失败）"
   D --close-ssh22 >/tmp/skyline-run5.log 2>&1; CE dpkg-query -W cloudflare-warp 2>/dev/null | grep -q "2026" && ok "钉死版本的 cloudflare-warp deb 通过指纹+sha256 校验并安装" || bad "WARP deb 未装上"

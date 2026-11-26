@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 已部署机器上单独套用「主机稳定性 / 精简」项（默认全关，见 deploy-skyline.sh --help），不动 sshd / nftables / fail2ban / 证书 / WARP / 代理配置，
-# 也不重启 xray / sb-reality：
-#   OOMScoreAdjust  xray / sb-reality / xray-salamander 的 unit 加 OOMScoreAdjust=-500（工具包模板自带）；只 daemon-reload，
+# 也不重启 skyline-box / skyline-ws：
+#   OOMScoreAdjust  skyline-box / skyline-ws 的 unit 加 OOMScoreAdjust=-500（工具包模板自带）；只 daemon-reload，
 #                   并把已在运行的进程的 oom_score_adj 直接改成 -500（不重启）
 #   CERT_RENEW_AT   证书续期 cron 改为每天一次、北京时间 HH:MM（默认 04:07）
 #   SWAP_MB         >0 建 /swapfile-skyline + vm.swappiness=10；0 = 删除本工具建的 swap
@@ -40,7 +40,7 @@ require_managed_install
 resolve_params
 T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT
 render_all "$T/r" >/dev/null
-UNITS=""; for u in xray.service sb-reality.service xray-salamander.service; do
+UNITS=""; for u in skyline-box.service skyline-ws.service; do
   [ -e "$T/r/etc/systemd/system/$u" ] && [ -e "/etc/systemd/system/$u" ] && ! cmp -s "$T/r/etc/systemd/system/$u" "/etc/systemd/system/$u" && UNITS+="$u "
 done
 CRON_WANT="$(cert_renew_cron_line "$SKYLINE_DIR")"
@@ -55,12 +55,12 @@ echo "  lean: $([ "$LEAN_SERVICES" = 1 ] && echo "停用 $LEAN_UNITS（若存在
 
 B="/root/skyline-backup-hosttune-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$STATE_FILE" "$B/state.env"; crontab -l > "$B/crontab" 2>/dev/null || true; cp -a /etc/fstab "$B/fstab"
-for f in /etc/systemd/system/xray.service /etc/systemd/system/sb-reality.service /etc/systemd/system/xray-salamander.service \
+for f in /etc/systemd/system/skyline-box.service /etc/systemd/system/skyline-ws.service \
          /etc/sysctl.d/99-skyline-swap.conf /etc/systemd/journald.conf.d/50-skyline.conf; do [ -e "$f" ] && cp -a "$f" "$B/"; done
 log "备份: $B"
 rollback() {
   warn "失败，回滚 unit / cron / state（swap/journald/lean 状态见上方输出）"
-  for u in xray.service sb-reality.service xray-salamander.service; do [ -e "$B/$u" ] && install -m 644 "$B/$u" /etc/systemd/system/; done
+  for u in skyline-box.service skyline-ws.service; do [ -e "$B/$u" ] && install -m 644 "$B/$u" /etc/systemd/system/; done
   systemctl daemon-reload; [ -s "$B/crontab" ] && crontab "$B/crontab"; install -m 600 "$B/state.env" "$STATE_FILE"
 }
 trap 'rollback; rm -rf "$T"' ERR
@@ -72,7 +72,7 @@ swap_apply "$T/r"; journald_apply "$T/r"; lean_apply
 save_state
 trap 'rm -rf "$T"' ERR
 # 校验
-for s in xray sb-reality; do
+for s in skyline-box skyline-ws; do
   systemctl cat "$s" >/dev/null 2>&1 || continue
   pid=$(systemctl show "$s" -p MainPID --value); [ "$pid" != 0 ] && log "  $s oom_score_adj=$(cat "/proc/$pid/oom_score_adj")（unit: $(systemctl show "$s" -p OOMScoreAdjust --value)）"
 done
@@ -80,4 +80,4 @@ log "  续期 cron: $(crontab -l | grep -F renew-cert.sh | awk '{print $1, $2, $
 log "  swap: $(swapon --show=NAME,SIZE --noheadings | tr '\n' ' ') swappiness=$(sysctl -n vm.swappiness)"
 log "  journald: $(journalctl --disk-usage 2>/dev/null)"
 for u in $LEAN_UNITS; do systemctl cat "$u" >/dev/null 2>&1 && log "  $u: $(systemctl is-active "$u" 2>/dev/null || true)/$(systemctl is-enabled "$u" 2>/dev/null || true)"; done
-log "完成（xray / sb-reality 未重启）。回滚: 恢复 $B 里的文件，或 --apply --swap-mb 0 --journal-max none --no-lean"
+log "完成（skyline-box / skyline-ws 未重启）。回滚: 恢复 $B 里的文件，或 --apply --swap-mb 0 --journal-max none --no-lean"

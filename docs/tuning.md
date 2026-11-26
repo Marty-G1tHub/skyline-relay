@@ -1,5 +1,8 @@
 # 调优与冷备选项（fq / BBR / 跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测 / 测速端口 / 客户端自动切换）
 
+
+> **2026-11-26**：Salamander 冷备已改为 `skyline-box` 主进程中的 `hy2-salamander` 入站，不再使用独立 `xray-salamander` 服务。启用/关闭会短暂重启主进程。STREAM_TUNE 只影响 sing-box 的 `tcp_keep_alive`；不再有 Xray `connIdle`。详见 README 服务端出口参数。
+
 所有选项都是独立开关，默认值不改变线上行为（`UP_MBPS/DOWN_MBPS` 默认值改为 0/0 除外，它只影响新生成的客户端文件）。
 不开时服务器渲染与基线提交逐字节一致，由 `scripts/test-local.sh` 断言。每个已部署机器上的开关工具都会先备份到
 `/root/skyline-backup-<项>-<时间>`，再改动、校验，失败时自动回滚；工具不改 sshd，也不动 nft 的 SSH 规则。

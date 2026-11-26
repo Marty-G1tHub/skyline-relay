@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 新增独立回环VLESS/WS后端，不重启HY2、REALITY、SSH或防火墙。
+# 新增回环 VLESS/WS 备用：默认把入站放进主进程（--backend main）；也可独立 sidecar（不重启主进程）。
 # --mode quick|domain [--hostname proxy.example.com] [--port 18080]
 # --render-dir DIR只渲染，不下载或启动服务；--verify重新核验就绪状态。
 # domain模式要求事先配置获授权的HTTPS/CDN入口，转发至回环后端。
@@ -9,15 +9,16 @@ cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
 . lib/common.sh
 # shellcheck source=lib/ws.sh
 . lib/ws.sh
-WS_MODE=quick; WS_HOST=""; WS_PORT=18080; RENDER=""; VERIFY=0
+WS_MODE=quick; WS_HOST=""; WS_PORT=18080; RENDER=""; VERIFY=0; WS_BACKEND_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode) WS_MODE="$2"; shift 2;;
     --hostname) WS_HOST="$2"; shift 2;;
     --port) WS_PORT="$2"; shift 2;;
     --render-dir) RENDER="$2"; shift 2;;
+    --backend) WS_BACKEND_ARG="$2"; shift 2;;
     --verify) VERIFY=1; shift;;
-    -h|--help) printf '%s\n' 'tools/ws-backup.sh --mode quick|domain [--hostname HOST] [--port N] [--render-dir DIR] [--verify]'; exit 0;;
+    -h|--help) printf '%s\n' 'tools/ws-backup.sh --mode quick|domain [--hostname HOST] [--port N] [--backend main|sidecar] [--render-dir DIR] [--verify]'; exit 0;;
     *) die "未知参数： $1";;
   esac
 done
@@ -26,7 +27,9 @@ load_state
 [ -n "$RENDER" ] || require_managed_install
 [ -n "$RENDER" ] && { SERVER_IP="${SERVER_IP:-203.0.113.10}"; HY2_PASSWORD="${HY2_PASSWORD:-TESTPASSWORD}"; }
 resolve_params
-WS_UUID=$(cat /proc/sys/kernel/random/uuid); WS_PATH="/$(rand_hex 12)"
+if [ -n "${WS_BACKEND_ARG:-}" ]; then WS_BACKEND="$WS_BACKEND_ARG"; fi
+[ -n "${WS_BACKEND:-}" ] || WS_BACKEND=sidecar
+WS_UUID="${WS_UUID:-$(cat /proc/sys/kernel/random/uuid)}"; WS_PATH="${WS_PATH:-/$(rand_hex 12)}"
 if [ -r "$WS_DIR/state.json" ]; then
   WS_MODE=$(jq -r .mode "$WS_DIR/state.json"); WS_HOST=$(jq -r .hostname "$WS_DIR/state.json")
   WS_UUID=$(jq -r .uuid "$WS_DIR/state.json"); WS_PATH=$(jq -r .path "$WS_DIR/state.json"); WS_PORT=$(jq -r .port "$WS_DIR/state.json")
@@ -40,7 +43,8 @@ T=$(mktemp -d); CPID=""; NEW_STARTED=0; SUCCESS=0
 cleanup() { if [ "$NEW_STARTED" = 1 ] && [ "$SUCCESS" = 0 ]; then systemctl stop skyline-quick.service skyline-ws.service >/dev/null 2>&1 || true; fi; [ -z "$CPID" ] || { kill "$CPID" 2>/dev/null || true; wait "$CPID" 2>/dev/null || true; }; rm -rf "$T"; }
 trap cleanup EXIT
 ws_server > "$T/config.json"
-xray run -test -config "$T/config.json" >"$T/check.log" 2>&1 || die "WS的Xray配置校验失败"
+sing-box check -c "$T/config.json" >"$T/check.log" 2>&1 || die "WS 的 sing-box 配置校验失败"
+if grep -qi deprecated "$T/check.log"; then cat "$T/check.log" >&2; die "WS 的 sing-box 配置出现 deprecated 警告"; fi
 render_tpl templates/skyline-ws.service.tpl > "$T/skyline-ws.service"
 render_tpl templates/skyline-quick.service.tpl > "$T/skyline-quick.service"
 if [ -n "$RENDER" ]; then
@@ -59,31 +63,49 @@ mkdir -p "$WS_DIR"; chmod 700 "$WS_DIR"
 if [ "$VERIFY" = 1 ]; then
   jq '.ready=false' "$WS_DIR/state.json" > "$T/state.json"; install -m 600 "$T/state.json" "$WS_DIR/state.json"
 else
-  for unit in skyline-ws.service skyline-quick.service; do
-    [ ! -e "/etc/systemd/system/$unit" ] || die "服务单元已存在，拒绝接管： $unit"
-  done
-  [ ! -e /etc/skyline-ws ] || die "后端配置已存在，拒绝接管"
-  ss -Hltn "sport = :$WS_PORT" | grep -q . && die "回环端口已占用"
-  if [ "$WS_MODE" = quick ]; then
-    curl -fsSL --retry 2 -o "$T/cloudflared" "$CLOUDFLARED_URL_AMD64"
-    [ "$(sha256sum "$T/cloudflared" | cut -d' ' -f1)" = "$CLOUDFLARED_BIN_SHA256_AMD64" ] || die "cloudflared校验值不符"
-    install -d -m 755 /usr/local/lib/skyline-relay
-    install -m 755 "$T/cloudflared" /usr/local/lib/skyline-relay/cloudflared
+  if [ "$WS_BACKEND" = main ]; then
+    systemctl is-active --quiet skyline-box.service || die "主进程 skyline-box 未运行，无法把 WS 作为主进程入站验收"
+    ss -Hltn "sport = :$WS_PORT" | grep -q . || die "主进程没有在回环 $WS_PORT 上监听 WS"
+    if [ "$WS_MODE" = quick ]; then
+      [ ! -e /etc/systemd/system/skyline-quick.service ] || die "服务单元已存在，拒绝接管： skyline-quick.service"
+      curl -fsSL --retry 2 -o "$T/cloudflared" "$CLOUDFLARED_URL_AMD64"
+      [ "$(sha256sum "$T/cloudflared" | cut -d' ' -f1)" = "$CLOUDFLARED_BIN_SHA256_AMD64" ] || die "cloudflared校验值不符"
+      install -d -m 755 /usr/local/lib/skyline-relay
+      install -m 755 "$T/cloudflared" /usr/local/lib/skyline-relay/cloudflared
+      install -m 644 "$T/skyline-quick.service" /etc/systemd/system/skyline-quick.service
+    fi
+    jq -n --arg m "$WS_MODE" --arg h "$WS_HOST" --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" \
+      '{mode:$m,hostname:$h,uuid:$u,path:$p,port:$port,ready:false,backend_unit:"skyline-box.service"}' > "$WS_DIR/state.json"
+    systemctl daemon-reload
+    NEW_STARTED=1
+    [ "$WS_MODE" != quick ] || systemctl start skyline-quick.service
+  else
+    for unit in skyline-ws.service skyline-quick.service; do
+      [ ! -e "/etc/systemd/system/$unit" ] || die "服务单元已存在，拒绝接管： $unit"
+    done
+    [ ! -e /etc/skyline-ws ] || die "后端配置已存在，拒绝接管"
+    ss -Hltn "sport = :$WS_PORT" | grep -q . && die "回环端口已占用"
+    if [ "$WS_MODE" = quick ]; then
+      curl -fsSL --retry 2 -o "$T/cloudflared" "$CLOUDFLARED_URL_AMD64"
+      [ "$(sha256sum "$T/cloudflared" | cut -d' ' -f1)" = "$CLOUDFLARED_BIN_SHA256_AMD64" ] || die "cloudflared校验值不符"
+      install -d -m 755 /usr/local/lib/skyline-relay
+      install -m 755 "$T/cloudflared" /usr/local/lib/skyline-relay/cloudflared
+    fi
+    install -d -m 750 -o root -g xray /etc/skyline-ws
+    install -m 640 -o root -g xray "$T/config.json" /etc/skyline-ws/config.json
+    install -m 644 "$T/skyline-ws.service" /etc/systemd/system/skyline-ws.service
+    [ "$WS_MODE" != quick ] || install -m 644 "$T/skyline-quick.service" /etc/systemd/system/skyline-quick.service
+    jq -n --arg m "$WS_MODE" --arg h "$WS_HOST" --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" \
+      '{mode:$m,hostname:$h,uuid:$u,path:$p,port:$port,ready:false,backend_unit:"skyline-ws.service"}' > "$WS_DIR/state.json"
+    systemctl daemon-reload
+    NEW_STARTED=1
+    systemctl start skyline-ws.service
+    [ "$WS_MODE" != quick ] || systemctl start skyline-quick.service
   fi
-  install -d -m 750 -o root -g xray /etc/skyline-ws
-  install -m 640 -o root -g xray "$T/config.json" /etc/skyline-ws/config.json
-  install -m 644 "$T/skyline-ws.service" /etc/systemd/system/skyline-ws.service
-  [ "$WS_MODE" != quick ] || install -m 644 "$T/skyline-quick.service" /etc/systemd/system/skyline-quick.service
-  # 启动前先保存受限恢复凭据，认证成功前不能声称节点可用。
-  jq -n --arg m "$WS_MODE" --arg h "$WS_HOST" --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" \
-    '{mode:$m,hostname:$h,uuid:$u,path:$p,port:$port,ready:false}' > "$WS_DIR/state.json"
-  systemctl daemon-reload
-  NEW_STARTED=1
-  systemctl start skyline-ws.service
-  [ "$WS_MODE" != quick ] || systemctl start skyline-quick.service
 fi
-systemctl is-active --quiet skyline-ws.service || die "WS后端没有运行"
-BI=$(systemctl show skyline-ws.service -p InvocationID --value); TI=""
+WS_BACKEND_UNIT=$(jq -r '.backend_unit // "skyline-ws.service"' "$WS_DIR/state.json")
+systemctl is-active --quiet "$WS_BACKEND_UNIT" || die "WS后端没有运行"
+BI=$(systemctl show "$WS_BACKEND_UNIT" -p InvocationID --value); TI=""
 if [ "$WS_MODE" = quick ]; then
   systemctl is-active --quiet skyline-quick.service || die "临时隧道已停止，不输出旧域名"
   TI=$(systemctl show skyline-quick.service -p InvocationID --value)

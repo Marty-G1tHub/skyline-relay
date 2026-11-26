@@ -1,4 +1,7 @@
-# 兼容维护参考（不是安装政策）
+# 维护参考（当前架构：sing-box 1.14.4 单进程）
+
+> **2026-11-26 起**：新装与重装的服务端内核仅为 **sing-box 1.14.4**（`skyline-box.service`，配置 `/usr/local/etc/sing-box/config.json`），全面下线 Xray。HY2 主力、可选 VLESS+WS、按需 REALITY、Salamander 冷备入站均在同一进程。Google 出口已拆成 `--gemini-exit` / `--google-exit` / `--translate-exit`（默认 `direct`，送中机常用 `warp-v6`；`--translate-exit` 默认 `inherit`）。旧的 `--google-via-warp` 仅在未显式指定新参数时映射为送中机方案 B。服务端默认 `--quic-reject global`、`--ipv4-only-direct auto`。需要 Chrome 内置翻译时用 `--clean-landing`，单台送中机不能保证该接口可用。Rithmic/ATAS 服务端永直出。下文若仍出现 Xray 主栈、`sb-reality.service` 或一刀切 `--google-via-warp` 的叙述，视为历史验收记录，不能覆盖 [README](../README.md) 与 [AGENTS.md](../AGENTS.md)。
+
 
 根AGENTS.md与README.md覆盖下列历史默认及状态说明。旧字段兼容只表示可以离线解析，不表示允许接管旧主机。v2已经统一源码命名，但不允许直接覆盖旧安装；必须先阅读migration-v2.md。
 

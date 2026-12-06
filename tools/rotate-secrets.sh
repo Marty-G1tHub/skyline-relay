@@ -66,6 +66,7 @@ fi
 need_cmd openssl; need_cmd jq
 load_state
 require_managed_install
+resolve_params
 
 # ---- 1. 备份 ----
 BK="$BACKUP_ROOT/skyline-backup-$(date +%Y%m%d-%H%M%S)"
@@ -106,6 +107,7 @@ if [ "${WS_BACKUP_MODE:-off}" != off ] || [ -f "$WS_STATE" ]; then
 fi
 if [ "${WITH_SUB:-0}" = 1 ]; then SUB_TOKEN=$(rand_token); fi
 [ "$HY2_PASSWORD" != "$old_hy2" ] || die "HY2 密码没有变化"
+resolve_params
 save_state
 if [ "$WS_ROTATED" = 1 ]; then
   if [ -f "$WS_STATE" ]; then
@@ -120,12 +122,14 @@ if [ "$WS_ROTATED" = 1 ]; then
       WS_MODE=$(jq -r '.mode // "quick"' "$WS_STATE")
     fi
     WT=$(mktemp)
-    if ! ( WS_PORT="${WS_PORT:-18080}" WS_BACKUP_MODE="${WS_MODE:-quick}" ws_server > "$WT" && sing-box check -c "$WT" >/dev/null 2>&1 ); then
-      rm -f "$WT"
+    if ! ( WS_PORT="${WS_PORT:-18080}" WS_BACKUP_MODE="${WS_MODE:-quick}" ws_server > "$WT" && sing-box check -c "$WT" >"$WT.out" 2>&1 && ! grep -qi deprecated "$WT.out" ); then
+      [ -s "$WT.out" ] && cat "$WT.out" >&2 || true
+      rm -f "$WT" "$WT.out"
       warn "WS sidecar 配置生成/校验失败 → 自动回滚到 $BK"
       restore_from "$BK"
       die "轮换失败，已回滚（旧凭据继续有效）"
     fi
+    rm -f "$WT.out"
     install -m 640 -o root -g xray "$WT" "$WS_SIDECAR_CFG"; rm -f "$WT"
     if systemctl is-active --quiet skyline-ws 2>/dev/null; then
       systemctl restart skyline-ws || { warn "skyline-ws 重启失败 → 自动回滚到 $BK"; restore_from "$BK"; die "轮换失败，已回滚"; }
@@ -145,7 +149,15 @@ fi
 if [ "$WS_ROTATED" = 1 ] && [ -f "$WS_STATE" ]; then
   if "$KIT_DIR/tools/ws-backup.sh" --verify; then
     "$KIT_DIR/gen-clients.sh" --out "$SKYLINE_DIR/clients" --quiet || true
-    [ "${WITH_SUB:-0}" != 1 ] || "$KIT_DIR/gen-clients.sh" --publish /var/lib/skyline-sub --quiet || true
+    if [ "${WITH_SUB:-0}" = 1 ]; then
+      if "$KIT_DIR/gen-clients.sh" --publish /var/lib/skyline-sub --quiet; then
+        chown -R root:xray /var/lib/skyline-sub
+        chmod 750 /var/lib/skyline-sub
+        chmod 640 /var/lib/skyline-sub/* 2>/dev/null || true
+      else
+        warn "WS 轮换后的订阅目录刷新失败"
+      fi
+    fi
   else
     warn "WS 凭据已轮换，但自动核验未通过；请确认隧道就绪后运行 tools/ws-backup.sh --verify 并重新运行 gen-clients.sh"
   fi

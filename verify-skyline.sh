@@ -229,10 +229,10 @@ if [ $SKIP_WARP = 0 ]; then
   fi
   warp-cli --accept-tos settings 2>/dev/null | grep -q "WarpProxy on port $WARP_SOCKS_PORT" && ok "WARP 模式: proxy 端口 $WARP_SOCKS_PORT" || bad "WARP 不是 proxy 模式/端口不对"
   if [ "${GEMINI_EXIT:-direct}" = warp-v6 ] || [ "${GOOGLE_EXIT:-direct}" = warp-v6 ] || [ "${TRANSLATE_EXIT:-inherit}" = warp-v6 ]; then
-    v6a=$(getent ahostsv6 www.cloudflare.com 2>/dev/null | awk '{print $1; exit}' || true)
+    v6a=$(getent ahostsv6 www.cloudflare.com 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1; exit}' || true)
     if [ -n "$v6a" ]; then
       v6tr=$(curl --noproxy "" -fsS --max-time 10 --socks5 "127.0.0.1:$WARP_SOCKS_PORT" --resolve "www.cloudflare.com:443:[$v6a]" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
-      if grep -q '^warp=on$' <<<"$v6tr" && grep -q '^ip=.*:' <<<"$v6tr"; then
+      if grep -q '^warp=on$' <<<"$v6tr" && grep -q '^ip=.*:' <<<"$v6tr" && ! grep -qi '^ip=::ffff:' <<<"$v6tr"; then
         ok "127.0.0.1:$WARP_SOCKS_PORT IPv6 出口 warp=on（warp-v6 可拿到 IPv6）"
       else
         wrn "127.0.0.1:$WARP_SOCKS_PORT IPv6 trace 未返回 warp=on + IPv6（warp-v6 可能退化或暂不可用）"

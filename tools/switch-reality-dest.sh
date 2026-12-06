@@ -73,6 +73,7 @@ REALITY_DEST="$H"; REALITY_DEST_BACKUP="$OLD"; resolve_params
 T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT
 render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >"$T/sc" 2>&1 || { tail -5 "$T/sc" >&2; die "sing-box check 失败（未改动线上）"; }
+if grep -qi deprecated "$T/sc"; then cat "$T/sc" >&2; die "sing-box 配置含 deprecated 警告（未改动线上）"; fi
 k='[.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id]'
 [ "$(jq -c "$k" "$SC")" = "$(jq -c "$k" "$T/sb.json")" ] || die "REALITY 用户/密钥与线上不一致，拒绝继续"
 echo "== 将把 REALITY 目标从 $OLD 切到 $H（server_name / handshake.server 变化；密钥不变）"

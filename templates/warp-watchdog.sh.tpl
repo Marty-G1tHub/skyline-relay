@@ -17,13 +17,13 @@ chk_v4() {
 
 chk_v6() {
   local v6 out
-  v6=$(getent ahostsv6 www.cloudflare.com 2>/dev/null | awk '{print $1; exit}') || true
+  v6=$(getent ahostsv6 www.cloudflare.com 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1; exit}') || true
   if [ -z "$v6" ]; then
     logger -t warp-watchdog "WARP IPv6 probe skipped: local DNS returned no AAAA for www.cloudflare.com"
     return 2
   fi
   out=$(curl --noproxy "" --socks5 "127.0.0.1:${PROXY_PORT}" --resolve "www.cloudflare.com:443:[${v6}]" --silent --show-error --fail --max-time "$MAX_TIME" "$TRACE_URL" 2>/dev/null) || return 1
-  grep -q '^warp=on$' <<<"$out" && grep -q '^ip=.*:' <<<"$out"
+  grep -q '^warp=on$' <<<"$out" && grep -q '^ip=.*:' <<<"$out" && ! grep -qi '^ip=::ffff:' <<<"$out"
 }
 
 chk_all() {

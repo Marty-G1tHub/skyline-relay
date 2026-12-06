@@ -658,8 +658,9 @@ REALITY_PORT_NOTE=""; [ "$REALITY_ENABLE" = 1 ] && [ "$REALITY_PORT" != 443 ] &&
 log "云厂商安全组 / 面板防火墙务必放行: TCP $SSH_PORT, TCP 443${REALITY_PORT_NOTE:-}, UDP $HY2_PORT${FALLBACK_PORT:+, UDP $FALLBACK_PORT}${EXTRA_TCP_PORTS:+, 额外 TCP $EXTRA_TCP_PORTS}${EXTRA_UDP_PORTS:+, 额外 UDP $EXTRA_UDP_PORTS}"
 # 新增备用与既有栈独立；升级不因缺少新字段而新增/重启任何备用。
 if [ "$WS_BACKUP_MODE" != off ]; then
-  if [ -e /etc/systemd/system/skyline-ws.service ]; then
-    log "独立 WS 备用服务已存在：不重装、不重启；生成订阅时重新核对就绪状态"
+  WS_STATE_PATH="${WS_DIR:-/root/skyline-ws}/state.json"
+  if [ -e /etc/systemd/system/skyline-ws.service ] || [ -r "$WS_STATE_PATH" ]; then
+    log "WS 备用已存在（sidecar 服务或状态文件）：不重装、不重启；生成订阅时重新核对就绪状态"
   elif ! "$KIT_DIR/tools/ws-backup.sh" --mode "$WS_BACKUP_MODE" --backend main ${WS_HOSTNAME:+--hostname "$WS_HOSTNAME"}; then
     warn "WS 备用未就绪；HY2 保留，不能宣称备用已验收"; rc=1
   fi

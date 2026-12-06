@@ -19,9 +19,11 @@ else
   STATIC_SOCKS_USER="${3:-}"; STATIC_SOCKS_PASS="${4:-${SOCKS_PASS:-}}"
   is_valid_port "$STATIC_SOCKS_PORT" || die "端口非法"
 fi
+resolve_params
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 render_singbox_config > "$T/sb.json"
-sing-box check -c "$T/sb.json" >/dev/null 2>&1 || die "配置校验失败，未做任何修改"
+sing-box check -c "$T/sb.json" >"$T/sc.out" 2>&1 || { tail -5 "$T/sc.out" >&2; die "配置校验失败，未做任何修改"; }
+if grep -qi deprecated "$T/sc.out"; then cat "$T/sc.out" >&2; die "sing-box 配置含 deprecated 警告，未做任何修改"; fi
 B="/root/skyline-backup-staticsocks-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$CFG" "$B/sing-box-config.json"
 cp -a "$STATE_FILE" "$B/state.env"

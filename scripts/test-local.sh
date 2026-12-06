@@ -609,6 +609,61 @@ else
   bad "A9: 仍残留 AI_CLASH_RULE"
 fi
 
+echo "== v2.1.1 回归 (C1-C4 / D1-D3)"
+# C1: deploy-skyline.sh 检查 WS 状态文件 (不仅限 sidecar unit)
+grep -q 'state\.json' deploy-skyline.sh && grep -q 'WS_STATE_PATH' deploy-skyline.sh && \
+  ok "C1: deploy-skyline.sh 检查 WS state.json 避免 --backend main 重跑误判" || bad "C1: deploy-skyline.sh 未检查 state.json"
+
+# C2: rotate-secrets.sh 刷新 /var/lib/skyline-sub 后恢复 root:xray 750/640 权限
+grep -q 'chown -R root:xray /var/lib/skyline-sub' tools/rotate-secrets.sh && \
+  grep -q 'chmod 750 /var/lib/skyline-sub' tools/rotate-secrets.sh && \
+  grep -q 'chmod 640 /var/lib/skyline-sub/\*' tools/rotate-secrets.sh && \
+  ok "C2: rotate-secrets.sh 刷新订阅目录后恢复 root:xray 750/640 权限" || bad "C2: rotate-secrets.sh 缺少订阅目录权限恢复"
+
+# C3: warp-watchdog 与 verify-skyline 过滤 ::ffff: 映射地址
+if grep -q '\^::ffff:' templates/warp-watchdog.sh.tpl && grep -q '\^::ffff:' verify-skyline.sh; then
+  v6_pick=$(printf '::ffff:198.51.100.1 STREAM www.cloudflare.com\n2001:db8::1 STREAM \n' | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1; exit}')
+  v6_only_mapped=$(printf '::ffff:198.51.100.1 STREAM www.cloudflare.com\n' | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1; exit}')
+  trace_mapped=$(printf 'warp=on\nip=::ffff:198.51.100.1\n')
+  trace_pure=$(printf 'warp=on\nip=2001:db8::1\n')
+  if [ "$v6_pick" = "2001:db8::1" ] && [ -z "$v6_only_mapped" ] && \
+     ! { grep -q '^ip=.*:' <<<"$trace_mapped" && ! grep -qi '^ip=::ffff:' <<<"$trace_mapped"; } && \
+     { grep -q '^ip=.*:' <<<"$trace_pure" && ! grep -qi '^ip=::ffff:' <<<"$trace_pure"; }; then
+    ok "C3: IPv6 映射地址 (::ffff:) 过滤逻辑正确跳过 mapped、保留纯 IPv6"
+  else
+    bad "C3: ::ffff: 样本过滤逻辑异常 ($v6_pick / $v6_only_mapped)"
+  fi
+else
+  bad "C3: warp-watchdog.sh.tpl 或 verify-skyline.sh 缺少 ^::ffff: 过滤"
+fi
+
+# C4: drop-fallback / set-static-socks / rotate-secrets 均调用 resolve_params
+if grep -q 'resolve_params' tools/drop-fallback.sh && \
+   grep -q 'resolve_params' tools/set-static-socks.sh && \
+   grep -q 'resolve_params' tools/rotate-secrets.sh; then
+  ok "C4: drop-fallback / set-static-socks / rotate-secrets 均调用 resolve_params"
+else
+  bad "C4: 存在未调用 resolve_params 的维护工具"
+fi
+
+# D1 静态结构断言（有 git 时下方另有完整临时仓历史删文件端到端测试）
+grep -q "startswith('diff --git ')" scripts/scan-secrets.sh && grep -q "startswith('--- a/')" scripts/scan-secrets.sh && \
+  ok "D1: scan-secrets.sh 在 diff --git 重置并在 --- a/ 保留删除文件名" || bad "D1: scan-secrets.sh 缺少删文件追踪"
+
+# D2: warp-watchdog.service 含 TimeoutStartSec=180
+grep -qx 'TimeoutStartSec=180' "$T/r1/etc/systemd/system/warp-watchdog.service" && \
+  ok "D2: warp-watchdog.service 含 TimeoutStartSec=180" || bad "D2: warp-watchdog.service 缺少 TimeoutStartSec=180"
+
+# D3: 4 个维护工具统一拦截 sing-box check deprecated 警告
+if grep -q 'grep -qi deprecated' tools/salamander.sh && \
+   grep -q 'grep -qi deprecated' tools/drop-fallback.sh && \
+   grep -q 'grep -qi deprecated' tools/set-static-socks.sh && \
+   grep -q 'grep -qi deprecated' tools/switch-reality-dest.sh; then
+  ok "D3: salamander / drop-fallback / set-static-socks / switch-reality-dest 均有 deprecated 门禁"
+else
+  bad "D3: 维护工具缺少 deprecated 门禁"
+fi
+
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }
 
@@ -638,6 +693,13 @@ if command -v git >/dev/null; then
   [ "$(SS --range HEAD~1..HEAD)" = 1 ] && ok "扫描器: 提交信息含 IP → 1" || bad "扫描器: 提交信息 IP 未被扫描"
   ( cd "$R" && git checkout -q -b s && echo k >a.pem && git add -f a.pem && git commit -qm k && git rm -q a.pem && git commit -qm d ) >/dev/null 2>&1
   [ "$(SS --range HEAD~2..HEAD)" = 1 ] && ok "扫描器: 历史中的敏感文件名 → 1" || bad "扫描器: 历史敏感文件名未判失败"
+  RD1="$T/scanrepo-d1"; mkdir -p "$RD1/scripts" "$RD1/config"; cp scripts/scan-secrets.sh "$RD1/scripts/"
+  ( cd "$RD1" && git init -q && git config user.name t && git config user.email t@example.invalid \
+    && echo "VER=1" >config/versions.env && echo "keep $IPB" >del-secret.txt \
+    && git add -A && git commit -qm init \
+    && echo "VER=2" >config/versions.env && git rm -q del-secret.txt && git add config/versions.env && git commit -qm "update versions and drop del-secret" ) >/dev/null 2>&1
+  d1_rc=0; "$RD1/scripts/scan-secrets.sh" --range HEAD~1..HEAD >"$T/ssd1" 2>&1 || d1_rc=$?
+  [ "$d1_rc" = 1 ] && ok "扫描器(D1): config/versions.env 之后删除的文件敏感历史行不漏扫 → 1" || { bad "扫描器(D1): 删除文件历史敏感行被 cur_file 串台漏扫"; cat "$T/ssd1"; }
 else skip "git 缺失"; fi
 
 echo "== 结果: PASS=$P FAIL=$F SKIP=$S"

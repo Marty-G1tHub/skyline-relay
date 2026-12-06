@@ -12,9 +12,11 @@ require_managed_install
 [ -n "${FALLBACK_PORT:-}" ] || { log "没有备用端口，无需操作"; exit 0; }
 old="$FALLBACK_PORT"
 FALLBACK_PORT=""
+resolve_params
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 render_singbox_config > "$T/sb.json"
-sing-box check -c "$T/sb.json" >/dev/null 2>&1 || die "新配置 sing-box check 失败，未改动"
+sing-box check -c "$T/sb.json" >"$T/sc.out" 2>&1 || { tail -5 "$T/sc.out" >&2; die "新配置 sing-box check 失败，未改动"; }
+if grep -qi deprecated "$T/sc.out"; then cat "$T/sc.out" >&2; die "sing-box 配置含 deprecated 警告，未改动"; fi
 sed '/TEMP hysteria2 fallback/d' /etc/nftables.conf > "$T/nftables.conf"
 nft -c -f "$T/nftables.conf" || die "新 nftables 配置校验失败，未改动"
 B="/root/skyline-backup-dropfallback-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"

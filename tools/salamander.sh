@@ -66,6 +66,7 @@ nft -c -f "$T/nft.new" || die "nft -c 失败（未改动线上）"
 SALAMANDER_ENABLE=$WANT_EN
 render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >"$T/ck.out" 2>&1 || { tail -5 "$T/ck.out" >&2; die "sing-box check 失败（未改动线上）"; }
+if grep -qi deprecated "$T/ck.out"; then cat "$T/ck.out" >&2; die "sing-box 配置含 deprecated 警告（未改动线上）"; fi
 B="/root/skyline-backup-salamander-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$STATE_FILE" "$B/state.env"; cp -a "$SECRETS_FILE" "$B/secrets" 2>/dev/null || true; cp -a /etc/nftables.conf "$B/nftables.conf"
 [ -e "$SC" ] && cp -a "$SC" "$B/sing-box-config.json"

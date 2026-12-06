@@ -183,6 +183,12 @@ if os.environ.get('SCAN_HIST') == '1':
         if inmsg:
             check_line('[history]', 'history:COMMIT_MSG:' + line)
             continue
+        if line.startswith('diff --git '):
+            cur_file = ''
+            continue
+        if line.startswith('--- a/'):
+            cur_file = line[6:]
+            continue
         if line.startswith('+++ b/'):
             cur_file = line[6:]
             continue

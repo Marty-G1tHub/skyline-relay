@@ -733,6 +733,46 @@ fi
 grep -q 'RPS_TUNE' verify-skyline.sh && grep -q 'skyline-rps\.service' verify-skyline.sh && \
   ok "verify-skyline.sh 含 RPS_TUNE 断言与 --infer 推断" || bad "verify-skyline.sh 缺 RPS_TUNE 检查"
 
+echo "== v2.2.1 回归 (E1-E2 / F1-F2)"
+e1_math=$(bash -c '
+  . "$1"
+  set -e
+  [ "$(pow2_floor 32768)" = "32768" ]
+  [ "$(pow2_floor 16384)" = "16384" ]
+  [ "$(pow2_floor 10922)" = "8192" ]
+  [ "$(pow2_floor 6553)" = "4096" ]
+  [ "$(pow2_floor 5461)" = "4096" ]
+  [ "$(pow2_floor 1)" = "1" ]
+  [ "$(pow2_floor 0)" = "0" ]
+  echo OK
+' _ "$T/rps1/usr/local/sbin/skyline-rps.sh" 2>&1 || true)
+[ "$e1_math" = OK ] && ok "E1: pow2_floor 32768/16384/10922/6553/5461/1/0" || bad "E1: pow2_floor 失败: $e1_math"
+grep -q 'pow2_floor \$' "$T/rps1/usr/local/sbin/skyline-rps.sh" && \
+  grep -q 'want_flow=\$(pow2_floor \$((FLOW_TOTAL / qcnt)))' "$T/rps1/usr/local/sbin/skyline-rps.sh" && \
+  ok "E1: 渲染后的 skyline-rps.sh 实际调用 pow2_floor" || bad "E1: 脚本未调用 pow2_floor"
+if ! grep -q 'skyline-rps\.sh status | head -1' deploy-skyline.sh && \
+   grep -q 'if rps_tune_install "\$R"; then' deploy-skyline.sh; then
+  ok "E2: deploy-skyline.sh 用 if rps_tune_install 且不再管道 status | head -1"
+else
+  bad "E2: deploy-skyline.sh 仍管道 status | head -1 或未用 if rps_tune_install"
+fi
+f1_fn=$(awk '/^rps_tune_install\(\)/{p=1} p{print} p && /^rps_tune_remove\(\)/{exit}' lib/common.sh)
+if grep -q 'cmp -s' <<<"$f1_fn" && grep -q 'is-active' <<<"$f1_fn" && grep -q 'skyline-rps\.sh status' <<<"$f1_fn" && grep -q 'need_restart' <<<"$f1_fn"; then
+  ok "F1: rps_tune_install 含 cmp -s / is-active / status 跳过无谓重启"
+else
+  bad "F1: rps_tune_install 缺少跳过重启逻辑"
+fi
+f2_reset=$(awk '
+  /\[ "\$mode" = reset \]/ { inreset=1 }
+  inreset && /q_ok/ { seen=1 }
+  inreset && /reset to 0/ { if (seen) good=1; exit }
+  END { exit (good ? 0 : 1) }
+' templates/skyline-rps.sh.tpl && echo OK || echo BAD)
+[ "$f2_reset" = OK ] && ok "F2: reset 分支先检查 q_ok 再输出 reset to 0" || bad "F2: reset 未按 q_ok 控制成功输出"
+grep -q 'net\.core\.netdev_budget_usecs' verify-skyline.sh && \
+  grep -q 'netdev_budget_usecs>=4000' verify-skyline.sh && \
+  ok "F2: verify-skyline.sh 校验 net.core.netdev_budget_usecs>=4000" || bad "F2: verify 缺 netdev_budget_usecs"
+
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }
 

@@ -387,7 +387,7 @@ if [ "${RPS_TUNE:-0}" = 1 ]; then
     bad "网卡 RPS 未生效: $(tr '\n' ' ' <<<"$rpss" | cut -c1-200)"
   fi
   if ! systemd-detect-virt -cq 2>/dev/null; then
-    chk "sysctl: RPS rps_sock_flow_entries>=32768 / netdev_budget>=600" bash -c "[ \$(sysctl -n net.core.rps_sock_flow_entries) -ge 32768 ] && [ \$(sysctl -n net.core.netdev_budget) -ge 600 ]"
+    chk "sysctl: RPS rps_sock_flow_entries>=32768 / netdev_budget>=600 / netdev_budget_usecs>=4000" bash -c "[ \$(sysctl -n net.core.rps_sock_flow_entries) -ge 32768 ] && [ \$(sysctl -n net.core.netdev_budget) -ge 600 ] && [ \$(sysctl -n net.core.netdev_budget_usecs) -ge 4000 ]"
   fi
 else
   { [ -e /etc/systemd/system/skyline-rps.service ] || [ -e /etc/sysctl.d/99-skyline-rps.conf ]; } \

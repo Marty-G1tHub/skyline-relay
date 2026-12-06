@@ -652,11 +652,21 @@ rps_tune_install() { # $1 = 渲染树根
   fi
   install -m 644 "$1/etc/sysctl.d/99-skyline-rps.conf" /etc/sysctl.d/99-skyline-rps.conf
   sysctl -p /etc/sysctl.d/99-skyline-rps.conf >/dev/null 2>&1 || warn "  部分 RPS sysctl 未能立即生效（容器内常见）"
+  local need_restart=1
+  if [ -f /usr/local/sbin/skyline-rps.sh ] && [ -f /etc/systemd/system/skyline-rps.service ] && \
+     cmp -s "$1/usr/local/sbin/skyline-rps.sh" /usr/local/sbin/skyline-rps.sh && \
+     cmp -s "$1/etc/systemd/system/skyline-rps.service" /etc/systemd/system/skyline-rps.service && \
+     systemctl is-active --quiet skyline-rps.service 2>/dev/null && \
+     /usr/local/sbin/skyline-rps.sh status >/dev/null 2>&1; then
+    need_restart=0
+  fi
   install -m 700 "$1/usr/local/sbin/skyline-rps.sh" /usr/local/sbin/skyline-rps.sh
   install -m 644 "$1/etc/systemd/system/skyline-rps.service" /etc/systemd/system/skyline-rps.service
   systemctl daemon-reload
   systemctl enable skyline-rps.service >/dev/null 2>&1
-  systemctl restart skyline-rps.service || { warn "  skyline-rps 应用失败（容器/只读 sysfs 时常见）"; return 1; }
+  if [ "$need_restart" = 1 ]; then
+    systemctl restart skyline-rps.service || { warn "  skyline-rps 应用失败（容器/只读 sysfs 时常见）"; return 1; }
+  fi
 }
 rps_tune_remove() {
   if [ -e /etc/systemd/system/skyline-rps.service ]; then

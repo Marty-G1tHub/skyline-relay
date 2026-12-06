@@ -23,7 +23,7 @@
 ## 1b. 网卡多核 RPS + netdev_budget（`--rps-tune` / `tools/apply-rps-tune.sh`）
 
 - **问题与适用范围**：部分多 vCPU 云服务器虚拟网卡只有一个 RX 队列（`/sys/class/net/<dev>/queues/rx-0`），默认所有收包 softirq 只落在 CPU0；单核或硬件本身已是多队列 RSS（`rx_queues >= vCPU`）的机器不需要 RPS，强开反而增加跨核 IPI 开销。
-- **动态防护与参数计算**：`/usr/local/sbin/skyline-rps.sh` 按在线 CPU 数动态计算内核位图掩码（支持任意核数，含超过 32 核的逗号分组掩码），仅在 `cpus > 1` 且 `0 < queues < cpus` 时启用并按 `32768 / queues` 计算每队列 `rps_flow_cnt`；单核或 `queues >= cpus` 时自动跳过（退出码 0）。
+- **动态防护与参数计算**：`/usr/local/sbin/skyline-rps.sh` 按在线 CPU 数动态计算内核位图掩码（支持任意核数，含超过 32 核的逗号分组掩码），仅在 `cpus > 1` 且 `0 < queues < cpus` 时启用。每队列 `rps_flow_cnt` 取「不超过 `32768 / 队列数` 的最大 2 的幂」（`pow2_floor`），对齐内核写入 `rps_flow_cnt` 时的 `roundup_pow_of_two`；1/2/4/8 队列结果与整除值相同，3 队列为 `8192`、5 队列为 `4096`、6 队列为 `4096`。单核或 `queues >= cpus` 时自动跳过（退出码 0）。
 - **sysctl 持久化（`/etc/sysctl.d/99-skyline-rps.conf`）**：`net.core.rps_sock_flow_entries=32768`、`net.core.netdev_budget=600`、`net.core.netdev_budget_usecs=4000`。启用前若尚未调优且原 `rps_sock_flow_entries=0`，会把原值记录在 `/root/skyline/rps-tune.orig`（`600`），`--disable` / `--no-rps-tune` 时恢复原值或内核默认值（`0 / 300 / 2000`）。
 - **服务与边界**：systemd oneshot `skyline-rps.service`（`After=network-online.target`、`RemainAfterExit=yes`、`ExecStop` 归零 `rps_cpus`/`rps_flow_cnt`）。不重启 `skyline-box`，不动 `sshd` 与 `nftables`。
 - **实测边界记录（2 vCPU / 单 RX 队列 KVM）**：开启后 CPU0 软中断倾斜从约 99.25% 降至两核均衡（约 52.6% / 47.4%）；但单靠 RPS 并未消除套接字层的 `Udp RcvbufErrors` 与 `softnet_stat time_squeeze`，后者仍受套接字缓冲、公网突发与宿主机调度限制。

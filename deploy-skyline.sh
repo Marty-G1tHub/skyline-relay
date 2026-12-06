@@ -327,7 +327,10 @@ if [ "$FQ_FLOW_LIMIT" != 0 ]; then
 else fq_tune_remove; fi
 if [ "$RPS_TUNE" = 1 ]; then
   for f in etc/sysctl.d/99-skyline-rps.conf usr/local/sbin/skyline-rps.sh etc/systemd/system/skyline-rps.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
-  rps_tune_install "$R" && log "  RPS_TUNE=1: skyline-rps 已启用（$(/usr/local/sbin/skyline-rps.sh status | head -1)）"
+  if rps_tune_install "$R"; then
+    rps_st=$(/usr/local/sbin/skyline-rps.sh status 2>/dev/null || true)
+    log "  RPS_TUNE=1: skyline-rps 已启用（$(head -1 <<<"$rps_st")）"
+  fi
 else rps_tune_remove; fi
 
 # ---------- 3. sing-box 1.14.4 ----------

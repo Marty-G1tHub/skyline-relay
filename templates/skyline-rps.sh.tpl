@@ -49,6 +49,15 @@ norm_mask() {
   [ "$started" = 1 ] && printf '%s\n' "$out" || echo 0
 }
 
+# 向下取整为不超过 n 的最大 2 的幂。内核写 rps_flow_cnt 时会 roundup_pow_of_two，
+# 非 2 的幂队列数下若直接写 32768/qcnt，读回值会大于写入值，status 必败。
+pow2_floor() {
+  local n="${1:-0}" p=1
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] || { echo 0; return 0; }
+  while [ $((p * 2)) -le "$n" ]; do p=$((p * 2)); done
+  echo "$p"
+}
+
 main() {
   local mode="${1:-apply}"
   case "$mode" in
@@ -56,7 +65,7 @@ main() {
     *) echo "usage: $0 [apply|status|reset]" >&2; exit 2;;
   esac
 
-  local cpus devs dev q qcnt want_mask want_flow qname cur_mask cur_flow norm_cur norm_want changed rc=0
+  local cpus devs dev q qcnt want_mask want_flow qname cur_mask cur_flow norm_cur norm_want changed rc=0 q_ok
   cpus=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
   [[ "$cpus" =~ ^[0-9]+$ ]] && [ "$cpus" -ge 1 ] || cpus=1
 
@@ -82,11 +91,13 @@ main() {
     if [ "$mode" = reset ]; then
       for q in "${queues[@]}"; do
         qname=$(basename "$q")
+        q_ok=1
         cur_mask=$(tr -d '[:space:]' < "$q/rps_cpus" 2>/dev/null || true)
         norm_cur=$(norm_mask "$cur_mask")
         if [ "$norm_cur" != "0" ]; then
           if ! printf '0\n' > "$q/rps_cpus" 2>/dev/null; then
             echo "skyline-rps: FAILED reset $dev $qname rps_cpus" >&2
+            q_ok=0
             rc=1
           fi
         fi
@@ -95,11 +106,14 @@ main() {
           if [ "${cur_flow:-0}" != "0" ]; then
             if ! printf '0\n' > "$q/rps_flow_cnt" 2>/dev/null; then
               echo "skyline-rps: FAILED reset $dev $qname rps_flow_cnt" >&2
+              q_ok=0
               rc=1
             fi
           fi
         fi
-        echo "skyline-rps: $dev $qname reset to 0"
+        if [ "$q_ok" = 1 ]; then
+          echo "skyline-rps: $dev $qname reset to 0"
+        fi
       done
       continue
     fi
@@ -111,7 +125,7 @@ main() {
 
     want_mask=$(cpu_mask_hex "$cpus")
     norm_want=$(norm_mask "$want_mask")
-    want_flow=$((FLOW_TOTAL / qcnt))
+    want_flow=$(pow2_floor $((FLOW_TOTAL / qcnt)))
     [ "$want_flow" -ge 1 ] || want_flow=1
 
     for q in "${queues[@]}"; do

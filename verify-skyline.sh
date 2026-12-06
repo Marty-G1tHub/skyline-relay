@@ -228,6 +228,19 @@ if [ $SKIP_WARP = 0 ]; then
     else wrn "基线: 本机直连 www.google.com 未跳 hk（Google 可能已纠正 IP 地区；分层出口仍指向 WARP/落地）"; fi
   fi
   warp-cli --accept-tos settings 2>/dev/null | grep -q "WarpProxy on port $WARP_SOCKS_PORT" && ok "WARP 模式: proxy 端口 $WARP_SOCKS_PORT" || bad "WARP 不是 proxy 模式/端口不对"
+  if [ "${GEMINI_EXIT:-direct}" = warp-v6 ] || [ "${GOOGLE_EXIT:-direct}" = warp-v6 ] || [ "${TRANSLATE_EXIT:-inherit}" = warp-v6 ]; then
+    v6a=$(getent ahostsv6 www.cloudflare.com 2>/dev/null | awk '{print $1; exit}' || true)
+    if [ -n "$v6a" ]; then
+      v6tr=$(curl --noproxy "" -fsS --max-time 10 --socks5 "127.0.0.1:$WARP_SOCKS_PORT" --resolve "www.cloudflare.com:443:[$v6a]" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+      if grep -q '^warp=on$' <<<"$v6tr" && grep -q '^ip=.*:' <<<"$v6tr"; then
+        ok "127.0.0.1:$WARP_SOCKS_PORT IPv6 出口 warp=on（warp-v6 可拿到 IPv6）"
+      else
+        wrn "127.0.0.1:$WARP_SOCKS_PORT IPv6 trace 未返回 warp=on + IPv6（warp-v6 可能退化或暂不可用）"
+      fi
+    else
+      wrn "本地 DNS 未返回 www.cloudflare.com AAAA，prefer_ipv6 可能退化回 IPv4"
+    fi
+  fi
 fi
 
 # ---------- F. sing-box 配置静态断言（fail-closed）----------
@@ -281,9 +294,7 @@ if [ "$REALITY_ENABLE" = 1 ]; then
   # 为什么两个都测：Xray 26.10.21 的 REALITY 服务端曾拒绝 sing-box 1.14.4 客户端（手机 NetProxy 用 sing-box），只测 Xray 客户端会漏报。
   echo "-- REALITY 端到端 (sing-box 客户端；若本机仍有 xray 二进制则顺带回归客户端兼容)"
   if [ -z "${REALITY_PUBLIC_KEY:-}" ] && [ -n "${REALITY_PRIVATE_KEY:-}" ]; then
-    if command -v xray >/dev/null; then
-      REALITY_PUBLIC_KEY=$(xray x25519 -i "$REALITY_PRIVATE_KEY" 2>/dev/null | awk -F': *' 'tolower($1) ~ /(public|password)/ {print $2}' | tr -d '[:space:]')
-    fi
+    REALITY_PUBLIC_KEY=$(reality_pubkey_from_privkey "$REALITY_PRIVATE_KEY" 2>/dev/null || true)
   fi
   RT=$(mktemp -d); chmod 700 "$RT"
   RTARGET=$SERVER_IP; ip -o addr 2>/dev/null | grep -qw "$SERVER_IP" || RTARGET=127.0.0.1
@@ -384,7 +395,8 @@ if [ -n "${SALAMANDER_PORT:-}" ]; then
       kill "$cp_" 2>/dev/null; wait "$cp_" 2>/dev/null; rm -rf "$HT"
     fi
   else
-    jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length==1' "$C" >/dev/null 2>&1 && ok "Salamander 冷备: 主配置已含入站（SALAMANDER_ENABLE=0，nft 未放行）" || wrn "Salamander 冷备: SALAMANDER_PORT 已设但主配置无入站"
+    ! jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length>=1' "$C" >/dev/null 2>&1 && ok "Salamander 冷备: 主配置无 hy2-salamander 入站 (SALAMANDER_ENABLE=0)" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但主配置仍含 hy2-salamander 入站"
+    ! ss -Hlun "sport = :$SALAMANDER_PORT" | grep -q . && ok "Salamander 冷备: UDP $SALAMANDER_PORT 无监听" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但端口仍在监听"
     ! nft list table inet skyline 2>/dev/null | grep -q "dport $SALAMANDER_PORT " && ok "Salamander 冷备: nft 未放行 UDP $SALAMANDER_PORT" || bad "Salamander 冷备: SALAMANDER_ENABLE=0 但 nft 放行了 $SALAMANDER_PORT"
   fi
   [ -n "${SALAMANDER_PASSWORD:-}" ] && ok "Salamander 冷备: 混淆密码已在 secrets" || bad "Salamander 冷备: 缺 SALAMANDER_PASSWORD"
@@ -428,7 +440,7 @@ if [ "${LEAN_SERVICES:-0}" = 1 ]; then
 fi
 
 # ---------- 陈旧备份副本 ----------
-stale=$(find /root /usr/local/etc/sing-box /usr/local/etc/xray -maxdepth 1 -type f \( -name '*.bak' -o -name '*.orig' -o -name '*.old' -o -name '*.debug' \) 2>/dev/null | tr '\n' ' ')
+stale=$(find /root /usr/local/etc/sing-box /usr/local/etc/xray -maxdepth 1 -type f \( -name '*.bak' -o -name '*.bak.*' -o -name '*.orig' -o -name '*.old' -o -name '*.debug' -o -name '*.pre*' \) 2>/dev/null | tr '\n' ' ')
 [ -z "$stale" ] && ok "无遗留 .bak/.orig 凭据副本" || wrn "存在陈旧副本: $stale（tools/cleanup-stale.sh 查看/销毁）"
 
 # ---------- G. 文件漂移（线上 vs 期望渲染）----------
@@ -436,7 +448,7 @@ echo "-- 文件漂移 (线上文件 vs 工具包渲染结果)"
 EXP=$(mktemp -d); trap 'rm -rf "$EXP"' EXIT
 export WITH_SUB; [ -f /etc/systemd/system/skyline-sub.service ] && WITH_SUB=1
 render_all "$EXP" >/dev/null 2>&1 || { bad "渲染期望配置失败"; }
-mask() { sed -E "s#${HY2_PASSWORD:-__none__}#<HY2_PASSWORD>#g; s#${SALAMANDER_PASSWORD:-__none__}#<SALAMANDER_PASSWORD>#g; s#\"pass\": \"[^\"]*\"#\"pass\": \"<masked>\"#g; s#\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"#\"\1\": \"<masked>\"#g; s#^([[:space:]]*[-+ ]?[[:space:]]*)\"[0-9a-f]{16}\",?\$#\1\"<masked>\"#; s#(${REALITY_PRIVATE_KEY:-__none__}|${REALITY_UUID:-__none__}|${REALITY_SHORT_ID:-__none__})#<masked>#g"; }
+mask() { sed -E "s#${HY2_PASSWORD:-__none__}#<HY2_PASSWORD>#g; s#${SALAMANDER_PASSWORD:-__none__}#<SALAMANDER_PASSWORD>#g; s#${WS_UUID:-__none__}#<WS_UUID>#g; s#${WS_PATH:-__none__}#<WS_PATH>#g; s#\"pass\": \"[^\"]*\"#\"pass\": \"<masked>\"#g; s#\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"#\"\1\": \"<masked>\"#g; s#^([[:space:]]*[-+ ]?[[:space:]]*)\"[0-9a-f]{16}\",?\$#\1\"<masked>\"#; s#(${REALITY_PRIVATE_KEY:-__none__}|${REALITY_UUID:-__none__}|${REALITY_SHORT_ID:-__none__})#<masked>#g"; }
 while IFS= read -r -d '' f; do
   rel=${f#"$EXP"}
   case "$rel" in /root/skyline/*) live="$SKYLINE_DIR/${rel#/root/skyline/}"; [ -e "$live" ] || live="/root/skyline-${rel#/root/skyline/}";; *) live="$rel";; esac

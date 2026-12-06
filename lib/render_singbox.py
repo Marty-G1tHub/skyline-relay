@@ -203,15 +203,11 @@ def build_masq() -> Any:
 
 
 def emit_proxy_exit(rules: list[dict[str, Any]], suffixes: list[str], exact: list[str],
-                    dest: str, *, prefer_v6: bool, quic_global: bool) -> None:
-    """把某组域名送到 warp / warp-v6 / landing。WARP/落地 SOCKS 不支持可靠 UDP，故拒绝 UDP。"""
+                    dest: str, *, prefer_v6: bool) -> None:
+    """把某组域名送到 warp / warp-v6 / landing。WARP/落地 SOCKS 不支持可靠 UDP，先拒 UDP 再解析与转发 TCP。"""
+    rules.append(domain_rule(suffixes, exact, network="udp", **reject_rule()))
     if prefer_v6:
-        rules.append(domain_rule(suffixes, exact, action="resolve", server="local", strategy="prefer_ipv6"))
-    if not quic_global:
-        rules.append(domain_rule(suffixes, exact, network="udp", **reject_rule()))
-    else:
-        # 全局已拦 UDP 443；仍拒绝该组全部 UDP，避免其它端口误进 SOCKS。
-        rules.append(domain_rule(suffixes, exact, network="udp", **reject_rule()))
+        rules.append(domain_rule(suffixes, exact, network="tcp", action="resolve", server="local", strategy="prefer_ipv6"))
     rules.append(domain_rule(suffixes, exact, network="tcp", outbound=dest))
 
 
@@ -297,10 +293,11 @@ def build() -> dict[str, Any]:
                 ignore_bw, up, down, stream_tune,
             ))
         sal_port = env("SALAMANDER_PORT", "").strip()
+        sal_enable = env("SALAMANDER_ENABLE", "0").strip() == "1"
         sal_pw = env("SALAMANDER_PASSWORD", "").strip()
-        if sal_port:
+        if sal_port and sal_enable:
             if not sal_pw:
-                die("SALAMANDER_PORT 已设但缺少 SALAMANDER_PASSWORD")
+                die("SALAMANDER_PORT 已设且 SALAMANDER_ENABLE=1，但缺少 SALAMANDER_PASSWORD")
             inbounds.append(hy2_inbound(
                 "hy2-salamander", int(sal_port), hy2_password, cert, key, domain, masq,
                 ignore_bw, up, down, stream_tune, obfs_password=sal_pw,
@@ -397,7 +394,7 @@ def build() -> dict[str, Any]:
         rules.append(domain_rule(static_dom, None, outbound="static-socks"))
 
     # Claude → warp（若已被 static-socks 覆盖，本规则不会命中那些后缀）。
-    emit_proxy_exit(rules, claude, [], "warp", prefer_v6=False, quic_global=(quic == "global"))
+    emit_proxy_exit(rules, claude, [], "warp", prefer_v6=False)
 
     # 可选 AI IP 兜底：与 Claude 一样走 warp，fail-closed。
     if env("AI_IP_RULES", "0") == "1":
@@ -415,7 +412,7 @@ def build() -> dict[str, Any]:
             # 否则放到全局 IPv6 拒绝之后，由最终 direct 接手（若仍需显式规则，调用方再补）。
             return
         tag = dest
-        emit_proxy_exit(rules, suffixes, exact, tag, prefer_v6=(dest == "warp-v6"), quic_global=(quic == "global"))
+        emit_proxy_exit(rules, suffixes, exact, tag, prefer_v6=(dest == "warp-v6"))
 
     # Gemini 必须在通用 Google 之前。
     gemini_ahead = gemini_exit == "direct" and google_exit != "direct"

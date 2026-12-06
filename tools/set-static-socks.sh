@@ -19,15 +19,18 @@ else
   STATIC_SOCKS_USER="${3:-}"; STATIC_SOCKS_PASS="${4:-${SOCKS_PASS:-}}"
   is_valid_port "$STATIC_SOCKS_PORT" || die "端口非法"
 fi
-BAK="$CFG.bak.$(date +%Y%m%d%H%M%S)"; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-cp -p "$CFG" "$BAK"
-printf %s "$(render_singbox_config)" > "$T/sb.json"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >/dev/null 2>&1 || die "配置校验失败，未做任何修改"
+B="/root/skyline-backup-staticsocks-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
+cp -a "$CFG" "$B/sing-box-config.json"
+cp -a "$STATE_FILE" "$B/state.env"
+[ -e "$SECRETS_FILE" ] && cp -a "$SECRETS_FILE" "$B/secrets"
 install -m 640 -o root -g xray "$T/sb.json" "$CFG"
 systemctl restart skyline-box; sleep 2
 if systemctl is-active --quiet skyline-box; then
   save_state
-  log "OK 已应用 (备份: $BAK)。验证: 客户端访问 claude.ai，再看 journalctl -u skyline-box 是否命中 static-socks"
+  log "OK 已应用 (备份: $B)。验证: 客户端访问 claude.ai，再看 journalctl -u skyline-box 是否命中 static-socks"
 else
-  install -m 640 -o root -g xray "$BAK" "$CFG"; systemctl restart skyline-box; die "skyline-box 启动失败，已回滚"
+  install -m 640 -o root -g xray "$B/sing-box-config.json" "$CFG"; systemctl restart skyline-box; die "skyline-box 启动失败，已回滚（备份 $B）"
 fi

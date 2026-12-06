@@ -30,13 +30,51 @@ jq -e '.outbounds[0]|.tls.enabled==true and (.tls|has("insecure")|not) and (has(
 # 只模拟systemd就绪状态，不启动或安装主机服务。
 cat > "$T/bin/systemctl" <<'MOCK'
 #!/bin/bash
-case "$1" in is-active) exit "${MOCK_INACTIVE:-0}";; show) echo "${MOCK_INVOCATION:-current}";; *) exit 1;; esac
+cmd="$1"; shift || true
+unit="${@: -1}"
+case "$cmd" in
+  is-active)
+    case "$unit" in
+      skyline-box.service|skyline-box) exit "${MOCK_BOX_INACTIVE:-${MOCK_INACTIVE:-0}}";;
+      skyline-quick.service|skyline-quick) exit "${MOCK_QUICK_INACTIVE:-${MOCK_INACTIVE:-0}}";;
+      *) exit "${MOCK_INACTIVE:-0}";;
+    esac;;
+  show)
+    unit="$1"
+    case "$unit" in
+      skyline-box.service|skyline-box) echo "${MOCK_BOX_INVOCATION:-${MOCK_INVOCATION:-current}}";;
+      skyline-quick.service|skyline-quick) echo "${MOCK_QUICK_INVOCATION:-${MOCK_INVOCATION:-current}}";;
+      *) echo "${MOCK_INVOCATION:-current}";;
+    esac;;
+  *) exit 1;;
+esac
 MOCK
 chmod +x "$T/bin/systemctl"; export PATH="$T/bin:$PATH"
 jq -n --arg u "$WS_UUID" '{mode:"quick",hostname:"example.trycloudflare.com",uuid:$u,path:"/test-path",port:18080,ready:true,backend_invocation:"current",tunnel_invocation:"current"}' > "$WS_DIR/state.json"
 ws_ready
 if MOCK_INVOCATION=restarted ws_ready; then echo '失败：过期服务实例未被拒绝'; exit 1; fi
 if MOCK_INACTIVE=1 ws_ready; then echo '失败：已停服务未被拒绝'; exit 1; fi
+# --backend main：主进程 skyline-box 重启导致 InvocationID 变化时，只要 ws-backup 入站匹配且在运行，ws_ready() 必须仍通过；
+# 但 UUID/path/port 漂移、skyline-box 停止、或 quick 模式下 skyline-quick 重启则必须拒绝。
+WS_UUID="$WS_UUID" WS_PATH=/test-path WS_PORT=18080 WS_BACKUP_MODE=domain WS_HOSTNAME=proxy.example.com render_singbox_config > "$T/main-sb.json"
+export WS_MAIN_CONFIG="$T/main-sb.json"
+jq -n --arg u "$WS_UUID" '{mode:"domain",hostname:"proxy.example.com",uuid:$u,path:"/test-path",port:18080,ready:true,backend_unit:"skyline-box.service",backend_invocation:"old-box-id",tunnel_invocation:""}' > "$WS_DIR/state.json"
+MOCK_BOX_INVOCATION=new-box-id ws_ready
+MOCK_BOX_INVOCATION=new-box-id ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password TESTPASSWORD --out "$T/main-domain-clients" --quiet
+jq -e '[.outbounds[].type]==["hysteria2","vless"] and .outbounds[1].tag=="VLESS-WS"' "$T/main-domain-clients/singbox.json" >/dev/null
+jq -n --arg u "$WS_UUID" '{mode:"quick",hostname:"example.trycloudflare.com",uuid:$u,path:"/test-path",port:18080,ready:true,backend_unit:"skyline-box.service",backend_invocation:"old-box-id",tunnel_invocation:"current"}' > "$WS_DIR/state.json"
+MOCK_BOX_INVOCATION=new-box-id MOCK_QUICK_INVOCATION=current ws_ready
+if MOCK_BOX_INVOCATION=new-box-id MOCK_QUICK_INVOCATION=restarted ws_ready; then echo '失败：--backend main + quick 下隧道重启未被拒绝'; exit 1; fi
+if MOCK_BOX_INACTIVE=1 ws_ready; then echo '失败：skyline-box 未运行时未被拒绝'; exit 1; fi
+jq '(.inbounds[]|select(.tag=="ws-backup")|.users[0].uuid)="00000000-0000-4000-8000-000000000099"' "$T/main-sb.json" > "$T/main-bad-uuid.json"
+if WS_MAIN_CONFIG="$T/main-bad-uuid.json" ws_ready; then echo '失败：main 配置 WS UUID 漂移未被拒绝'; exit 1; fi
+jq '(.inbounds[]|select(.tag=="ws-backup")|.transport.path)="/other"' "$T/main-sb.json" > "$T/main-bad-path.json"
+if WS_MAIN_CONFIG="$T/main-bad-path.json" ws_ready; then echo '失败：main 配置 WS path 漂移未被拒绝'; exit 1; fi
+jq '(.inbounds[]|select(.tag=="ws-backup")|.listen_port)=18081' "$T/main-sb.json" > "$T/main-bad-port.json"
+if WS_MAIN_CONFIG="$T/main-bad-port.json" ws_ready; then echo '失败：main 配置 WS port 漂移未被拒绝'; exit 1; fi
+unset WS_MAIN_CONFIG
+# 还原 sidecar 用例以测试 quick 客户端与过期实例
+jq -n --arg u "$WS_UUID" '{mode:"quick",hostname:"example.trycloudflare.com",uuid:$u,path:"/test-path",port:18080,ready:true,backend_invocation:"current",tunnel_invocation:"current"}' > "$WS_DIR/state.json"
 ./gen-clients.sh --server-ip 203.0.113.10 --hy2-password TESTPASSWORD --out "$T/clients" --quiet
 jq -e '[.outbounds[].type]==["hysteria2","vless"] and .outbounds[1].tag=="VLESS-WS-QUICK-TEMP"' "$T/clients/singbox.json" >/dev/null
 grep -q '临时测试隧道' "$T/clients/openclash.yaml"

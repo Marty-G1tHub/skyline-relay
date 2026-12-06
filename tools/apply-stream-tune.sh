@@ -41,10 +41,10 @@ require_managed_install
 resolve_params
 XC=/usr/local/etc/sing-box/config.json
 T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT
-printf %s "$(render_singbox_config)" > "$T/sb.json"
+render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >"$T/sc.out" 2>&1 || { tail -5 "$T/sc.out" >&2; die "sing-box check 失败（未改动线上）"; }
 if grep -qi deprecated "$T/sc.out"; then cat "$T/sc.out" >&2; die "sing-box 配置含 deprecated 警告"; fi
-chown -R xray:xray /var/log/xray 2>/dev/null || true
+chown -R xray:xray /var/log/skyline 2>/dev/null || true
 log "渲染 + sing-box check 通过（STREAM_TUNE=$STREAM_TUNE TCP_TUNE=$TCP_TUNE RITHMIC_PIN=$RITHMIC_PIN）"
 TT_CUR=0; [ -e /etc/sysctl.d/99-skyline-tcp.conf ] && TT_CUR=1
 if [ "$TCP_TUNE" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-skyline-tcp.conf.tpl" > "$T/99-skyline-tcp.conf"; fi
@@ -55,7 +55,7 @@ if [ "$TCP_TUNE" = 0 ] && grep -qs '^net.ipv4.tcp_slow_start_after_idle=0' /etc/
   warn "旧版 /etc/sysctl.d/99-skyline-net.conf 里仍含 TCP 调优行：重跑 deploy-skyline.sh 会换成新模板（不含这些行）；或现在一并替换（--apply 时自动处理）"; TTCH=1
 fi
 # 只比较“非秘密”的结构：去掉用户/密钥后做规范化 diff
-strip_s() { jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id, .inbounds[].password, .inbounds[].obfs)' "$1"; }
+strip_s() { jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id, .inbounds[].password, .inbounds[].obfs, .outbounds[].password, .outbounds[].username)' "$1"; }
 SCH=0
 if ! cmp -s "$T/sb.json" "$XC"; then SCH=1; echo "== sing-box 将变化（已去掉秘密字段）:"; diff <(strip_s "$XC") <(strip_s "$T/sb.json") | grep -E '^[<>]' | cut -c1-160 | head -60 || true; fi
 # 秘密字段必须与线上一致（防止用错 secrets 渲染导致所有客户端失效）

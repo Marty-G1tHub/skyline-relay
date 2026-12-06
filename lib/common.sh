@@ -109,7 +109,7 @@ pick_random_ssh_port() {
 
 # ---------- 模板渲染 ----------
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
-TPL_VARS="WS_PORT HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE AI_CLASH_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP CLASH_LOOP_RULES CLASH_RITHMIC_GROUP CLASH_FAKEIP_EXTRA MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX"
+TPL_VARS="WS_PORT HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP CLASH_LOOP_RULES CLASH_RITHMIC_GROUP CLASH_FAKEIP_EXTRA MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX WARP_SOCKS_PORT WARP_CHECK_V6"
 render_tpl() { # template-file ; reads variables from environment
   local f="$1" c v val
   [ -r "$f" ] || die "模板不存在: $f"
@@ -198,7 +198,7 @@ render_singbox_config() { # -> stdout
   # 在子 shell 导出，避免污染调用方环境（否则 load_state 会把已导出的值压过 state.env）
   (
     export KIT_DIR SKYLINE_DIR CERT_DIR="$cert_dir" \
-      HY2_PASSWORD HY2_PORT DOMAIN FALLBACK_PORT SALAMANDER_PORT SALAMANDER_PASSWORD \
+      HY2_PASSWORD HY2_PORT DOMAIN FALLBACK_PORT SALAMANDER_PORT SALAMANDER_ENABLE SALAMANDER_PASSWORD \
       MASQ_MODE MASQ_URL ACCESS_LOG STREAM_TUNE UP_MBPS DOWN_MBPS \
       WARP_SOCKS_PORT \
       REALITY_ENABLE REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID REALITY_DEST REALITY_PORT \
@@ -215,18 +215,37 @@ render_ws_singbox_config() {
   SINGBOX_INBOUNDS=ws render_singbox_config
 }
 
+reality_pubkey_from_privkey() { # $1 = base64url(无填充) X25519 私钥 -> stdout 43 字符公钥
+  local priv="$1" b64 pad pub
+  need_cmd openssl
+  b64=$(printf '%s' "$priv" | tr -- '-_' '+/')
+  case $(( ${#b64} % 4 )) in
+    2) pad="==";;
+    3) pad="=";;
+    0) pad="";;
+    *) return 1;;
+  esac
+  pub=$( { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; printf '%s%s' "$b64" "$pad" | base64 -d; } \
+    | openssl pkey -inform DER -pubout -outform DER 2>/dev/null \
+    | tail -c 32 | base64 -w0 | tr '+/' '-_' | tr -d '=' )
+  [ ${#pub} -eq 43 ] || return 1
+  printf '%s\n' "$pub"
+}
+
 reality_keygen() { # 生成 REALITY_UUID / REALITY_PRIVATE_KEY / REALITY_PUBLIC_KEY / REALITY_SHORT_ID（仅当缺失；用 openssl，不依赖已安装 xray）
   local tmp
   [ -n "${REALITY_UUID:-}" ] || REALITY_UUID=$(cat /proc/sys/kernel/random/uuid)
   [ -n "${REALITY_SHORT_ID:-}" ] || REALITY_SHORT_ID=$(rand_hex 8)
-  if [ -z "${REALITY_PRIVATE_KEY:-}" ] || [ -z "${REALITY_PUBLIC_KEY:-}" ]; then
+  if [ -z "${REALITY_PRIVATE_KEY:-}" ]; then
     need_cmd openssl; tmp=$(mktemp)
     openssl genpkey -algorithm X25519 -out "$tmp" 2>/dev/null || { rm -f "$tmp"; die "openssl 生成 X25519 密钥失败"; }
     REALITY_PRIVATE_KEY=$(openssl pkey -in "$tmp" -outform DER | tail -c 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')
-    REALITY_PUBLIC_KEY=$(openssl pkey -in "$tmp" -pubout -outform DER | tail -c 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')
     rm -f "$tmp"
-    [ ${#REALITY_PRIVATE_KEY} -eq 43 ] && [ ${#REALITY_PUBLIC_KEY} -eq 43 ] || die "REALITY 密钥长度异常"
   fi
+  if [ -z "${REALITY_PUBLIC_KEY:-}" ]; then
+    REALITY_PUBLIC_KEY=$(reality_pubkey_from_privkey "$REALITY_PRIVATE_KEY") || die "openssl 推导 REALITY 公钥失败"
+  fi
+  [ ${#REALITY_PRIVATE_KEY} -eq 43 ] && [ ${#REALITY_PUBLIC_KEY} -eq 43 ] || die "REALITY 密钥长度异常"
 }
 
 # ---------- nftables / fail2ban / sshd 渲染 ----------
@@ -298,7 +317,7 @@ render_all() {
     render_tpl "$TPL_DIR/skyline-fq-tune.service.tpl" > "$out/etc/systemd/system/skyline-fq-tune.service"
     chmod 700 "$out/usr/local/sbin/skyline-fq-tune.sh"
   fi
-  # Salamander 冷备作为主进程的额外 HY2 入站写入同一份 config.json；nft 是否放行仍由 SALAMANDER_ENABLE 决定。
+  # Salamander 冷备作为主进程的额外 HY2 入站：仅当 SALAMANDER_PORT 非空且 SALAMANDER_ENABLE=1 时才写入 config.json 并由 nft 放行。
   if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
     render_route_monitor "$out/usr/local/sbin/skyline-route-monitor.sh" "$out/etc/systemd/system"
     chmod 700 "$out/usr/local/sbin/skyline-route-monitor.sh"
@@ -317,7 +336,11 @@ render_all() {
     render_tpl "$TPL_DIR/apt-52skyline-unattended.tpl"  > "$out/etc/apt/apt.conf.d/52skyline-unattended"
   fi
   # REALITY 作为主进程入站写入同一份 /usr/local/etc/sing-box/config.json，不再单独生成 sb-reality。
-  render_tpl "$TPL_DIR/warp-watchdog.sh.tpl"   > "$out/usr/local/sbin/warp-watchdog.sh"
+  local warp_check_v6=0
+  if [ "${GEMINI_EXIT:-direct}" = warp-v6 ] || [ "${GOOGLE_EXIT:-direct}" = warp-v6 ] || [ "${TRANSLATE_EXIT:-inherit}" = warp-v6 ]; then
+    warp_check_v6=1
+  fi
+  WARP_CHECK_V6="$warp_check_v6" render_tpl "$TPL_DIR/warp-watchdog.sh.tpl" > "$out/usr/local/sbin/warp-watchdog.sh"
   render_tpl "$TPL_DIR/warp-watchdog.service.tpl" > "$out/etc/systemd/system/warp-watchdog.service"
   render_tpl "$TPL_DIR/warp-watchdog.timer.tpl"   > "$out/etc/systemd/system/warp-watchdog.timer"
   render_tpl "$TPL_DIR/cert-reload.sh.tpl"     > "$out/root/skyline/cert-reload.sh"

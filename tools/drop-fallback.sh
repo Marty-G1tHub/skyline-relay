@@ -13,17 +13,25 @@ require_managed_install
 old="$FALLBACK_PORT"
 FALLBACK_PORT=""
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-printf %s "$(render_singbox_config)" > "$T/sb.json"
+render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >/dev/null 2>&1 || die "新配置 sing-box check 失败，未改动"
-BAK="$CFG.bak.$(date +%Y%m%d%H%M%S)"
-cp -p "$CFG" "$BAK"
+sed '/TEMP hysteria2 fallback/d' /etc/nftables.conf > "$T/nftables.conf"
+nft -c -f "$T/nftables.conf" || die "新 nftables 配置校验失败，未改动"
+B="/root/skyline-backup-dropfallback-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
+cp -a "$CFG" "$B/sing-box-config.json"
+cp -a "$STATE_FILE" "$B/state.env"
+cp -a /etc/nftables.conf "$B/nftables.conf"
+log "备份: $B"
 install -m 640 -o root -g xray "$T/sb.json" "$CFG"
-sed -i '/TEMP hysteria2 fallback/d' /etc/nftables.conf
-nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf
+install -m 644 "$T/nftables.conf" /etc/nftables.conf
+nft -f /etc/nftables.conf
 systemctl restart skyline-box; sleep 2
 if ! systemctl is-active --quiet skyline-box; then
-  install -m 640 -o root -g xray "$BAK" "$CFG"; systemctl restart skyline-box
-  die "skyline-box 启动失败，已回滚"
+  install -m 640 -o root -g xray "$B/sing-box-config.json" "$CFG"
+  install -m 644 "$B/nftables.conf" /etc/nftables.conf
+  nft -f /etc/nftables.conf || true
+  systemctl restart skyline-box
+  die "skyline-box 启动失败，已回滚（备份 $B）"
 fi
 save_state
 log "备用端口 UDP $old 已移除"; ss -lunp | grep -E ":(443|$old) " || true

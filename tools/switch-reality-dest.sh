@@ -71,13 +71,13 @@ check_dest "$H" || die "$H 未通过检查，不切换"
 SC=/usr/local/etc/sing-box/config.json
 REALITY_DEST="$H"; REALITY_DEST_BACKUP="$OLD"; resolve_params
 T=$(mktemp -d); chmod 700 "$T"; trap 'rm -rf "$T"' EXIT
-printf %s "$(render_singbox_config)" > "$T/sb.json"
+render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >"$T/sc" 2>&1 || { tail -5 "$T/sc" >&2; die "sing-box check 失败（未改动线上）"; }
 k='[.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id]'
 [ "$(jq -c "$k" "$SC")" = "$(jq -c "$k" "$T/sb.json")" ] || die "REALITY 用户/密钥与线上不一致，拒绝继续"
 echo "== 将把 REALITY 目标从 $OLD 切到 $H（server_name / handshake.server 变化；密钥不变）"
-diff <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id)' "$SC") \
-     <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id)' "$T/sb.json") | grep -E '^[<>]' || true
+diff <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id, .inbounds[].password, .inbounds[].obfs, .outbounds[].password, .outbounds[].username)' "$SC") \
+     <(jq -S 'del(.inbounds[].users, .inbounds[].tls.reality.private_key, .inbounds[].tls.reality.short_id, .inbounds[].password, .inbounds[].obfs, .outbounds[].password, .outbounds[].username)' "$T/sb.json") | grep -E '^[<>]' || true
 [ "$YES" = 1 ] || { log "未加 --yes：只预览，未改动。"; exit 0; }
 B="/root/skyline-backup-realitydest-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$SC" "$B/sing-box-config.json"; cp -a "$STATE_FILE" "$B/state.env"; log "备份: $B"

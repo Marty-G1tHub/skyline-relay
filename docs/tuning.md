@@ -41,10 +41,10 @@
 
 ## 5a. HY2 + Salamander 冷备（`--salamander-port` / `tools/salamander.sh`）
 
-- 独立服务 `xray-salamander`，独立配置 `/usr/local/etc/xray/salamander.json`：单个 hysteria 入站 + `finalmask` salamander 混淆，路由与出站（WARP 分流、fail-closed）与主 xray 完全一致；主 xray（HY2 443 / 备用端口 / 跳跃段）不受影响。
-- 默认端口建议 20443/udp。`--prepare` 只装配置与单元并生成混淆密码（存 secrets）：服务 disabled、端口无监听、nft 不放行。
-- **启用**：`/root/skyline/kit/tools/salamander.sh --enable`（校验 nft 无漂移 → `nft -c` → 备份 → 启动服务 → 确认 active 且 UDP 端口在监听 → 加载只多一条 UDP 放行的 nft → 确认 SSH 放行规则仍在 → 失败回滚；之后建议跑 verify-skyline.sh）。云面板防火墙另需放行该端口。
-- **停用**：`tools/salamander.sh --disable`（停服务、撤销那一条 nft 规则，配置保留）。
+- 真正冷备：以 `hy2-salamander` 入站形态并入主 `sing-box` 进程（`skyline-box`），仅在 `SALAMANDER_PORT` 非空**且** `SALAMANDER_ENABLE=1` 时写入 `/usr/local/etc/sing-box/config.json` 并由 nft 放行。
+- 默认端口建议 20443/udp。`--prepare` 只在 `state.env` / `secrets` 中保存端口并生成 40 位 hex 混淆密码（`SALAMANDER_ENABLE=0`）：不写入主配置、不在端口监听、nft 不放行、也不重启 `skyline-box`。
+- **启用**：`/root/skyline/kit/tools/salamander.sh --enable`（校验 nft 无漂移 → `nft -c` → 渲染主配置并 `sing-box check` → 备份 → 若配置变化或服务未运行则重启 `skyline-box` → 确认 `hy2-salamander` 在 UDP 端口监听 → 加载只多一条 UDP 放行的 nft → 确认 SSH 放行规则仍在 → 失败回滚；之后建议跑 `verify-skyline.sh`）。云面板防火墙另需放行该端口。
+- **停用**：`tools/salamander.sh --disable`（从主配置移出 `hy2-salamander`、按需重启 `skyline-box`、撤销那一条 nft 规则，保留 `SALAMANDER_PORT` 与混淆密码，随时可再 `--enable`；若主配置原本已无该入站且服务在运行，跳过重启避免无谓断流）。
 - 客户端：`gen-clients.sh` 在 `SALAMANDER_PORT` 非空时另出 `openclash-salamander.yaml` / `singbox-salamander.json` / `hy2-salamander.txt`（有 `--provider` 时还有 `<Provider>-hy2-salamander.*`），节点名带 `SALAMANDER-STANDBY`，文件头注明"冷备"；不会混进主配置，`--publish` 订阅也不发布。
 - 何时用：主 HY2 被 QoS/封锁（UDP 443 与跳跃段都差）时临时启用；Salamander 不是"不会被封"的保证，只是换一种流量外观。
 

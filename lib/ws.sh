@@ -21,7 +21,18 @@ ws_ready() {
   [[ "$WS_HOST" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ && "$WS_HOST" == *.* ]] || return 1
   WS_BACKEND_UNIT=$(jq -r '.backend_unit // "skyline-ws.service"' "$WS_DIR/state.json")
   systemctl is-active --quiet "$WS_BACKEND_UNIT" || return 1
-  [ "$(systemctl show "$WS_BACKEND_UNIT" -p InvocationID --value)" = "$(jq -r .backend_invocation "$WS_DIR/state.json")" ] || return 1
+  if [ "$WS_BACKEND_UNIT" = "skyline-box.service" ]; then
+    local sb_cfg="${WS_MAIN_CONFIG:-/usr/local/etc/sing-box/config.json}"
+    [ -r "$sb_cfg" ] || return 1
+    jq -e --arg u "$WS_UUID" --arg p "$WS_PATH" --argjson port "$WS_PORT" \
+      '[.inbounds[] | select(.tag=="ws-backup" and .type=="vless" and .listen_port==$port and ((.users[0].uuid // "")==$u) and ((.transport.path // "")==$p))] | length==1' \
+      "$sb_cfg" >/dev/null || return 1
+    if [ -z "${WS_MAIN_CONFIG:-}" ] && command -v ss >/dev/null 2>&1; then
+      ss -Hltn "sport = :$WS_PORT" | grep -q . || return 1
+    fi
+  else
+    [ "$(systemctl show "$WS_BACKEND_UNIT" -p InvocationID --value)" = "$(jq -r .backend_invocation "$WS_DIR/state.json")" ] || return 1
+  fi
   if [ "$WS_MODE" = quick ]; then
     [[ "$WS_HOST" =~ ^[a-z0-9-]+\.trycloudflare\.com$ ]] || return 1
     systemctl is-active --quiet skyline-quick.service || return 1

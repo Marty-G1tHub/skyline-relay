@@ -2,12 +2,12 @@
 # HY2 + Salamander 冷备（SALAMANDER_PORT / SALAMANDER_ENABLE）单独开关。
 # 冷备 = 主 sing-box 进程（skyline-box）中的额外 HY2 入站 hy2-salamander（finalmask salamander 混淆），
 #        跑在独立 UDP 端口；主 HY2 443 / 备用端口 / 跳跃段仍由同一进程承载。启用或关闭需短暂重启 skyline-box。
-# 默认 OFF：--prepare 只写入入站配置（nft 不放行），主节点被 QoS/封锁时再 --enable。
+# 默认 OFF：--prepare 只保存端口与混淆密码（不写入入站，nft 不放行），主节点被 QoS/封锁时再 --enable。
 # 用法（VPS 上 root）：
 #   tools/salamander.sh [--status]              当前状态（只读，默认）
 #   tools/salamander.sh --prepare [--port N]    准备冷备（默认端口 = state.env 的 SALAMANDER_PORT，未设则 20443）；生成混淆密码；不启用
-#   tools/salamander.sh --enable                重启 skyline-box 使冷备入站就绪 + nft 放行该 UDP 端口（先校验 nft 无漂移、nft -c、备份；失败自动回滚）
-#   tools/salamander.sh --disable               nft 撤销放行（配置保留，随时可再 --enable）
+#   tools/salamander.sh --enable                写入冷备入站并按需重启 skyline-box + nft 放行该 UDP 端口（先校验 nft 无漂移、nft -c、备份；失败自动回滚）
+#   tools/salamander.sh --disable               移除冷备入站并撤销 nft 放行（保留端口与密码，随时可再 --enable；配置未变跳过重启）
 # 启用/准备后在本地重新生成客户端（gen-clients.sh 会多出 *-hy2-salamander.yaml/.json/.txt 冷备节点）。不改 sshd；nft 只增删这一条规则。
 set -euo pipefail
 HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
@@ -64,7 +64,7 @@ if ! cmp -s "$T/nft.cur" /etc/nftables.conf; then
 fi
 nft -c -f "$T/nft.new" || die "nft -c 失败（未改动线上）"
 SALAMANDER_ENABLE=$WANT_EN
-printf %s "$(render_singbox_config)" > "$T/sb.json"
+render_singbox_config > "$T/sb.json"
 sing-box check -c "$T/sb.json" >"$T/ck.out" 2>&1 || { tail -5 "$T/ck.out" >&2; die "sing-box check 失败（未改动线上）"; }
 B="/root/skyline-backup-salamander-$(date +%Y%m%d-%H%M%S)"; install -d -m 700 "$B"
 cp -a "$STATE_FILE" "$B/state.env"; cp -a "$SECRETS_FILE" "$B/secrets" 2>/dev/null || true; cp -a /etc/nftables.conf "$B/nftables.conf"
@@ -78,11 +78,22 @@ rollback() {
   systemctl restart skyline-box >/dev/null 2>&1 || true
   die "$*（已回滚，备份 $B）"
 }
-chown -R xray:xray /var/log/xray 2>/dev/null || true
-install -m 640 -o root -g xray "$T/sb.json" "$SC"
+chown -R xray:xray /var/log/skyline 2>/dev/null || true
 ssh_ok() { nft list table inet skyline | grep -q "tcp dport $SSH_PORT ct state new accept"; }
-systemctl restart skyline-box; sleep 2
-systemctl is-active --quiet skyline-box || rollback "skyline-box 启动失败"
+NEED_RESTART=0
+if [ ! -f "$SC" ] || ! cmp -s "$T/sb.json" "$SC"; then
+  install -m 640 -o root -g xray "$T/sb.json" "$SC"
+  NEED_RESTART=1
+fi
+if ! systemctl is-active --quiet skyline-box; then
+  NEED_RESTART=1
+fi
+if [ "$NEED_RESTART" = 1 ]; then
+  systemctl restart skyline-box; sleep 2
+  systemctl is-active --quiet skyline-box || rollback "skyline-box 启动失败"
+else
+  log "主配置未变化且 skyline-box 运行中，跳过重启（不中断现有连接）"
+fi
 if [ "$WANT_EN" = 1 ]; then
   ss -Hlun "sport = :$SALAMANDER_PORT" | grep -q . || rollback "hy2-salamander 未监听 UDP $SALAMANDER_PORT"
   install -m 644 "$T/nft.new" /etc/nftables.conf; nft -f /etc/nftables.conf || rollback "nft -f 失败"

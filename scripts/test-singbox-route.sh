@@ -23,12 +23,18 @@ jq -e '([.route.rules[]|select(.outbound=="warp-v6" and ((.domain_suffix // [])|
 # inherit：没有独立 translate 直出，且 translate 被 google.com 覆盖
 jq -e '[.route.rules[]|select(((.domain_suffix // [])|index("translate.google.com")) and .outbound=="direct")]|length==0' "$B" >/dev/null && ok "送中机: 翻译 inherit，无独立 direct 规则" || bad "送中机翻译不应独立直出"
 # Gemini 规则必须在通用 Google 之前
-python3 - "$B" <<'PY' && ok "送中机: Gemini 规则排在通用 Google 之前" || bad "送中机规则顺序错误"
+python3 - "$B" <<'PY' && ok "送中机: Gemini 规则排在通用 Google 之前，且遵循 udp reject → tcp prefer_ipv6 → tcp warp-v6" || bad "送中机规则顺序错误"
 import json,sys
 rules=json.load(open(sys.argv[1]))["route"]["rules"]
 gi=next(i for i,r in enumerate(rules) if "gemini.google.com" in (r.get("domain_suffix") or []) and r.get("outbound")=="warp-v6")
 go=next(i for i,r in enumerate(rules) if "google.com" in (r.get("domain_suffix") or []) and r.get("outbound")=="warp-v6")
-raise SystemExit(0 if gi<go else 1)
+if not gi<go: raise SystemExit(1)
+for dom in ("gemini.google.com", "google.com"):
+    u=next(i for i,r in enumerate(rules) if dom in (r.get("domain_suffix") or []) and r.get("network")=="udp" and r.get("action")=="reject")
+    res=next(i for i,r in enumerate(rules) if dom in (r.get("domain_suffix") or []) and r.get("network")=="tcp" and r.get("action")=="resolve" and r.get("strategy")=="prefer_ipv6")
+    tcp=next(i for i,r in enumerate(rules) if dom in (r.get("domain_suffix") or []) and r.get("network")=="tcp" and r.get("outbound")=="warp-v6")
+    if not (u < res < tcp): raise SystemExit(1)
+raise SystemExit(0)
 PY
 jq -e '([.route.rules[]|select(.outbound=="direct")|(.domain_suffix // [])[]]|index("rithmic.com")!=null) and ([.route.rules[]|select(.outbound=="direct" and has("ip_cidr"))|.ip_cidr|length]|max>=23)' "$B" >/dev/null && ok "送中机: Rithmic 23 网段 + 域名钉死 direct" || bad "送中机 Rithmic 钉死"
 scripts/check-rendered-singbox.sh "$B" && ok "sing-box check: 送中机方案 B" || bad "sing-box check: 送中机方案 B"

@@ -291,7 +291,7 @@ echo "== sing-box 出口参数矩阵"
 
 echo "== 调优/冷备/监测选项（tuning-research 2026-10：fq / BBR / 随机跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测）"
 DR() { HY2_PASSWORD=fixedfixedfixedfixed ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --hop-range 25000-29999 "$@"; }
-TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 Salamander 入站）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
+TA="$T/tun"; DR --fq-flow-limit 1000 --salamander-port 20443 --route-monitor --monitor-targets 198.51.100.1,198.51.100.2 --reality-dest-backup www.example.com --hop-interval 20-60 --render-dir "$TA" >"$T/tun.o" 2>&1 && ok "dry-run: 全部新选项（含 Salamander 准备状态）" || { bad "dry-run: 全部新选项"; tail -8 "$T/tun.o"; }
 grep -q 'sing-box check OK' "$T/tun.o" && ok "dry-run 对主配置跑了 sing-box check" || skip "sing-box 未安装或未输出 check OK"
 for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service usr/local/sbin/skyline-route-monitor.sh etc/systemd/system/skyline-route-monitor.service etc/systemd/system/skyline-route-monitor.timer; do
   [ -f "$TA/$f" ] && ok "渲染: $f" || bad "缺少渲染: $f"
@@ -299,12 +299,14 @@ done
 for f in skyline-fq-tune.service skyline-route-monitor.timer; do [ -e "$T/r1/etc/systemd/system/$f" ] && bad "默认不应渲染 $f" || ok "默认: 无 $f（新选项默认关闭）"; done
 grep -q '^LIMIT=1000$' "$TA/usr/local/sbin/skyline-fq-tune.sh" && grep -q '^ExecStop=/usr/local/sbin/skyline-fq-tune.sh reset$' "$TA/etc/systemd/system/skyline-fq-tune.service" && grep -q '^After=network-online.target' "$TA/etc/systemd/system/skyline-fq-tune.service" && ok "fq: LIMIT=1000、After=network-online、ExecStop 恢复 100" || bad "fq 渲染内容"
 SJ="$TA/usr/local/etc/sing-box/config.json"
-jq -e '[.inbounds[]|select(.tag=="hy2-salamander")|.listen_port==20443 and .obfs.type=="salamander" and (.obfs.password|length==40)]|all(.)' "$SJ" >/dev/null && ok "主配置含 hy2-salamander@20443 + obfs salamander" || bad "Salamander 入站"
-jq -e '[.inbounds[]|select(.tag=="hy2-in")|has("obfs")]|all(.==false)' "$SJ" >/dev/null && ok "主 HY2 入站不含 salamander 混淆" || bad "主 HY2 被加了混淆"
+jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length==0' "$SJ" >/dev/null && ok "Salamander 准备状态 (SALAMANDER_ENABLE=0): 主配置不渲染 hy2-salamander 入站" || bad "SALAMANDER_ENABLE=0 时不应写入入站"
 [ ! -e "$TA/etc/systemd/system/xray-salamander.service" ] && ok "不再渲染独立 xray-salamander 服务" || bad "仍渲染了 xray-salamander.service"
 grep -q 'dport 20443' "$TA/etc/nftables.conf" && bad "SALAMANDER_ENABLE=0 时 nft 不应放行 20443" || ok "冷备默认: nft 不放行 UDP 20443"
-DR --salamander-port 20443 --salamander-enable --render-dir "$T/tun2" >"$T/tun2.o" 2>&1 && grep -q 'udp dport 20443 accept' "$T/tun2/etc/nftables.conf" && ok "--salamander-enable: nft 放行 UDP 20443" || bad "--salamander-enable nft"
-diff <(grep -v 'dport 20443' "$T/tun2/etc/nftables.conf") "$TA/etc/nftables.conf" >/dev/null && ok "启用冷备只多出一条 nft 规则（SSH 等其余规则不变）" || bad "启用冷备改动了其它 nft 规则"
+DR --salamander-port 20443 --salamander-enable --render-dir "$T/tun_sal" >"$T/tun_sal.o" 2>&1 && grep -q 'udp dport 20443 accept' "$T/tun_sal/etc/nftables.conf" && ok "--salamander-enable: nft 放行 UDP 20443" || bad "--salamander-enable nft"
+jq -e '[.inbounds[]|select(.tag=="hy2-salamander")|.listen_port==20443 and .obfs.type=="salamander" and (.obfs.password|length==40)]|all(.)' "$T/tun_sal/usr/local/etc/sing-box/config.json" >/dev/null && ok "启用状态 (SALAMANDER_ENABLE=1): 主配置含 hy2-salamander@20443 + obfs salamander" || bad "Salamander 入站"
+jq -e '[.inbounds[]|select(.tag=="hy2-in")|has("obfs")]|all(.==false)' "$T/tun_sal/usr/local/etc/sing-box/config.json" >/dev/null && ok "主 HY2 入站不含 salamander 混淆" || bad "主 HY2 被加了混淆"
+diff <(grep -v 'dport 20443' "$T/tun_sal/etc/nftables.conf") "$TA/etc/nftables.conf" >/dev/null && ok "启用冷备只多出一条 nft 规则（SSH 等其余规则不变）" || bad "启用冷备改动了其它 nft 规则"
+grep -q 'cmp -s "\$T/sb.json" "\$SC"' tools/salamander.sh && ok "salamander.sh: 配置未变跳过重启 (cmp -s)" || bad "salamander.sh 缺少 cmp -s 跳过重启逻辑"
 grep -q '^OnCalendar=\*-\*-\* 21:00:00 Asia/Shanghai$' "$TA/etc/systemd/system/skyline-route-monitor.timer" && grep -q '^TARGETS="198.51.100.1 198.51.100.2"$' "$TA/usr/local/sbin/skyline-route-monitor.sh" && grep -q '^KEEP=30$' "$TA/usr/local/sbin/skyline-route-monitor.sh" && ok "回程监测: 21:00 北京时间、目标、保留 30 天" || bad "回程监测渲染"
 grep -q '^Nice=10' "$TA/etc/systemd/system/skyline-route-monitor.service" && grep -q 'IOSchedulingClass=idle' "$TA/etc/systemd/system/skyline-route-monitor.service" && ok "回程监测: 低优先级（Nice 10 + idle IO）" || bad "回程监测优先级"
 grep -q '^NEXTTRACE_BIN_SHA256_AMD64=[0-9a-f]\{64\}$' config/versions.env && grep -q '^NEXTTRACE_URL_AMD64=https://github.com/nxtrace/NTrace-core/releases/download/v' config/versions.env && ok "versions.env: nexttrace 官方 release + sha256 钉死" || bad "versions.env 缺 nexttrace 钉死"
@@ -518,6 +520,94 @@ mkdir -p "$T/tidy-managed"; printf 'SKYLINE_SCHEMA=2\n' > "$T/tidy-managed/state
 SKYLINE_DIR="$T/tidy-managed" TIDY_ROOT="$D" TIDY_SKYLINE_DIR="$D/skyline" tools/tidy-backups.sh --check >/dev/null 2>&1 && [ "$(ls -d "$D"/skyline-backup-* | wc -l)" = 5 ] && ok "tidy-backups --check 不删除" || bad "tidy-backups --check 改动了文件"
 SKYLINE_DIR="$T/tidy-managed" TIDY_ROOT="$D" TIDY_SKYLINE_DIR="$D/skyline" tools/tidy-backups.sh --apply >/dev/null 2>&1
 [ ! -e "$D/skyline-backup-routemon-20261030-010000" ] && [ -e "$D/skyline-backup-routemon-20261030-040000" ] && [ -e "$D/skyline-backup-audit-20261001-000000" ] && [ "$(ls "$D/skyline" | wc -l)" = 3 ] && [ ! -e "$D/skyline/kit-prev-1.tgz" ] && [ "$(stat -c %a "$D/skyline/kit-prev-5.tgz")" = 600 ] && ok "tidy-backups: 每类留最新 3 份、audit 永远保留、权限收紧 600" || bad "tidy-backups 行为"
+
+echo "== v2.1.0 回归 (A1-A9)"
+# A1: render_singbox_config 与 render_all 末尾换行一致、5 个工具无 printf %s 截断、无 /var/log/xray、diff 脱敏 outbounds
+( export SKYLINE_DIR="$T/gw0d"; mkdir -p "$T/gw0d"; . ./lib/common.sh
+  SERVER_IP=203.0.113.10; SSH_PORT=40022; HY2_PASSWORD=fixedfixedfixedfixed; REALITY_ENABLE=0; FALLBACK_PORT=""; HOP_RANGE=""; WS_BACKUP_MODE=off; SSH_TRANSITION=0
+  resolve_params
+  render_singbox_config > "$T/direct-sb.json"
+  render_all "$T/direct-all" ) >/dev/null 2>&1
+cmp -s "$T/direct-sb.json" "$T/direct-all/usr/local/etc/sing-box/config.json" && [ "$(tail -c1 "$T/direct-sb.json" | wc -l)" = 1 ] && ok "A1: render_singbox_config 保留尾换行且与 render_all 逐字节相等" || bad "A1: render_singbox_config 换行/字节不一致"
+a1_tools=(tools/apply-stream-tune.sh tools/drop-fallback.sh tools/salamander.sh tools/set-static-socks.sh tools/switch-reality-dest.sh)
+if ! grep -q 'printf %s "\$(render_singbox_config)"' "${a1_tools[@]}"; then
+  ok "A1: 5 个维护工具不再用 printf %s 剥离换行符"
+else
+  bad "A1: 仍有维护工具使用 printf %s"
+fi
+if ! grep -q '/var/log/xray' tools/apply-stream-tune.sh tools/salamander.sh; then
+  ok "A1: apply-stream-tune / salamander 不再引用 /var/log/xray"
+else
+  bad "A1: 仍引用 /var/log/xray"
+fi
+grep -q '\.outbounds\[\]\.password' tools/apply-stream-tune.sh && grep -q '\.outbounds\[\]\.username' tools/apply-stream-tune.sh && \
+  grep -q '\.outbounds\[\]\.password' tools/switch-reality-dest.sh && grep -q '\.outbounds\[\]\.username' tools/switch-reality-dest.sh && \
+  ok "A1: apply-stream-tune / switch-reality-dest diff 脱敏含 outbounds 凭据" || bad "A1: diff 脱敏缺少 outbounds 凭据"
+
+# A3: rotate-secrets.sh 覆盖 Salamander + WS 凭据轮换与恢复
+bash -n tools/rotate-secrets.sh && grep -q 'SALAMANDER_PASSWORD=' tools/rotate-secrets.sh && grep -q 'WS_UUID=' tools/rotate-secrets.sh && \
+  grep -q 'WS_PATH=' tools/rotate-secrets.sh && grep -q 'ws-state\.json' tools/rotate-secrets.sh && \
+  ok "A3: rotate-secrets.sh 覆盖 Salamander + WS 轮换与备份还原" || bad "A3: rotate-secrets.sh 结构缺失"
+
+# A4: 备份收口至 /root/skyline-backup-* 且 cleanup-stale/verify 扫 *.bak.* + sing-box
+if ! grep -q '\$CFG\.bak\.' tools/drop-fallback.sh tools/set-static-socks.sh && \
+   grep -q '/root/skyline-backup-dropfallback-' tools/drop-fallback.sh && \
+   grep -q '/root/skyline-backup-staticsocks-' tools/set-static-socks.sh && \
+   grep -q '/usr/local/etc/sing-box' tools/cleanup-stale.sh && \
+   grep -q '\*\.bak\.\*' tools/cleanup-stale.sh && grep -q '\*\.bak\.\*' verify-skyline.sh; then
+  ok "A4: 备份目录收口且陈旧副本扫描含 sing-box 与 *.bak.*"
+else
+  bad "A4: 陈旧备份收口/扫描规则缺失"
+fi
+
+# A5: skyline-box.service 沙箱收紧
+SB_SVC="$T/r9/etc/systemd/system/skyline-box.service"
+if ! grep -qE 'CAP_NET_ADMIN|CAP_NET_RAW' "$SB_SVC" && \
+   grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' "$SB_SVC" && \
+   grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "$SB_SVC" && \
+   grep -qx 'ProtectSystem=strict' "$SB_SVC" && \
+   grep -qx 'ReadWritePaths=-/var/log/skyline' "$SB_SVC" && \
+   grep -qx 'ProtectHome=true' "$SB_SVC" && \
+   grep -qx 'PrivateTmp=true' "$SB_SVC" && \
+   grep -qx 'PrivateDevices=true' "$SB_SVC" && \
+   grep -qx 'ProtectKernelTunables=true' "$SB_SVC" && \
+   grep -qx 'ProtectKernelModules=true' "$SB_SVC" && \
+   grep -qx 'ProtectControlGroups=true' "$SB_SVC" && \
+   grep -qx 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK' "$SB_SVC"; then
+  ok "A5: skyline-box.service 已收紧权限并补齐沙箱指令"
+else
+  bad "A5: skyline-box.service 沙箱断言失败"
+fi
+
+# A7: warp-watchdog 渲染与行为结构校验
+WD_DEF="$T/r1/usr/local/sbin/warp-watchdog.sh"
+WD_V6="$T/gw/usr/local/sbin/warp-watchdog.sh"
+if bash -n "$WD_DEF" && bash -n "$WD_V6" && \
+   grep -q 'PROXY_PORT="40000"' "$WD_DEF" && grep -q 'CHECK_V6="0"' "$WD_DEF" && \
+   grep -q 'CHECK_V6="1"' "$WD_V6" && grep -q 'flock -n 9' "$WD_DEF" && \
+   grep -q 'https://www.cloudflare.com/cdn-cgi/trace' "$WD_DEF" && \
+   grep -q 'systemctl restart warp-svc' "$WD_DEF"; then
+  ok "A7: warp-watchdog 模板渲染（端口/v6 标志/flock/trace/升级恢复）通过"
+else
+  bad "A7: warp-watchdog 渲染校验失败"
+fi
+
+# A8: 纯 openssl 公钥推导与 verify-skyline.sh WS 脱敏
+( . ./lib/common.sh; unset REALITY_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID
+  reality_keygen; got=$(reality_pubkey_from_privkey "$REALITY_PRIVATE_KEY")
+  [ -n "$got" ] && [ "$got" = "$REALITY_PUBLIC_KEY" ] ) && ok "A8: pure-openssl 公钥推导与 reality_keygen 一致" || bad "A8: 公钥推导失败"
+if ! grep -q 'xray x25519' verify-skyline.sh && grep -q 'WS_UUID' verify-skyline.sh && grep -q 'WS_PATH' verify-skyline.sh; then
+  ok "A8: verify-skyline.sh 已移除 xray 依赖并脱敏 WS 凭据"
+else
+  bad "A8: verify-skyline.sh 断言失败"
+fi
+
+# A9: 清理 AI_CLASH_RULE 死代码
+if ! grep -q 'AI_CLASH_RULE' gen-clients.sh lib/common.sh; then
+  ok "A9: gen-clients.sh / lib/common.sh 已移除 AI_CLASH_RULE"
+else
+  bad "A9: 仍残留 AI_CLASH_RULE"
+fi
 
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }

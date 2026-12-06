@@ -20,6 +20,16 @@ done
 # 先停掉可能被这次回滚删掉的单元，避免 unit 文件先消失后无法 disable。
 if grep -qsE 'sing-box-reality/config.json|sb-reality.service' "$SKYLINE_DIR/backup/$1/created.list" 2>/dev/null; then systemctl disable --now sb-reality >/dev/null 2>&1 || systemctl stop sb-reality >/dev/null 2>&1 || true; fi
 if grep -qsE 'skyline-box.service|/usr/local/etc/sing-box/config.json' "$SKYLINE_DIR/backup/$1/created.list" 2>/dev/null; then systemctl stop skyline-box >/dev/null 2>&1 || true; fi
+# 新建的可选单元先停用再删文件，避免 unit 已删后无法 disable。
+if [ -s "$SKYLINE_DIR/backup/$1/created.list" ]; then
+  while read -r nf; do
+    case "$(basename "$nf")" in
+      skyline-fq-tune.service|skyline-rps.service|skyline-route-monitor.timer|skyline-route-monitor.service|skyline-sub.service|skyline-cert-check.timer|skyline-cert-check.service|warp-watchdog.timer|warp-watchdog.service|skyline-ws.service|skyline-quick.service)
+        systemctl disable --now "$(basename "$nf")" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done < "$SKYLINE_DIR/backup/$1/created.list"
+fi
 # 这次部署“新建”的文件（备份里没有旧版本）：删除，回到部署前的状态
 if [ -s "$SKYLINE_DIR/backup/$1/created.list" ]; then
   while read -r nf; do case "$nf" in /usr/local/etc/xray/config.json|/usr/local/etc/sing-box/config.json) continue;; esac; [ -f "$nf" ] && { echo "删除新建文件 $nf"; rm -f "$nf"; }; done < "$SKYLINE_DIR/backup/$1/created.list"

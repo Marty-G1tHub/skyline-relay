@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# 生成 AI “目的 IP 兜底”清单 $SKYLINE_DIR/ai-ips.txt（AI_IP_RULES=1 时被 xray 路由规则使用）。
-# 只解析“专属”AI 域名（OpenAI / Anthropic）；Google/Gemini 等共享前端 IP 不放进去（否则会把大量 Google 流量误引到 WARP）。
-# 只写精确 /32、/128（不写整段 CDN 网段）。IP 会漂移：建议配合 cron 周更，或每次变更后重跑并 deploy-skyline.sh。
+# 已弃用 / 实验性、不推荐：生成 AI 目的 IP 兜底清单（Cloudflare 共享 Anycast IP 易误伤普通站点）。
+# 只解析 Anthropic/Claude 专属域名。共享前端 IP 不放进去。
+# 只写精确 /32、/128（不写整段 CDN 网段）。IP 会漂移：建议每次变更后重跑并 deploy-skyline.sh。
 #   tools/gen-ai-ips.sh [--print]
 set -euo pipefail
 # shellcheck source=lib/common.sh
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/common.sh"
+warn "已弃用/实验性、不推荐：Cloudflare 共享 Anycast IP 易误伤普通站点"
 [ "${1:-}" = --print ] || require_managed_install
 OUT="${AI_IPS_FILE:-$SKYLINE_DIR/ai-ips.txt}"
-DOMS="api.openai.com chatgpt.com chat.openai.com auth.openai.com cdn.oaistatic.com files.oaiusercontent.com api.anthropic.com claude.ai console.anthropic.com statsig.anthropic.com"
+DOMS="api.anthropic.com claude.ai console.anthropic.com statsig.anthropic.com"
 tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
 for d in $DOMS; do
   for t in A AAAA; do

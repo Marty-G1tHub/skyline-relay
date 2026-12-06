@@ -21,8 +21,8 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT RPS_TUNE HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME WS_PORT WS_BACKEND GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT CLEAN_LANDING"
-SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD WS_UUID WS_PATH"
+STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT RPS_TUNE HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME WS_PORT GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT"
+SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD WS_UUID WS_PATH CLEAN_LANDING"
 
 load_state() {
   local v saved=""
@@ -36,8 +36,11 @@ load_state() {
     grep -q '^RITHMIC_PIN=' "$STATE_FILE" || RITHMIC_PIN=1
     grep -q '^TCP_TUNE=' "$STATE_FILE" || TCP_TUNE=1
   fi
+  # 旧版把 CLEAN_LANDING 写在 state.env。secrets 未定义或为空时保留该非空值，下次 save_state 会只写入 secrets。
+  local _cl_legacy="${CLEAN_LANDING:-}"
   # shellcheck source=/dev/null
   [ -r "$SECRETS_FILE" ] && . "$SECRETS_FILE"
+  if [ -z "${CLEAN_LANDING:-}" ] && [ -n "$_cl_legacy" ]; then CLEAN_LANDING="$_cl_legacy"; fi
   for v in $saved; do eval "$v=\${_keep_$v}"; done
   return 0
 }
@@ -81,6 +84,126 @@ install_target_guard() {
 # ---------- 小工具 ----------
 need_cmd() { command -v "$1" >/dev/null 2>&1 || die "缺少命令: $1"; }
 is_valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+# 拒绝会破坏 JSON / YAML / hy2 URI 权威段的字符，以及空白和控制字符。放行十六进制、字母数字与 - _
+is_safe_secret() {
+  local s="$1" c
+  [ -n "$s" ] || return 1
+  [[ "$s" == *[![:graph:]]* ]] && return 1
+  for c in '"' "'" '\' '@' '#' '?' '&' '/' ':'; do
+    [[ "$s" == *"$c"* ]] && return 1
+  done
+  return 0
+}
+# noble 使用 WARP_DEB_SHA256_AMD64；其它代号使用 WARP_DEB_SHA256_AMD64_<大写代号>。未钉死时输出空行。
+warp_pinned_deb_sha256() {
+  local cn="${1:-${OS_CODENAME:-}}" up var
+  [ -n "$cn" ] || return 0
+  if [ "$cn" = noble ]; then
+    printf '%s\n' "${WARP_DEB_SHA256_AMD64:-}"
+    return 0
+  fi
+  up="${cn^^}"
+  var="WARP_DEB_SHA256_AMD64_${up}"
+  printf '%s\n' "${!var:-}"
+}
+
+# 从一份 sing-box JSON 反推 TCP 出口。$2 必须是规则 domain_suffix / domain 数组里的精确元素。
+infer_tcp_outbound() { # $1=config.json $2=domain
+  jq -r --arg d "$2" '
+    [ .route.rules[]?
+      | select(((.domain_suffix // []) | index($d)) or ((.domain // []) | index($d)))
+      | select(.outbound == "warp-v6" or .outbound == "warp" or .outbound == "landing" or .outbound == "direct")
+      | select(.network == null or .network == "tcp")
+      | .outbound
+    ] | if length == 0 then "direct" else .[0] end
+  ' "$1"
+}
+
+infer_quic_reject() { # $1=config.json → global|google|off
+  jq -r '
+    if any(.route.rules[]?; .network == "udp" and .port == 443 and .action == "reject"
+           and ((.domain_suffix // []) | length == 0) and ((.domain // []) | length == 0))
+    then "global"
+    elif any(.route.rules[]?; .network == "udp" and .port == 443 and .action == "reject"
+             and (((( .domain_suffix // []) | length) > 0) or (((.domain // []) | length) > 0)))
+    then "google"
+    else "off"
+    end
+  ' "$1"
+}
+
+infer_ipv4_only_direct() { # $1=config.json → on|off
+  jq -r '
+    if any(.route.rules[]?; .ip_version == 6 and .action == "reject"
+           and ((.domain_suffix // []) | length == 0) and ((.domain // []) | length == 0)
+           and ((.ip_cidr // []) | length == 0))
+       or any(.outbounds[]?; .tag == "direct" and .domain_resolver.strategy == "ipv4_only")
+    then "on" else "off" end
+  ' "$1"
+}
+
+# 从 state.json 和/或主配置 ws-backup 入站反推。四行：mode port uuid path。都没有时 mode=off。
+infer_ws_snapshot() {
+  local cfg="${1:-}" st="${2:-}" mode="" port="" uuid="" path=""
+  if [ -n "$st" ] && [ -r "$st" ]; then
+    mode=$(jq -r '.mode // empty' "$st")
+    port=$(jq -r '.port // empty' "$st")
+    uuid=$(jq -r '.uuid // empty' "$st")
+    path=$(jq -r '.path // empty' "$st")
+  fi
+  if [ -n "$cfg" ] && [ -r "$cfg" ] && jq -e '[.inbounds[]?|select(.tag=="ws-backup")]|length>=1' "$cfg" >/dev/null 2>&1; then
+    [ -n "$port" ] || port=$(jq -r '.inbounds[]|select(.tag=="ws-backup")|.listen_port // empty' "$cfg")
+    [ -n "$uuid" ] || uuid=$(jq -r '.inbounds[]|select(.tag=="ws-backup")|.users[0].uuid // empty' "$cfg")
+    [ -n "$path" ] || path=$(jq -r '.inbounds[]|select(.tag=="ws-backup")|.transport.path // empty' "$cfg")
+    [ -n "$mode" ] || mode=quick
+  fi
+  [ -n "$mode" ] || mode=off
+  printf '%s\n' "$mode" "$port" "$uuid" "$path"
+}
+
+# 有 landing 出站时还原 socks5 URL（用户名口令按字面拼回）；没有则空行。
+infer_clean_landing() {
+  [ -r "${1:-}" ] || return 0
+  jq -r '
+    first(.outbounds[]? | select(.tag=="landing") | . as $o |
+      "socks5://"
+      + (if ($o.username // "") != "" then ($o.username + ":" + ($o.password // "") + "@") else "" end)
+      + $o.server + ":" + ($o.server_port|tostring)
+    ) // empty
+  ' "$1"
+}
+
+# 把 diff / 日志里的凭据换成占位符。按字面量替换，避免值中的 / 或正则字符破坏 sed。
+mask_text() {
+  HY2_PASSWORD="${HY2_PASSWORD:-}" \
+  SALAMANDER_PASSWORD="${SALAMANDER_PASSWORD:-}" \
+  WS_UUID="${WS_UUID:-}" \
+  WS_PATH="${WS_PATH:-}" \
+  REALITY_PRIVATE_KEY="${REALITY_PRIVATE_KEY:-}" \
+  REALITY_UUID="${REALITY_UUID:-}" \
+  REALITY_SHORT_ID="${REALITY_SHORT_ID:-}" \
+  CLEAN_LANDING="${CLEAN_LANDING:-}" \
+  python3 -c '
+import os, sys, re
+data = sys.stdin.read()
+def lit(val, token):
+    global data
+    if val:
+        data = data.replace(val, token)
+lit(os.environ.get("HY2_PASSWORD", ""), "<HY2_PASSWORD>")
+lit(os.environ.get("SALAMANDER_PASSWORD", ""), "<SALAMANDER_PASSWORD>")
+lit(os.environ.get("WS_UUID", ""), "<WS_UUID>")
+lit(os.environ.get("WS_PATH", ""), "<WS_PATH>")
+lit(os.environ.get("CLEAN_LANDING", ""), "<CLEAN_LANDING>")
+for key in ("REALITY_PRIVATE_KEY", "REALITY_UUID", "REALITY_SHORT_ID"):
+    lit(os.environ.get(key, ""), "<masked>")
+data = re.sub(r"socks5://[^@\s]+@", "socks5://<masked>@", data)
+data = re.sub(r"\"pass\": \"[^\"]*\"", "\"pass\": \"<masked>\"", data)
+data = re.sub(r"\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"", "\"\\1\": \"<masked>\"", data)
+data = re.sub(r"^([ \t]*[-+ ]?[ \t]*)\"[0-9a-f]{16}\",?$", "\\1\"<masked>\"", data, flags=re.M)
+sys.stdout.write(data)
+'
+}
 is_private_ip() { [[ "$1" =~ ^(10\.|127\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 rand_hex() { openssl rand -hex "$1"; }
 rand_token() { openssl rand -base64 24 | tr '+/' '-_' | tr -d '=\n'; }   # 32 字符，192 bit
@@ -111,14 +234,16 @@ pick_random_ssh_port() {
 # 占位符形如 @@VAR@@。值为空且该行只有占位符 → 整行删除。渲染后仍有 @@X@@ → 失败。
 TPL_VARS="WS_PORT HY2_PASSWORD HY2_PORT CERT_DIR DOMAIN SSH_PORT SSH_PORTS_CSV SSH_LEGACY_LINE NFT_SSH_RULES NFT_FALLBACK_RULE NFT_EXTRA_RULES SERVER_IP NODE_NAME CLASH_UP CLASH_DOWN SB_UP SB_DOWN SNI_DIRECT_RULE HY2_AUTHORITY SUB_TOKEN SUB_ROOT NFT_HOP_BLOCK CERT_ALERT_DAYS REALITY_DEST CLASH_EXTRA_PROXIES CLASH_EXTRA_NAMES CLASH_RITHMIC_RULES FQ_FLOW_LIMIT CLASH_OBFS CLASH_OBFS_PW CLASH_HEADER_NOTE MONITOR_TARGETS_SP MONITOR_CALENDAR MONITOR_KEEP_DAYS SALAMANDER_PORT CLASH_AUTO_NAME_LINE CLASH_AUTO_GROUP CLASH_LOOP_RULES CLASH_RITHMIC_GROUP CLASH_FAKEIP_EXTRA MONITOR_NT_GEO MONITOR_RANDOM_DELAY_LINE JOURNAL_MAX WARP_SOCKS_PORT WARP_CHECK_V6"
 render_tpl() { # template-file ; reads variables from environment
-  local f="$1" c v val
-  [ -r "$f" ] || die "模板不存在: $f"
+  local f="$1" c v val _had_psr=0
+  if shopt -q patsub_replacement 2>/dev/null; then _had_psr=1; shopt -u patsub_replacement; fi
+  [ -r "$f" ] || { [ "$_had_psr" = 1 ] && shopt -s patsub_replacement; die "模板不存在: $f"; }
   c=$(cat "$f"; printf x); c=${c%x}
   for v in $TPL_VARS; do
     [[ "$c" == *"@@$v@@"* ]] || continue
     val="${!v-}"
     if [ -z "$val" ]; then c=${c//@@$v@@/__SKYLINE_DELETE_LINE__}; else c=${c//@@$v@@/$val}; fi
   done
+  [ "$_had_psr" = 1 ] && shopt -s patsub_replacement
   c=$(printf '%s' "$c" | grep -v '^[[:space:]]*__SKYLINE_DELETE_LINE__[[:space:]]*$' || true)
   if printf '%s' "$c" | grep -q '@@[A-Z_0-9]*@@' && [ "${RENDER_KEEP_PLACEHOLDERS:-0}" != 1 ]; then
     die "模板 $f 渲染后仍有未替换占位符: $(printf '%s' "$c" | grep -o '@@[A-Z_0-9]*@@' | sort -u | tr '\n' ' ')"
@@ -309,6 +434,7 @@ render_all() {
   render_sshd_dropin                           > "$out/etc/ssh/sshd_config.d/10-skyline-port.conf"
   render_tpl "$TPL_DIR/skyline-box.service.tpl" > "$out/etc/systemd/system/skyline-box.service"
   render_tpl "$TPL_DIR/logrotate-skyline-box.tpl" > "$out/etc/logrotate.d/skyline-box"
+  render_tpl "$TPL_DIR/logrotate-skyline-acme.tpl" > "$out/etc/logrotate.d/skyline-acme"
   render_tpl "$TPL_DIR/sysctl-99-bbr.conf.tpl" > "$out/etc/sysctl.d/99-bbr.conf"
   render_tpl "$TPL_DIR/sysctl-99-skyline-net.conf.tpl" > "$out/etc/sysctl.d/99-skyline-net.conf"
   if [ "${TCP_TUNE:-0}" = 1 ]; then render_tpl "$TPL_DIR/sysctl-99-skyline-tcp.conf.tpl" > "$out/etc/sysctl.d/99-skyline-tcp.conf"; fi
@@ -392,7 +518,6 @@ resolve_params() { # 在 load_state 之后调用
   : "${WS_BACKUP_MODE:=off}"
   : "${WS_HOSTNAME:=}"
   : "${WS_PORT:=18080}"
-  : "${WS_BACKEND:=auto}"            # auto|main|sidecar；新装默认把 WS 放进主进程
   : "${GEMINI_EXIT:=direct}"
   : "${GOOGLE_EXIT:=direct}"
   : "${TRANSLATE_EXIT:=inherit}"
@@ -468,9 +593,15 @@ resolve_params() { # 在 load_state 之后调用
   done
   if [ -n "$SPEEDTEST_PORT" ]; then
     is_valid_port "$SPEEDTEST_PORT" || die "SPEEDTEST_PORT 非法: $SPEEDTEST_PORT"
-    for xp in "${SSH_PORT:-}" "$HY2_PORT" "${FALLBACK_PORT:-}" "${REALITY_PORT:-}" $(echo "${EXTRA_TCP_PORTS:-},${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do
-      [ "$xp" != "$SPEEDTEST_PORT" ] || die "SPEEDTEST_PORT $SPEEDTEST_PORT 与已用端口/EXTRA_*_PORTS 冲突（测速端口由 tools/speedtest-port.sh 单独管理）"
+    for xp in 22 "${SSH_PORT:-}" "$HY2_PORT" "${FALLBACK_PORT:-}" "${REALITY_PORT:-}" "${WARP_SOCKS_PORT:-40000}" "${SALAMANDER_PORT:-}" $(echo "${EXTRA_TCP_PORTS:-},${EXTRA_UDP_PORTS:-}" | tr ',' ' '); do
+      [ -n "$xp" ] && [ "$xp" = "$SPEEDTEST_PORT" ] && die "SPEEDTEST_PORT $SPEEDTEST_PORT 与已用端口/EXTRA_*_PORTS 冲突（测速端口由 tools/speedtest-port.sh 单独管理）"
     done
+    if [ "${WS_BACKUP_MODE:-off}" != off ] && [ -n "${WS_PORT:-}" ] && [ "$WS_PORT" = "$SPEEDTEST_PORT" ]; then
+      die "SPEEDTEST_PORT $SPEEDTEST_PORT 与 WS_PORT 冲突"
+    fi
+    if [ -n "${HOP_RANGE:-}" ] && [[ "$HOP_RANGE" =~ ^[0-9]+-[0-9]+$ ]] && [ "$SPEEDTEST_PORT" -ge "${HOP_RANGE%-*}" ] && [ "$SPEEDTEST_PORT" -le "${HOP_RANGE#*-}" ]; then
+      die "SPEEDTEST_PORT $SPEEDTEST_PORT 落在端口跳跃段 $HOP_RANGE 内"
+    fi
     [[ "$SPEEDTEST_SERVICE" =~ ^[A-Za-z0-9@._-]+$ ]] || die "SPEEDTEST_SERVICE 非法: $SPEEDTEST_SERVICE"
   fi
   case "$CLIENT_AUTO_GROUP" in 0|1) ;; *) die "CLIENT_AUTO_GROUP 只能 0|1";; esac
@@ -517,13 +648,23 @@ resolve_params() { # 在 load_state 之后调用
   case "$TRANSLATE_EXIT" in inherit|direct|warp-v6|warp|landing) ;; *) die "TRANSLATE_EXIT 只能是 inherit|direct|warp-v6|warp|landing";; esac
   case "$QUIC_REJECT" in global|google|off) ;; *) die "QUIC_REJECT 只能是 global|google|off";; esac
   case "$IPV4_ONLY_DIRECT" in auto|on|off) ;; *) die "IPV4_ONLY_DIRECT 只能是 auto|on|off";; esac
-  case "$WS_BACKEND" in auto|main|sidecar) ;; *) die "WS_BACKEND 只能是 auto|main|sidecar";; esac
+  if [ -n "${HY2_PASSWORD:-}" ]; then is_safe_secret "$HY2_PASSWORD" || die "HY2_PASSWORD 含非法字符（不允许空白、引号、反斜杠以及 @ # ? & / :）"; fi
+  if [ -n "${SALAMANDER_PASSWORD:-}" ]; then is_safe_secret "$SALAMANDER_PASSWORD" || die "SALAMANDER_PASSWORD 含非法字符（不允许空白、引号、反斜杠以及 @ # ? & / :）"; fi
   local _exits="$GEMINI_EXIT $GOOGLE_EXIT $TRANSLATE_EXIT"
   if [[ " $_exits " == *" landing "* ]] && [ -z "${CLEAN_LANDING:-}" ]; then
     die "已选择 *-exit=landing，必须同时提供 --clean-landing（socks5://host:port 或 host:port），不会静默回落"
   fi
   if [ "${WS_BACKUP_MODE:-off}" != off ]; then
     is_valid_port "${WS_PORT:-x}" || die "WS_PORT 非法"
+    for xp in 22 443 "${SSH_PORT:-}" "${WARP_SOCKS_PORT:-40000}" "${SPEEDTEST_PORT:-}"; do
+      [ -n "$xp" ] && [ "$xp" = "$WS_PORT" ] && die "WS_PORT $WS_PORT 与已用端口 $xp 冲突"
+    done
+    if [ "${REALITY_ENABLE:-0}" = 1 ] && [ -n "${REALITY_PORT:-}" ] && [ "$WS_PORT" = "$REALITY_PORT" ]; then
+      die "WS_PORT $WS_PORT 与 REALITY_PORT 冲突"
+    fi
+    for xp in $(echo "${EXTRA_TCP_PORTS:-}" | tr ',' ' '); do
+      [ -n "$xp" ] && [ "$xp" = "$WS_PORT" ] && die "WS_PORT $WS_PORT 与 EXTRA_TCP_PORTS 的 $xp 冲突"
+    done
     if [ -z "${WS_UUID:-}" ]; then WS_UUID=$(cat /proc/sys/kernel/random/uuid); fi
     if [ -z "${WS_PATH:-}" ]; then WS_PATH="/$(rand_hex 12)"; fi
     [[ "$WS_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "WS_UUID 格式无效"
@@ -625,11 +766,23 @@ fq_qdisc_summary() {
 }
 # 安装/移除 skyline-fq-tune（oneshot，开机 network-online 之后跑一次；ExecStop 恢复内核默认 100）
 fq_tune_install() { # $1 = 渲染树根
-  install -m 700 "$1/usr/local/sbin/skyline-fq-tune.sh" /usr/local/sbin/skyline-fq-tune.sh
-  install -m 644 "$1/etc/systemd/system/skyline-fq-tune.service" /etc/systemd/system/skyline-fq-tune.service
+  local bin="${SKYLINE_FQ_BIN:-/usr/local/sbin/skyline-fq-tune.sh}"
+  local unit="${SKYLINE_FQ_UNIT:-/etc/systemd/system/skyline-fq-tune.service}"
+  local need_restart=1
+  if [ -f "$bin" ] && [ -f "$unit" ] && \
+     cmp -s "$1/usr/local/sbin/skyline-fq-tune.sh" "$bin" && \
+     cmp -s "$1/etc/systemd/system/skyline-fq-tune.service" "$unit" && \
+     systemctl is-active --quiet skyline-fq-tune.service 2>/dev/null && \
+     "$bin" status >/dev/null 2>&1; then
+    need_restart=0
+  fi
+  install -m 700 "$1/usr/local/sbin/skyline-fq-tune.sh" "$bin"
+  install -m 644 "$1/etc/systemd/system/skyline-fq-tune.service" "$unit"
   systemctl daemon-reload
   systemctl enable skyline-fq-tune.service >/dev/null 2>&1
-  systemctl restart skyline-fq-tune.service || { warn "  skyline-fq-tune 应用失败（容器/虚拟网卡无 fq 时常见）"; return 1; }
+  if [ "$need_restart" = 1 ]; then
+    systemctl restart skyline-fq-tune.service || { warn "  skyline-fq-tune 应用失败（容器/虚拟网卡无 fq 时常见）"; return 1; }
+  fi
 }
 fq_tune_remove() {
   if [ -e /etc/systemd/system/skyline-fq-tune.service ]; then

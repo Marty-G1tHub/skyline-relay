@@ -85,7 +85,7 @@ SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null && sudo -n true 2>/d
 
 echo "== shellcheck"
 if command -v shellcheck >/dev/null; then
-  if shellcheck -x -S warning deploy-skyline.sh gen-clients.sh verify-skyline.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
+  if shellcheck -x -S warning deploy-skyline.sh deploy.sh gen-clients.sh verify-skyline.sh verify.sh lib/common.sh lib/ws.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
   # 渲染出来的服务器端脚本也检查
   for t in warp-watchdog.sh cert-reload.sh renew-cert.sh skyline-cert-check.sh skyline-fq-tune.sh skyline-rps.sh skyline-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
 else skip "shellcheck 未安装"; fi
@@ -479,6 +479,16 @@ if command -v python3 >/dev/null; then
   [ "$(c "$U/$TOK/../../etc/passwd")" = 404 ] && ok "路径穿越 → 404" || bad "路径穿越应 404"
   [ "$(c "$U/$TOK/secrets")" = 404 ] && ok "非白名单文件 → 404" || bad "非白名单文件应 404"
   [ "$(c -X POST "$U/$TOK/openclash.yaml")" = 404 ] && ok "POST → 404" || bad "POST 应 404"
+  python3 -c 'import socket,sys,time; s=socket.create_connection(("127.0.0.1", int(sys.argv[1]))); time.sleep(30)' "$PORT" >/dev/null 2>&1 &
+  HPID=$!
+  sleep 0.3
+  python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1", int(sys.argv[1]))); s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"); s.close()' "$PORT" >/dev/null 2>&1 || true
+  t0=$(date +%s)
+  code=$(c "$U/$TOK/openclash.yaml")
+  t1=$(date +%s)
+  [ "$code" = 200 ] && cmp -s "$T/body" "$T/sub/openclash.yaml" && [ $((t1 - t0)) -le 5 ] && ok "G1: 挂起连接与畸形 TLS 后 5 秒内 200 且内容一致" || bad "G1: 订阅端被阻塞或内容不一致"
+  kill "$HPID" 2>/dev/null || true
+  wait "$HPID" 2>/dev/null || true
   [ -s "$T/sub.log" ] && { bad "服务端日志不应有内容(避免 token 落盘)"; head -3 "$T/sub.log"; } || ok "服务端不写访问日志"
   kill "$SPID" 2>/dev/null; SPID=""
 else skip "python3 缺失"; fi
@@ -772,6 +782,177 @@ f2_reset=$(awk '
 grep -q 'net\.core\.netdev_budget_usecs' verify-skyline.sh && \
   grep -q 'netdev_budget_usecs>=4000' verify-skyline.sh && \
   ok "F2: verify-skyline.sh 校验 net.core.netdev_budget_usecs>=4000" || bad "F2: verify 缺 netdev_budget_usecs"
+
+echo "== v2.3.0 回归 (G1-G7 / H1-H4)"
+grep -q 'cleanup_deploy()' deploy-skyline.sh && grep -q 'trap cleanup_deploy EXIT' deploy-skyline.sh && grep -q 'SUB_RESTART=0' deploy-skyline.sh && grep -q 'BOX_RESTART=0' deploy-skyline.sh && grep -q 'SUB_RESTART=1' deploy-skyline.sh && grep -q 'BOX_RESTART=0' deploy-skyline.sh && ok "G2: cleanup_deploy 与停服标志结构存在" || bad "G2: 停服恢复结构缺失"
+awk '/^cleanup_deploy\(\)/,/^}/' deploy-skyline.sh > "$T/cleanup.fn"
+g2_drill() {
+  local log="$T/g2.log" bindir="$T/g2bin" sysd="$T/g2sys"
+  rm -rf "$bindir" "$sysd" "$T/g2r"
+  mkdir -p "$bindir"
+  [ "$3" = 1 ] && mkdir -p "$sysd"
+  printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$*" >> "$SKYLINE_SYSLOG"' 'exit 0' > "$bindir/systemctl"
+  chmod +x "$bindir/systemctl"
+  : > "$log"
+  (
+    export PATH="$bindir:$PATH" SKYLINE_SYSLOG="$log" SKYLINE_SYSTEMD_RUN="$sysd"
+    # shellcheck disable=SC1091
+    . "$T/cleanup.fn"
+    export SUB_RESTART=$1
+    export BOX_RESTART=$2
+    R="$T/g2r"
+    mkdir -p "$R"
+    cleanup_deploy
+  )
+}
+g2_drill 1 0 1
+grep -qx 'start skyline-sub' "$T/g2.log" && ! grep -q 'skyline-box' "$T/g2.log" && [ ! -d "$T/g2r" ] && ok "G2: 仅 SUB_RESTART=1 时拉起 skyline-sub 并删除渲染目录" || bad "G2: SUB 标志演练失败"
+g2_drill 0 1 1
+grep -qx 'start skyline-box' "$T/g2.log" && ! grep -q 'skyline-sub' "$T/g2.log" && ok "G2: 仅 BOX_RESTART=1 时拉起 skyline-box" || bad "G2: BOX 标志演练失败"
+g2_drill 0 0 1
+[ ! -s "$T/g2.log" ] && [ ! -d "$T/g2r" ] && ok "G2: 标志为 0 时不拉起服务" || bad "G2: 标志 0 仍调用了 systemctl"
+g2_drill 1 1 0
+[ ! -s "$T/g2.log" ] && [ ! -d "$T/g2r" ] && ok "G2: 无 systemd 运行目录时不拉起，仍删除渲染目录" || bad "G2: 无 systemd 时行为不对"
+rec=$(awk 'BEGIN{p=0} /^\[/{p=($0=="[recidive]")} p{print}' "$T/r1/etc/fail2ban/jail.d/skyline.local")
+sshdsec=$(awk 'BEGIN{p=0} /^\[/{p=($0=="[sshd]")} p{print}' "$T/r1/etc/fail2ban/jail.d/skyline.local")
+printf '%s\n' "$rec" | grep -q 'backend = auto' && printf '%s\n' "$rec" | grep -q 'logpath = /var/log/fail2ban.log' && ! printf '%s\n' "$rec" | grep -q 'backend = systemd' && printf '%s\n' "$sshdsec" | grep -q 'backend = systemd' && ok "G3: recidive backend=auto 且保留 logpath，sshd 仍为 systemd" || bad "G3: fail2ban recidive"
+(
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  export CLASH_HEADER_NOTE='keep&and\slash'
+  export NODE_NAME='n&m\x'
+  printf '%s\n' 'h @@CLASH_HEADER_NOTE@@' '@@NODE_NAME@@' > "$T/psr.tpl"
+  render_tpl "$T/psr.tpl"
+) > "$T/psr.out"
+grep -Fx 'h keep&and\slash' "$T/psr.out" && grep -Fx 'n&m\x' "$T/psr.out" && ! grep -q '@@' "$T/psr.out" && ok "G4: & 与反斜杠按字面量渲染且不回填占位符" || bad "G4: patsub_replacement"
+port_case() {
+  local rc=0
+  (
+    export SKYLINE_DIR="$T/ports"
+    mkdir -p "$SKYLINE_DIR"
+    # shellcheck disable=SC1091
+    . lib/common.sh
+    SERVER_IP=203.0.113.10
+    SSH_PORT=40022
+    HY2_PASSWORD=TESTPASSWORD
+    eval "$2"
+    resolve_params
+  ) >/dev/null 2>&1 || rc=$?
+  if [ "$1" = die ]; then [ "$rc" -ne 0 ]; else [ "$rc" -eq 0 ]; fi
+}
+port_case die 'HY2_PASSWORD="a@b"' && port_case die 'HY2_PASSWORD="a&b"' && port_case die 'HY2_PASSWORD="a\"b"' && port_case die 'HY2_PASSWORD="a b"' && port_case die 'SALAMANDER_PASSWORD="a/b"' && port_case ok 'HY2_PASSWORD=abcDEF123-_' && port_case ok 'HY2_PASSWORD=0123456789abcdef' && ok "G4: 非法口令被拒绝，常规口令放行" || bad "G4: 口令校验"
+g5r="$T/g5r"; g5bin="$T/g5bin/skyline-fq-tune.sh"; g5unit="$T/g5unit/skyline-fq-tune.service"
+mkdir -p "$g5r/usr/local/sbin" "$g5r/etc/systemd/system" "$(dirname "$g5bin")" "$(dirname "$g5unit")" "$T/g5path"
+printf '%s\n' '#!/bin/bash' 'exit 0' > "$g5r/usr/local/sbin/skyline-fq-tune.sh"
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' > "$g5r/etc/systemd/system/skyline-fq-tune.service"
+cp "$g5r/usr/local/sbin/skyline-fq-tune.sh" "$g5bin"
+cp "$g5r/etc/systemd/system/skyline-fq-tune.service" "$g5unit"
+chmod +x "$g5bin" "$g5r/usr/local/sbin/skyline-fq-tune.sh"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$*" >> "$SKYLINE_SYSLOG"' 'exit 0' > "$T/g5path/systemctl"
+chmod +x "$T/g5path/systemctl"
+(
+  export PATH="$T/g5path:$PATH" SKYLINE_SYSLOG="$T/g5.log" SKYLINE_FQ_BIN="$g5bin" SKYLINE_FQ_UNIT="$g5unit"
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  : > "$SKYLINE_SYSLOG"
+  fq_tune_install "$g5r"
+)
+grep -q '^enable ' "$T/g5.log" && ! grep -q '^restart ' "$T/g5.log" && ok "G5: 内容未变且健康时跳过 restart" || bad "G5: 健康时仍 restart"
+printf '%s\n' '#!/bin/bash' 'echo changed' 'exit 0' > "$g5r/usr/local/sbin/skyline-fq-tune.sh"
+chmod +x "$g5r/usr/local/sbin/skyline-fq-tune.sh"
+(
+  export PATH="$T/g5path:$PATH" SKYLINE_SYSLOG="$T/g5b.log" SKYLINE_FQ_BIN="$g5bin" SKYLINE_FQ_UNIT="$g5unit"
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  : > "$SKYLINE_SYSLOG"
+  fq_tune_install "$g5r"
+)
+grep -q '^restart ' "$T/g5b.log" && ok "G5: 内容变化时执行 restart" || bad "G5: 变化时没有 restart"
+grep -q 'SKYLINE_FQ_BIN:-/usr/local/sbin/skyline-fq-tune.sh' lib/common.sh && grep -q 'need_restart' lib/common.sh && ! grep -q 'status | tail' deploy-skyline.sh tools/apply-fq-tune.sh && grep -q 'tail -1 <<<' deploy-skyline.sh && ok "G5: 幂等重启与 here-string 状态行" || bad "G5: fq 安装逻辑"
+(
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  [[ " $SECRET_VARS " == *" CLEAN_LANDING "* ]] && [[ " $STATE_VARS " != *" CLEAN_LANDING "* ]] && [[ " $STATE_VARS " != *" WS_BACKEND "* ]]
+) && ok "G6/H2: CLEAN_LANDING 在 SECRET_VARS，STATE_VARS 不含 CLEAN_LANDING / WS_BACKEND" || bad "G6/H2: 变量分类"
+(
+  export SKYLINE_DIR="$T/g6"
+  mkdir -p "$SKYLINE_DIR"
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  CLEAN_LANDING='socks5://u:pw@198.51.100.7:1080'
+  save_state
+  ! grep -q 'CLEAN_LANDING' "$STATE_FILE" && grep -q 'CLEAN_LANDING' "$SECRETS_FILE"
+) && ok "G6: 保存后 CLEAN_LANDING 只进 secrets" || bad "G6: save_state"
+(
+  export SKYLINE_DIR="$T/g6b"
+  mkdir -p "$SKYLINE_DIR"
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  printf '%s\n' 'CLEAN_LANDING=socks5://legacy:pw@198.51.100.1:1080' > "$STATE_FILE"
+  printf '%s\n' 'HY2_PASSWORD=TESTPASSWORD' > "$SECRETS_FILE"
+  unset CLEAN_LANDING
+  load_state
+  [ "$CLEAN_LANDING" = 'socks5://legacy:pw@198.51.100.1:1080' ]
+) && ok "G6: 旧 state.env 的非空 CLEAN_LANDING 在 secrets 为空时保留" || bad "G6: 旧值回退"
+(
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  CLEAN_LANDING='socks5://user:p/a@198.51.100.7:1080'
+  printf '%s\n' "see $CLEAN_LANDING" | mask_text
+) > "$T/mask.out"
+grep -q '<CLEAN_LANDING>' "$T/mask.out" && ! grep -q 'p/a' "$T/mask.out" && ok "G6: CLEAN_LANDING 按字面量脱敏" || bad "G6: mask"
+grep -q 'install -d -m 700 "$SKYLINE_DIR"' deploy-skyline.sh && ! grep -q 'chmod 755 "$SKYLINE_DIR"' deploy-skyline.sh && ok "G6: SKYLINE_DIR 为 700" || bad "G6: 目录权限"
+jq -e '[.route.rules[] | select((.domain_suffix // []) | index("claude.ai"))] as $rs | ($rs|length) >= 2 and $rs[0].network=="udp" and $rs[0].action=="reject" and $rs[1].network=="tcp" and $rs[1].outbound=="static-socks"' "$T/r4/usr/local/etc/sing-box/config.json" >/dev/null && ok "G6: static-socks 先拒 UDP 再转 TCP" || bad "G6: static-socks 规则顺序"
+port_case die 'WS_BACKUP_MODE=quick; WS_PORT=22' && port_case die 'WS_BACKUP_MODE=quick; WS_PORT=443' && port_case die 'WS_BACKUP_MODE=quick; WS_PORT=40022' && port_case die 'WS_BACKUP_MODE=quick; WS_PORT=40000' && port_case die 'WS_BACKUP_MODE=quick; REALITY_ENABLE=1; REALITY_PORT=8443; WS_PORT=8443' && port_case die 'WS_BACKUP_MODE=quick; WS_PORT=18080; EXTRA_TCP_PORTS=18080' && port_case die 'WS_BACKUP_MODE=quick; WS_PORT=9527; SPEEDTEST_PORT=9527' && port_case die 'SPEEDTEST_PORT=22' && port_case die 'SPEEDTEST_PORT=40000' && port_case die 'SALAMANDER_PORT=9443; SPEEDTEST_PORT=9443' && port_case die 'HOP_RANGE=25000-29999; SPEEDTEST_PORT=26000' && port_case ok 'WS_BACKUP_MODE=quick; WS_PORT=18081; WS_UUID=11111111-2222-3333-4444-555555555555; WS_PATH=/wsbak; SPEEDTEST_PORT=9527; HOP_RANGE=25000-29999' && ok "G7: WS_PORT / SPEEDTEST_PORT / HOP_RANGE 冲突矩阵" || bad "G7: 端口冲突矩阵"
+for u in skyline-fq-tune.service skyline-rps.service skyline-route-monitor.timer skyline-route-monitor.service skyline-sub.service skyline-cert-check.timer skyline-cert-check.service warp-watchdog.timer warp-watchdog.service skyline-ws.service skyline-quick.service; do
+  grep -q "$u" tools/rollback.sh || { bad "G7: rollback 未覆盖 $u"; break; }
+done
+grep -q 'systemctl disable --now' tools/rollback.sh && ok "G7: rollback 先停用新建单元" || bad "G7: rollback 停用逻辑"
+grep -q '不含 reality-in' scripts/test-container.sh && grep -q '回滚后 skyline-box 继续运行' scripts/test-container.sh && grep -q 'ss -Hltnp' scripts/test-container.sh && ! grep -q 'sing-box-reality/config.json' scripts/test-container.sh && ok "G7: 容器回滚定位改为首个不含 reality-in 的备份" || bad "G7: test-container 阶段7"
+! grep -qiE 'openai|chatgpt|oaistatic|oaiusercontent' tools/gen-ai-ips.sh && grep -q 'api.anthropic.com' tools/gen-ai-ips.sh && ok "H2: gen-ai-ips 不再包含 OpenAI 域名" || bad "H2: OpenAI 域名仍在"
+gwarn=$(bash tools/gen-ai-ips.sh --print 2>&1 || true)
+grep -q '已弃用/实验性、不推荐' <<<"$gwarn" && grep -q 'Anycast' <<<"$gwarn" && ok "H2: gen-ai-ips 运行时输出弃用警示" || bad "H2: 缺少弃用警示"
+SKYLINE_DIR="$T/wsempty" ./tools/ws-backup.sh --mode quick --render-dir "$T/wsr" --backend nope >/dev/null 2>"$T/ws.err" || true
+grep -q '只能是 main|sidecar' "$T/ws.err" && ok "H2: --backend 只接受 main|sidecar" || bad "H2: backend 校验"
+(
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  [ "$(warp_pinned_deb_sha256 noble)" = "$WARP_DEB_SHA256_AMD64" ] && [ -z "$(warp_pinned_deb_sha256 jammy)" ] && [ -z "$(warp_pinned_deb_sha256 bookworm)" ]
+) && grep -q '目前仅钉死 Ubuntu 24.04 (noble) 的 WARP deb sha256' deploy-skyline.sh && ! grep -F 'if [ "$OS_CODENAME" = noble ]' deploy-skyline.sh && ok "H3: 非 noble 未钉死 sha256 时拒绝安装 WARP" || bad "H3: WARP sha 契约"
+(
+  # shellcheck disable=SC1091
+  . lib/common.sh
+  u='11111111-2222-3333-4444-555555555555'
+  jq -n --arg u "$u" '{mode:"domain",port:18080,uuid:$u,path:"/wsbak"}' > "$T/ws-state.json"
+  mapfile -t ws < <(infer_ws_snapshot "" "$T/ws-state.json")
+  [ "${ws[0]}" = domain ] && [ "${ws[1]}" = 18080 ] && [ "${ws[2]}" = "$u" ] && [ "${ws[3]}" = /wsbak ]
+  mapfile -t ws0 < <(infer_ws_snapshot "$T/nope.json" "")
+  [ "${ws0[0]}" = off ]
+  jq -n --arg u "$u" '{inbounds:[{tag:"ws-backup",type:"vless",listen_port:18081,users:[{uuid:$u}],transport:{type:"ws",path:"/fromcfg"}}]}' > "$T/ws-in.json"
+  mapfile -t ws1 < <(infer_ws_snapshot "$T/ws-in.json" "")
+  [ "${ws1[0]}" = quick ] && [ "${ws1[1]}" = 18081 ] && [ "${ws1[3]}" = /fromcfg ]
+  jq -n '{route:{rules:[{network:"udp",port:443,action:"reject"}]}}' > "$T/q-global.json"
+  jq -n '{route:{rules:[{domain_suffix:["google.com"],network:"udp",port:443,action:"reject"}]}}' > "$T/q-google.json"
+  jq -n '{route:{rules:[]}}' > "$T/q-off.json"
+  [ "$(infer_quic_reject "$T/q-global.json")" = global ] && [ "$(infer_quic_reject "$T/q-google.json")" = google ] && [ "$(infer_quic_reject "$T/q-off.json")" = off ]
+  jq -n '{route:{rules:[{ip_version:6,action:"reject"}]},outbounds:[]}' > "$T/v6.json"
+  jq -n '{route:{rules:[]},outbounds:[{tag:"direct",domain_resolver:{strategy:"ipv4_only"}}]}' > "$T/v6b.json"
+  jq -n '{route:{rules:[]},outbounds:[{tag:"direct"}]}' > "$T/v6off.json"
+  [ "$(infer_ipv4_only_direct "$T/v6.json")" = on ] && [ "$(infer_ipv4_only_direct "$T/v6b.json")" = on ] && [ "$(infer_ipv4_only_direct "$T/v6off.json")" = off ]
+  jq -n --arg u "$u" '{route:{rules:[{domain_suffix:["gemini.google.com"],network:"tcp",outbound:"warp-v6"},{domain_suffix:["google.com"],network:"tcp",outbound:"warp"},{domain_suffix:["translate.google.com"],network:"tcp",outbound:"landing"}]},outbounds:[{tag:"landing",type:"socks",server:"198.51.100.7",server_port:1080,username:"user",password:"p/a"}]}' > "$T/ex.json"
+  [ "$(infer_tcp_outbound "$T/ex.json" gemini.google.com)" = warp-v6 ]
+  [ "$(infer_tcp_outbound "$T/ex.json" google.com)" = warp ]
+  [ "$(infer_tcp_outbound "$T/ex.json" translate.google.com)" = landing ]
+  [ "$(infer_clean_landing "$T/ex.json")" = 'socks5://user:p/a@198.51.100.7:1080' ]
+  if jq -e '[.route.rules[]? | select(((.domain_suffix // []) | index("translate.google.com")) or ((.domain // []) | index("translate.google.com")))] | length > 0' "$T/q-off.json" >/dev/null; then exit 1; fi
+) && ok "H4: WS / QUIC / IPv4 / 分层出口 / CLEAN_LANDING 离线反推" || bad "H4: 反推"
+acme="$T/r1/etc/logrotate.d/skyline-acme"
+grep -q '/var/log/acme-renew.log' "$acme" && grep -q 'weekly' "$acme" && grep -q 'rotate 4' "$acme" && grep -q 'size 5M' "$acme" && grep -q 'compress' "$acme" && grep -q 'missingok' "$acme" && grep -q 'notifempty' "$acme" && grep -q 'copytruncate' "$acme" && grep -q 'logrotate-skyline-acme.tpl' lib/common.sh && grep -q '/etc/logrotate.d/skyline-acme' deploy-skyline.sh && ok "H4: acme 日志轮转已渲染并接入安装" || bad "H4: logrotate"
+(
+  # shellcheck disable=SC1091
+  . config/versions.env
+  [ "$MIHOMO_VERSION" = 1.19.34 ] && [[ "$MIHOMO_URL_AMD64" == *v1.19.34/mihomo-linux-amd64-v1.19.34.gz ]] && [[ "$MIHOMO_GZ_SHA256_AMD64" =~ ^[0-9a-f]{64}$ ]]
+) && [ -f .github/workflows/ci.yml ] && grep -q 'ubuntu-24.04' .github/workflows/ci.yml && ok "H1: mihomo 钉死与 CI workflow" || bad "H1: versions 或 CI"
 
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }

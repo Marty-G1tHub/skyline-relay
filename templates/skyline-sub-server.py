@@ -78,6 +78,39 @@ def make_handler(root, token):
     return H
 
 
+class TLSThreadingHTTPServer(ThreadingHTTPServer):
+    """监听明文 TCP，把 TLS 握手放到工作线程并加上超时，避免单个慢连接堵住 accept。"""
+
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, request_handler_class, ssl_ctx):
+        self.ssl_ctx = ssl_ctx
+        super().__init__(server_address, request_handler_class)
+
+    def finish_request(self, request, client_address):
+        tls_sock = None
+        try:
+            request.settimeout(10)
+            tls_sock = self.ssl_ctx.wrap_socket(request, server_side=True)
+            tls_sock.settimeout(10)
+            super().finish_request(tls_sock, client_address)
+        except (ssl.SSLError, OSError, TimeoutError):
+            pass
+        finally:
+            for sock in (tls_sock, request):
+                if sock is None:
+                    continue
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def handle_error(self, request, client_address):
+        return
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True, help="存放四个文件的目录")
@@ -92,9 +125,7 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(a.cert, a.key)
-    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(a.root, token))
-    srv.daemon_threads = True
-    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv = TLSThreadingHTTPServer((a.bind, a.port), make_handler(a.root, token), ctx)
     srv.serve_forever()
 
 

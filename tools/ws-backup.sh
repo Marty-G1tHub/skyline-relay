@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 新增回环 VLESS/WS 备用：默认把入站放进主进程（--backend main）；也可独立 sidecar（不重启主进程）。
+# 新增回环 VLESS/WS 备用：默认独立 sidecar（不重启主进程）；--backend main 写入主进程。
 # --mode quick|domain [--hostname proxy.example.com] [--port 18080]
 # --render-dir DIR只渲染，不下载或启动服务；--verify重新核验就绪状态。
 # domain模式要求事先配置获授权的HTTPS/CDN入口，转发至回环后端。
@@ -27,8 +27,15 @@ load_state
 [ -n "$RENDER" ] || require_managed_install
 [ -n "$RENDER" ] && { SERVER_IP="${SERVER_IP:-203.0.113.10}"; HY2_PASSWORD="${HY2_PASSWORD:-TESTPASSWORD}"; }
 resolve_params
-if [ -n "${WS_BACKEND_ARG:-}" ]; then WS_BACKEND="$WS_BACKEND_ARG"; fi
-[ -n "${WS_BACKEND:-}" ] || WS_BACKEND=sidecar
+if [ -n "${WS_BACKEND_ARG:-}" ]; then
+  WS_BACKEND="$WS_BACKEND_ARG"
+else
+  WS_BACKEND=sidecar
+fi
+case "$WS_BACKEND" in
+  main|sidecar) ;;
+  *) die "--backend 只能是 main|sidecar";;
+esac
 WS_UUID="${WS_UUID:-$(cat /proc/sys/kernel/random/uuid)}"; WS_PATH="${WS_PATH:-/$(rand_hex 12)}"
 if [ -r "$WS_DIR/state.json" ]; then
   WS_MODE=$(jq -r .mode "$WS_DIR/state.json"); WS_HOST=$(jq -r .hostname "$WS_DIR/state.json")

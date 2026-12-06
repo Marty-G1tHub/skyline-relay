@@ -13,7 +13,7 @@ scripts/install-hooks.sh
 ./deploy.sh --ssh-port 40022
 ```
 
-新装默认由 **sing-box 1.14.4 单进程**承载 HY2 UDP 443、备用 UDP 24443、端口跳跃，以及独立回环 VLESS+WS 备用；不默认部署 REALITY。Claude 默认走 WARP（fail-closed），ChatGPT / Grok 默认直出；Google 分层出口默认直出，送中机可分别指定 Gemini / 通用 Google / 翻译走 `warp-v6`、`warp` 或干净落地。电脑和手机由服务端统一兜底：全局拒 UDP 443（可关）、无公网 IPv6 时自动拒绝裸 IPv6。旧机沿用已有选择，不自动补装新备用。安装器是全栈工具，不能用于未经批准的旧机“顺手升级”。
+新装默认由 **sing-box 1.14.4 单进程**承载 HY2 UDP 443、备用 UDP 24443、端口跳跃，以及独立回环 VLESS+WS 备用；不默认部署 REALITY。Claude 默认走 WARP（fail-closed），ChatGPT / Grok 默认直出；Google 分层出口默认直出，送中机可分别指定 Gemini / 通用 Google / 翻译走 `warp-v6`、`warp` 或干净落地。电脑和手机由服务端统一兜底：全局拒 UDP 443（可关）、无公网 IPv6 时自动拒绝裸 IPv6。旧机沿用已有选择，不自动补装新备用。安装器是全栈工具，不能用于未经批准的旧机“顺手升级”。WARP 客户端 deb 的 sha256 目前只钉死 Ubuntu 24.04（noble）。Ubuntu 22.04 与 Debian 12 仍可安装主栈，但未在 `config/versions.env` 补齐对应校验值时必须传 `--skip-warp`，否则安装器拒绝安装 WARP。
 
 | 选项 | 行为 |
 |---|---|
@@ -77,4 +77,4 @@ scripts/scan-secrets.sh
 
 本轮测试与未覆盖范围见 [变更验收说明](docs/policy-ws-tests.md)。主安装器 dry-run 渲染主栈，WS阶段用独立工具的 `--render-dir` 检查。
 
-本地测试不等于用户国内网络可用。AI/WARP出口、旧主力回归及实际手机网络验收需部署授权后单独执行。现行内部命名已经统一；深层维护选项详见[维护参考](docs/compatibility-maintenance.md)。旧安装必须按[迁移边界](docs/migration-v2.md)单独审查，不得批量修改线上路径。该参考中的旧默认与历史验收不能覆盖本页政策。没有删除任何许可或归属声明；仓库未提供顶层 LICENSE，不代表依赖没有许可义务。
+本地测试不等于用户国内网络可用。AI/WARP出口、旧主力回归及实际手机网络验收需部署授权后单独执行。现行内部命名已经统一。日常验证、增量工具、备份回滚与 WARP/证书/RPS/FQ 排查见[现行维护](docs/maintenance.md)。早期单功能拆分时期的记录已归档到 [docs/archive/](docs/archive/compatibility-maintenance.md)，不能覆盖本页政策。旧安装必须按[迁移边界](docs/migration-v2.md)单独审查，不得批量修改线上路径。没有删除任何许可或归属声明；仓库未提供顶层 LICENSE，不代表依赖没有许可义务。

@@ -90,13 +90,30 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
     ipj=$(jq -c '[.route.rules[]|select(.outbound=="warp" and has("ip_cidr"))|.ip_cidr[]]' "$C")
     if [ "$ipj" != "[]" ] && [ "$ipj" != "null" ]; then AI_IP_RULES=1; AI_IPS_FILE=$(mktemp); jq -r '.[]' <<<"$ipj" > "$AI_IPS_FILE"; fi
   fi
-  if [ -z "${GOOGLE_EXIT:-}" ]; then
-    jq -e '[.route.rules[]|select((.outbound=="warp-v6" or .outbound=="warp") and ((.domain_suffix // [])|index("google.com")))]|length>=1' "$C" >/dev/null 2>&1 && GOOGLE_EXIT=warp-v6 || GOOGLE_EXIT=direct
+  if [ -z "${WS_BACKUP_MODE:-}" ] || [ -z "${WS_PORT:-}" ] || [ -z "${WS_UUID:-}" ] || [ -z "${WS_PATH:-}" ]; then
+    _ws_state=/etc/skyline-ws/state.json
+    [ -r "$_ws_state" ] || _ws_state=""
+    mapfile -t _ws < <(infer_ws_snapshot "$C" "$_ws_state")
+    : "${WS_BACKUP_MODE:=${_ws[0]:-off}}"
+    : "${WS_PORT:=${_ws[1]:-}}"
+    : "${WS_UUID:=${_ws[2]:-}}"
+    : "${WS_PATH:=${_ws[3]:-}}"
   fi
-  if [ -z "${GEMINI_EXIT:-}" ]; then
-    jq -e '[.route.rules[]|select((.outbound=="warp-v6" or .outbound=="warp") and ((.domain_suffix // [])|index("gemini.google.com")))]|length>=1' "$C" >/dev/null 2>&1 && GEMINI_EXIT=warp-v6 || GEMINI_EXIT=direct
+  if [ -z "${QUIC_REJECT:-}" ]; then QUIC_REJECT=$(infer_quic_reject "$C"); fi
+  if [ -z "${IPV4_ONLY_DIRECT:-}" ]; then IPV4_ONLY_DIRECT=$(infer_ipv4_only_direct "$C"); fi
+  if [ -z "${GOOGLE_EXIT:-}" ]; then GOOGLE_EXIT=$(infer_tcp_outbound "$C" google.com); fi
+  if [ -z "${GEMINI_EXIT:-}" ]; then GEMINI_EXIT=$(infer_tcp_outbound "$C" gemini.google.com); fi
+  if [ -z "${TRANSLATE_EXIT:-}" ]; then
+    if jq -e '[.route.rules[]? | select(((.domain_suffix // []) | index("translate.google.com")) or ((.domain // []) | index("translate.google.com")))] | length > 0' "$C" >/dev/null 2>&1; then
+      TRANSLATE_EXIT=$(infer_tcp_outbound "$C" translate.google.com)
+    else
+      TRANSLATE_EXIT=inherit
+    fi
   fi
-  : "${TRANSLATE_EXIT:=inherit}"
+  if [ -z "${CLEAN_LANDING:-}" ]; then
+    _cl=$(infer_clean_landing "$C")
+    [ -n "$_cl" ] && [ "$_cl" != null ] && CLEAN_LANDING="$_cl"
+  fi
   if [ -z "${STREAM_TUNE:-}" ]; then jq -e '[.inbounds[]|select(.tag=="hy2-in")|has("tcp_keep_alive")]|any' "$C" >/dev/null 2>&1 && STREAM_TUNE=1 || STREAM_TUNE=0; fi
   if [ -z "${RITHMIC_PIN:-}" ]; then jq -e '[.route.rules[]|select(.outbound=="direct")|(.domain_suffix // [])[]]|index("rithmic.com")' "$C" >/dev/null 2>&1 && RITHMIC_PIN=1 || RITHMIC_PIN=0; fi
   if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-skyline-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
@@ -464,7 +481,7 @@ echo "-- 文件漂移 (线上文件 vs 工具包渲染结果)"
 EXP=$(mktemp -d); trap 'rm -rf "$EXP"' EXIT
 export WITH_SUB; [ -f /etc/systemd/system/skyline-sub.service ] && WITH_SUB=1
 render_all "$EXP" >/dev/null 2>&1 || { bad "渲染期望配置失败"; }
-mask() { sed -E "s#${HY2_PASSWORD:-__none__}#<HY2_PASSWORD>#g; s#${SALAMANDER_PASSWORD:-__none__}#<SALAMANDER_PASSWORD>#g; s#${WS_UUID:-__none__}#<WS_UUID>#g; s#${WS_PATH:-__none__}#<WS_PATH>#g; s#\"pass\": \"[^\"]*\"#\"pass\": \"<masked>\"#g; s#\"(private_key|uuid|short_id|public_key|password)\": \"[^\"]*\"#\"\1\": \"<masked>\"#g; s#^([[:space:]]*[-+ ]?[[:space:]]*)\"[0-9a-f]{16}\",?\$#\1\"<masked>\"#; s#(${REALITY_PRIVATE_KEY:-__none__}|${REALITY_UUID:-__none__}|${REALITY_SHORT_ID:-__none__})#<masked>#g"; }
+mask() { mask_text; }
 while IFS= read -r -d '' f; do
   rel=${f#"$EXP"}
   case "$rel" in /root/skyline/*) live="$SKYLINE_DIR/${rel#/root/skyline/}"; [ -e "$live" ] || live="/root/skyline-${rel#/root/skyline/}";; *) live="$rel";; esac
@@ -473,7 +490,7 @@ while IFS= read -r -d '' f; do
     continue
   fi
   if cmp -s "$f" "$live"; then ok "一致: $live"
-  elif [ $INFER = 1 ] && case "$live" in */10-skyline-port.conf|*/renew-cert.sh) true;; *) false;; esac; then wrn "已知的旧部署差异(--infer): $live（内容差异见 docs/live-vs-kit.md）"
+  elif [ $INFER = 1 ] && case "$live" in */10-skyline-port.conf|*/renew-cert.sh) true;; *) false;; esac; then wrn "已知的旧部署差异(--infer): $live（内容差异见 docs/archive/live-vs-kit.md）"
   else bad "漂移: $live"; diff -u "$live" "$f" | mask | sed 's/^/        /' | head -30; fi
 done < <(find "$EXP" -type f -print0 | sort -z)
 

@@ -26,7 +26,7 @@
 
 ## 稳定、安全与验收
 
-- 修改前核对工作树和 AGENTS；不得覆盖他人未提交内容。项目只使用占位符、文档保留地址；真实 IP、域名、凭据、订阅不得进入仓库、提交信息或报告。
+- 修改前核对工作树和 AGENTS；不得覆盖他人未提交内容。项目只使用占位符、文档保留地址；真实 IP、域名、凭据、订阅不得进入仓库、提交信息或报告。日常维护见 [docs/maintenance.md](docs/maintenance.md)。早期文档在 [docs/archive/](docs/archive/compatibility-maintenance.md)，只作历史参考。
 - 新 clone 安装 `scripts/install-hooks.sh`。提交前跑 `scripts/test-local.sh`、`scripts/test-ws.sh`、`python3 scripts/test-ws-auth.py` 、`scripts/test-namespace.sh`、`scripts/test-rootless.sh` 和 `scripts/scan-secrets.sh`；扫描含工作树、全历史和待推送提交，禁止跳钩子、强推或改写已推送历史。
 - `scripts/test-container.sh` 会构建隔离 systemd 容器，环境不具备时明确 SKIP，不能把渲染通过说成全新主机部署通过。`scripts/test-live-diff.sh` 需要 SSH，本地代码任务不能擅自执行。
 - 新装由 sing-box 1.14.4 单进程承载 HY2 + 可选 WS + 按需 REALITY。Claude 默认 WARP fail-closed；ChatGPT / Grok 默认直出；Google 用 `--gemini-exit` / `--google-exit` / `--translate-exit` 分层（默认 direct，送中机常用 `warp-v6`）。服务端默认全局拒 UDP 443，并无公网 IPv6 时自动兜底。需要 Chrome 内置翻译时用 `--clean-landing`，不得假定单台送中机一定能过。不复制另一主机整份配置。WARP 故障注入会影响主力，必须另获授权。

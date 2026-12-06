@@ -1,0 +1,72 @@
+name: CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 安装校验工具
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck jq openssl python3 curl nftables iproute2 util-linux
+      - name: 按钉死校验值安装 sing-box 与 mihomo
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . config/versions.env
+          tmp=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$tmp/sb.tgz" "$SINGBOX_URL_AMD64"
+          echo "${SINGBOX_TGZ_SHA256_AMD64}  $tmp/sb.tgz" | sha256sum -c -
+          tar -xzf "$tmp/sb.tgz" -C "$tmp"
+          bin=$(find "$tmp" -type f -name sing-box -print -quit)
+          echo "${SINGBOX_BIN_SHA256_AMD64}  $bin" | sha256sum -c -
+          sudo install -m 755 "$bin" /usr/local/bin/sing-box
+          curl -fsSL --retry 3 -o "$tmp/mihomo.gz" "$MIHOMO_URL_AMD64"
+          echo "${MIHOMO_GZ_SHA256_AMD64}  $tmp/mihomo.gz" | sha256sum -c -
+          gzip -dc "$tmp/mihomo.gz" > "$tmp/mihomo"
+          sudo install -m 755 "$tmp/mihomo" /usr/local/bin/mihomo
+          sing-box version
+          mihomo -v
+      - name: 语法检查
+        run: |
+          set -euo pipefail
+          while IFS= read -r f; do bash -n "$f"; done < <(find . -type f \( -name '*.sh' -o -name '*.sh.tpl' \) ! -path './.git/*')
+          while IFS= read -r f; do python3 -m py_compile "$f"; done < <(find . -type f -name '*.py' ! -path './.git/*')
+      - name: test-local
+        run: |
+          set -euo pipefail
+          bash scripts/test-local.sh | tee /tmp/test-local.out
+          grep -E 'FAIL=0' /tmp/test-local.out >/dev/null
+          grep -q 'shellcheck 全部通过' /tmp/test-local.out
+          grep -q 'nft -c' /tmp/test-local.out
+          grep -q 'sing-box check' /tmp/test-local.out
+          grep -q 'mihomo -t 校验通过' /tmp/test-local.out
+          if grep 'SKIP' /tmp/test-local.out | grep -v 'xray 未安装' | grep -v '已不再与 Xray 历史基线' | grep -E 'shellcheck|mihomo|sing-box|nft'; then
+            echo "关键工具出现 SKIP" >&2
+            exit 1
+          fi
+      - name: WS 与命名空间门禁
+        run: |
+          set -euo pipefail
+          bash scripts/test-ws.sh
+          python3 scripts/test-ws-auth.py
+          bash scripts/test-namespace.sh
+      - name: rootless 门禁
+        run: |
+          set -euo pipefail
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+          set +e
+          bash scripts/test-rootless.sh
+          rc=$?
+          set -e
+          if [ "$rc" -eq 77 ]; then
+            echo "拒绝 test-rootless.sh 以 77 跳过" >&2
+            exit 1
+          fi
+          exit "$rc"
+      - name: 脱敏扫描
+        run: bash scripts/scan-secrets.sh

@@ -6,12 +6,27 @@
 #   + WARP 本地代理 127.0.0.1:40000（Claude 默认 TCP→WARP / UDP 丢弃，fail-closed；Google 分层出口见 --gemini-exit / --google-exit / --translate-exit）
 #   + nftables 默认拒绝 + Fail2ban + SSH 加固 + sysctl 调优 + unattended-upgrades
 #   结束时自动：verify-skyline.sh（含 REALITY 与 HY2 的回环客户端端到端）→ gen-clients.sh（客户端文件写到 /root/skyline/clients，权限 600）
-# 幂等：可重复运行；已满足的步骤跳过。必须 root，在目标 VPS 上运行（Ubuntu 22.04/24.04，Debian 12）。
+# 幂等：可重复运行；已满足的步骤跳过。必须 root，在目标 VPS 上运行（Ubuntu 22.04/24.04、Debian 12）。
+# WARP 安装只接受已钉死 deb sha256 的发行版（目前仅 Ubuntu 24.04 noble）；其它发行版请 --skip-warp 或先补 config/versions.env。
 # 用法见 ./deploy-skyline.sh --help 与 README.md
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib/common.sh
 . ./lib/common.sh
+
+SUB_RESTART=0
+BOX_RESTART=0
+R=""
+cleanup_deploy() {
+  if [ "${SUB_RESTART:-0}" = 1 ] && command -v systemctl >/dev/null && [ -d "${SKYLINE_SYSTEMD_RUN:-/run/systemd/system}" ]; then
+    systemctl start skyline-sub >/dev/null 2>&1 || true
+  fi
+  if [ "${BOX_RESTART:-0}" = 1 ] && command -v systemctl >/dev/null && [ -d "${SKYLINE_SYSTEMD_RUN:-/run/systemd/system}" ]; then
+    systemctl start skyline-box >/dev/null 2>&1 || true
+  fi
+  rm -rf "${R:-}" || true
+}
+trap cleanup_deploy EXIT
 
 usage() { cat <<'USAGE'
 deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT=40022 ./deploy-skyline.sh）
@@ -57,7 +72,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --no-tcp-tune           关闭（删文件并恢复启用前的 sysctl 值）
   --rithmic-pin           仅影响客户端：gen-clients.sh 另出电脑优化版 openclash-rithmic.yaml（独立 Rithmic select 组）。服务端始终钉死 Rithmic/ATAS 为 direct。RITHMIC_PIN
   --no-rithmic-pin        关闭客户端优化版（不影响服务端直出钉死）
-  --ai-ip-rules           启用 AI 目的 IP 兜底规则（读取 $SKYLINE_DIR/ai-ips.txt，用 tools/gen-ai-ips.sh 生成）
+  --ai-ip-rules           已弃用/实验性、不推荐：AI 目的 IP 兜底（Cloudflare 共享 Anycast IP 易误伤普通站点；清单由 tools/gen-ai-ips.sh 生成）
   --no-auto-updates       不启用 unattended-upgrades（默认启用：仅安全更新、不自动重启、不动 cloudflare-warp）
   --no-ssh-hardening      不写 sshd 加固 drop-in（X11/转发/MaxAuthTries/LoginGraceTime/ClientAlive）
   --key-only              关闭 SSH 密码/键盘交互登录、root 仅允许密钥（写 sshd_config.d/05-key-only.conf；记入 state.env，重跑保持）。
@@ -88,7 +103,7 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --journal-max SIZE      journald 日志上限（如 50M；默认不动）。JOURNAL_MAX
   --lean-services / --no-lean-services  停用 / 恢复 multipathd、apport（VPS 用不到；省内存）。LEAN_SERVICES
   --skip-cert             不申请 Let's Encrypt，改用自签名证书（容器/测试/无公网场景）
-  --skip-warp             不安装 WARP（AI TCP 规则仍指向 127.0.0.1:40000 → fail-closed，AI 站点将不可达）
+  --skip-warp             不安装 WARP（AI TCP 仍指向 127.0.0.1:40000 → fail-closed）。未钉死 deb sha256 的发行版必须传本项，或先补 config/versions.env
   --skip-ssh              不改 sshd（不动 SSH 端口；nftables 仍放行 --ssh-port）
   --dry-run               只渲染配置到 --render-dir 并做 sing-box check / nft -c，不改系统、不联网
   --render-dir DIR        dry-run 输出目录（默认 ./out/render）
@@ -212,6 +227,10 @@ if [ "$DRY_RUN" = 0 ]; then
   case "$(uname -m)" in x86_64|amd64) ;; *) die "目前只钉了 x86_64 的版本与校验值（当前 $(uname -m)）";; esac
   [ -d /run/systemd/system ] || die "需要 systemd 运行中的系统（容器请用 systemd 容器，如 systemd-nspawn --boot）"
   need_cmd apt-get
+  if [ "$SKIP_WARP" = 0 ]; then
+    _warp_sha=$(warp_pinned_deb_sha256 "$OS_CODENAME")
+    [ -n "$_warp_sha" ] || die "目前仅钉死 Ubuntu 24.04 (noble) 的 WARP deb sha256；请使用 Ubuntu 24.04、补齐 config/versions.env 校验值，或传 --skip-warp"
+  fi
 fi
 
 # 参数落定
@@ -268,7 +287,7 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-mkdir -p "$SKYLINE_DIR"; chmod 755 "$SKYLINE_DIR"
+install -d -m 700 "$SKYLINE_DIR"
 BACKUP_DIR="$SKYLINE_DIR/backup/$(date +%Y%m%d-%H%M%S)"
 CHANGED=0
 
@@ -287,7 +306,7 @@ install_file() {
 # ---------- 渲染一份期望状态 ----------
 step "渲染配置 (DOMAIN=$DOMAIN SSH_PORT=$SSH_PORT HY2_PORT=$HY2_PORT 过渡SSH=$SSH_TRANSITION)"
 export SSH_TRANSITION SUB_ROOT
-R=$(mktemp -d); trap 'rm -rf "$R"' EXIT
+R=$(mktemp -d)
 render_all "$R"
 save_state   # 先落盘参数 + 秘密（后续任何一步失败，重跑也是同样结果）
 
@@ -323,7 +342,10 @@ if [ "$TCP_TUNE" = 1 ]; then tcp_tune_install "$R/etc/sysctl.d/99-skyline-tcp.co
 else tcp_tune_remove; fi
 if [ "$FQ_FLOW_LIMIT" != 0 ]; then
   for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
-  fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: skyline-fq-tune 已启用（$(/usr/local/sbin/skyline-fq-tune.sh status | tail -1)）"
+  if fq_tune_install "$R"; then
+    fq_st=$(/usr/local/sbin/skyline-fq-tune.sh status 2>/dev/null || true)
+    log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: skyline-fq-tune 已启用（$(tail -1 <<<"$fq_st")）"
+  fi
 else fq_tune_remove; fi
 if [ "$RPS_TUNE" = 1 ]; then
   for f in etc/sysctl.d/99-skyline-rps.conf usr/local/sbin/skyline-rps.sh etc/systemd/system/skyline-rps.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
@@ -483,10 +505,10 @@ if [ "$SKIP_WARP" = 1 ]; then warn "  --skip-warp：跳过"; else
     apt-get update -qq
     apt-cache madison cloudflare-warp | awk '{print $3}' | grep -qx "$WARP_VERSION" \
       || die "WARP 仓库已不提供钉死版本 $WARP_VERSION（可用: $(apt-cache madison cloudflare-warp | awk '{print $3}' | head -3 | tr '\n' ' ')）。评估后更新 config/versions.env，或 --skip-warp"
-    if [ "$OS_CODENAME" = noble ]; then
-      got=$(apt-cache show "cloudflare-warp=$WARP_VERSION" | awk '/^SHA256:/{print $2; exit}')
-      [ "$got" = "$WARP_DEB_SHA256_AMD64" ] || die "WARP deb sha256 与钉死值不符（$got）"
-    fi
+    _warp_sha=$(warp_pinned_deb_sha256 "$cn")
+    [ -n "$_warp_sha" ] || die "目前仅钉死 Ubuntu 24.04 (noble) 的 WARP deb sha256；请使用 Ubuntu 24.04、补齐 config/versions.env 校验值，或传 --skip-warp"
+    got=$(apt-cache show "cloudflare-warp=$WARP_VERSION" | awk '/^SHA256:/{print $2; exit}')
+    [ "$got" = "$_warp_sha" ] || die "WARP deb sha256 与钉死值不符（$got）"
     apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades "cloudflare-warp=$WARP_VERSION" >/dev/null
     apt-mark hold cloudflare-warp >/dev/null
@@ -515,6 +537,7 @@ step "8/10 TLS 证书 ($DOMAIN)"
 install -m 700 -d "$SKYLINE_DIR"
 install_file "$R/root/skyline/cert-reload.sh" "$SKYLINE_DIR/cert-reload.sh" 700 || true
 install_file "$R/root/skyline/renew-cert.sh"  "$SKYLINE_DIR/renew-cert.sh" 755 || true
+install_file "$R/etc/logrotate.d/skyline-acme" /etc/logrotate.d/skyline-acme 644 || true
 CERT_OK=0
 if [ -s "$CERT_DIR/fullchain.pem" ] && [ -s "$CERT_DIR/key.pem" ] && openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -checkend $((30*86400)) >/dev/null 2>&1 \
    && openssl x509 -in "$CERT_DIR/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -q "DNS:$DOMAIN"; then
@@ -549,8 +572,14 @@ if [ "$CERT_OK" = 0 ]; then
       || { rc=$?; [ $rc -eq 2 ] || die "证书签发失败 (acme.sh rc=$rc)。常见原因: 安全组/防火墙未放行 TCP 443、域名解析不对、LE 限频"; }
     $AC --install-cert -d "$DOMAIN" --ecc --fullchain-file "$CERT_DIR/fullchain.pem" --key-file "$CERT_DIR/key.pem" --reloadcmd "$SKYLINE_DIR/cert-reload.sh"
     rm -f "$CERT_DIR/SELF_SIGNED"
-    [ "${SUB_RESTART:-0}" = 1 ] && systemctl start skyline-sub || true
-    [ "${BOX_RESTART:-0}" = 1 ] && systemctl start skyline-box || true
+    if [ "${SUB_RESTART:-0}" = 1 ]; then
+      systemctl start skyline-sub >/dev/null 2>&1 || true
+      SUB_RESTART=0
+    fi
+    if [ "${BOX_RESTART:-0}" = 1 ]; then
+      systemctl start skyline-box >/dev/null 2>&1 || true
+      BOX_RESTART=0
+    fi
   fi
   CHANGED=1
 fi

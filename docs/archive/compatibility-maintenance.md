@@ -1,6 +1,8 @@
+> [!NOTE] 历史归档参考（对应早期 Xray/单功能拆分期，已被现行 sing-box 1.14.4 单进程架构替代，请优先阅读 docs/maintenance.md）
+
 # 维护参考（当前架构：sing-box 1.14.4 单进程）
 
-> **2026-11-26 起**：新装与重装的服务端内核仅为 **sing-box 1.14.4**（`skyline-box.service`，配置 `/usr/local/etc/sing-box/config.json`），全面下线 Xray。HY2 主力、可选 VLESS+WS、按需 REALITY、Salamander 冷备入站均在同一进程。Google 出口已拆成 `--gemini-exit` / `--google-exit` / `--translate-exit`（默认 `direct`，送中机常用 `warp-v6`；`--translate-exit` 默认 `inherit`）。旧的 `--google-via-warp` 仅在未显式指定新参数时映射为送中机方案 B。服务端默认 `--quic-reject global`、`--ipv4-only-direct auto`。需要 Chrome 内置翻译时用 `--clean-landing`，单台送中机不能保证该接口可用。Rithmic/ATAS 服务端永直出。下文若仍出现 Xray 主栈、`sb-reality.service` 或一刀切 `--google-via-warp` 的叙述，视为历史验收记录，不能覆盖 [README](../README.md) 与 [AGENTS.md](../AGENTS.md)。
+> **2026-11-26 起**：新装与重装的服务端内核仅为 **sing-box 1.14.4**（`skyline-box.service`，配置 `/usr/local/etc/sing-box/config.json`），全面下线 Xray。HY2 主力、可选 VLESS+WS、按需 REALITY、Salamander 冷备入站均在同一进程。Google 出口已拆成 `--gemini-exit` / `--google-exit` / `--translate-exit`（默认 `direct`，送中机常用 `warp-v6`；`--translate-exit` 默认 `inherit`）。旧的 `--google-via-warp` 仅在未显式指定新参数时映射为送中机方案 B。服务端默认 `--quic-reject global`、`--ipv4-only-direct auto`。需要 Chrome 内置翻译时用 `--clean-landing`，单台送中机不能保证该接口可用。Rithmic/ATAS 服务端永直出。下文若仍出现 Xray 主栈、`sb-reality.service` 或一刀切 `--google-via-warp` 的叙述，视为历史验收记录，不能覆盖 [README](../../README.md) 与 [AGENTS.md](../../AGENTS.md)。
 
 
 根AGENTS.md与README.md覆盖下列历史默认及状态说明。旧字段兼容只表示可以离线解析，不表示允许接管旧主机。v2已经统一源码命名，但不允许直接覆盖旧安装；必须先阅读migration-v2.md。
@@ -185,7 +187,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
 - 校验：`verify-skyline.sh` 分别断言三项（state 缺失时从线上配置推断）。清单按公开登记资料交叉核对，原始来源变更记录保留于Git历史。
 
 ### 可选调优 2：fq flow_limit / HY2 带宽(BBR) / 跳跃间隔 / REALITY 备用目标 / Salamander 冷备 / 回程监测
-- 全部独立开关，默认值都是"安全、不改变线上行为"；不开时服务器渲染与基线逐字节一致（`scripts/test-local.sh` 断言）。细节、取舍与实测见 [docs/tuning.md](tuning.md)。
+- 全部独立开关，默认值都是"安全、不改变线上行为"；不开时服务器渲染与基线逐字节一致（`scripts/test-local.sh` 断言）。细节、取舍与实测见 [docs/tuning.md](../tuning.md)。
   | 开关（state.env） | 默认 | 作用 | 已部署机器单独开关（VPS 上 root；先备份到 `/root/skyline-backup-<项>-<时间>`，失败自动回滚） |
   |---|---|---|---|
   | `--fq-flow-limit N`（`FQ_FLOW_LIMIT`） | 0 = 不动（内核 100） | systemd oneshot `skyline-fq-tune` 把默认路由网卡上的 fq 每流队列调到 N（推荐 1000）；mq 根若是内核默认 `0:` 句柄会先改成 `1:`（计数器随之清零）。不重启代理 | `tools/apply-fq-tune.sh --check` / `--apply 1000` / `--disable`（恢复 100） |

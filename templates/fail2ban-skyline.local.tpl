@@ -16,7 +16,7 @@ bantime = 1h
 
 [recidive]
 enabled = true
-backend = systemd
+backend = auto
 logpath = /var/log/fail2ban.log
 banaction = nftables-allports
 protocol = all

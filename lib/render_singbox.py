@@ -390,8 +390,9 @@ def build() -> dict[str, Any]:
     emit_direct_ahead(rules, rithmic_dom, None, ipv4_only_on, cidrs=rithmic_cidr)
 
     # 固定 SOCKS（历史开关，通常覆盖 Claude）排在默认 Claude→WARP 之前。
+    # UDP 先拒绝：上游 SOCKS5 通常不可靠承载 UDP，不能把 QUIC 送进去。
     if static_host:
-        rules.append(domain_rule(static_dom, None, outbound="static-socks"))
+        emit_proxy_exit(rules, static_dom, [], "static-socks", prefer_v6=False)
 
     # Claude → warp（若已被 static-socks 覆盖，本规则不会命中那些后缀）。
     emit_proxy_exit(rules, claude, [], "warp", prefer_v6=False)

@@ -1,4 +1,4 @@
-# 启用固定 SOCKS5 上游后，这些域名 (tcp+udp) 固定走它，fail-closed。
+# 启用固定 SOCKS5 上游后，这些域名的 TCP 走它（fail-closed）；UDP 先拒绝。
 anthropic.com
 claude.ai
 claude.com

@@ -169,13 +169,13 @@ done
 kill "$HPID" 2>/dev/null; ip addr del 198.51.100.77/32 dev lo 2>/dev/null
 kill "$FKPID" 2>/dev/null
 CE sh -c 'cd /root/skyline && ./gen-clients.sh --out /tmp/cl3 >/dev/null 2>&1 && grep -q "^vless://" /tmp/cl3/hy2.txt && grep -q mport=25000-29999 /tmp/cl3/hy2.txt' && ok "容器内 gen-clients: 含 REALITY + HOP 节点" || bad "容器内 gen-clients 缺附加节点"
-echo "== 阶段7: 回滚演练 (rollback.sh 还原首个 REALITY 部署之前的状态)"
-BK=$(CE sh -c 'grep -l sing-box-reality/config.json /root/skyline/backup/*/created.list 2>/dev/null | head -1 | xargs -r dirname | xargs -r basename')
-[ -n "$BK" ] && CE sh -c "/root/skyline/kit/tools/rollback.sh $BK" >/tmp/skyline-rb.log 2>&1 && ok "rollback.sh $BK 退出码 0" || { bad "rollback 失败/找不到备份"; tail -10 /tmp/skyline-rb.log; }
-CE test -f /etc/sing-box-reality/config.json && bad "回滚后 sing-box REALITY 配置仍在" || ok "回滚后 sing-box REALITY 配置已删除"
-CE systemctl is-active --quiet skyline-box && bad "回滚后 skyline-box 仍在运行" || ok "回滚后 skyline-box 已停止"
-CE systemctl is-active --quiet xray@reality && bad "回滚后 xray@reality 竟在运行" || ok "回滚后 xray@reality 仍未运行"
-true  # 新架构单进程，回滚语义由 backup 决定；此处不再要求旧 xray 单元
+echo "== 阶段7: 回滚演练 (还原首个不含 reality-in 的 sing-box 配置备份)"
+BK=$(CE sh -c 'for d in /root/skyline/backup/*; do f="$d/rootfs/usr/local/etc/sing-box/config.json"; [ -f "$f" ] || continue; grep -q reality-in "$f" && continue; basename "$d"; break; done')
+[ -n "$BK" ] && CE sh -c "/root/skyline/kit/tools/rollback.sh $BK" >/tmp/skyline-rb.log 2>&1 && ok "rollback.sh $BK 退出码 0" || { bad "rollback 失败/找不到不含 reality-in 的备份"; tail -10 /tmp/skyline-rb.log; }
+CE sh -c 'grep -q reality-in /usr/local/etc/sing-box/config.json' && bad "回滚后配置仍含 reality-in" || ok "回滚后配置不再含 reality-in"
+CE systemctl is-active --quiet skyline-box && ok "回滚后 skyline-box 继续运行（纯 HY2）" || bad "回滚后 skyline-box 未保持 active"
+CE sh -c "ss -Hltnp 'sport = :443' | grep -q sing-box" && bad "回滚后 TCP 443 仍被 sing-box 监听" || ok "回滚后 TCP 443 不再被 sing-box 监听"
+CE systemctl is-active --quiet xray@reality && bad "回滚后 xray@reality 竟在运行" || ok "回滚后 xray@reality 未运行"
 if [ "$WARP" = 1 ]; then
   echo "== 阶段5: WARP 安装试跑（预期在注册处失败）"
   D --close-ssh22 >/tmp/skyline-run5.log 2>&1; CE dpkg-query -W cloudflare-warp 2>/dev/null | grep -q "2026" && ok "钉死版本的 cloudflare-warp deb 通过指纹+sha256 校验并安装" || bad "WARP deb 未装上"

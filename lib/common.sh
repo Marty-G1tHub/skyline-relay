@@ -21,7 +21,7 @@ warn() { printf '%s[warn]%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
 die()  { printf '%s[FATAL]%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2; exit 1; }
 
 # ---------- 参数优先级: 命令行 > 环境变量 > state/secrets > 默认 ----------
-STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME WS_PORT WS_BACKEND GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT CLEAN_LANDING"
+STATE_VARS="SKYLINE_SCHEMA SERVER_IP DOMAIN SSH_PORT HY2_PORT FALLBACK_PORT SSH_CLOSED ACME_EMAIL WITH_SUB STATIC_SOCKS_HOST STATIC_SOCKS_PORT STATIC_SOCKS_USER NODE_NAME PROVIDER_NAME UP_MBPS DOWN_MBPS MASQ_MODE MASQ_URL ACCESS_LOG HOP_RANGE REALITY_ENABLE REALITY_DEST REALITY_PUBLIC_KEY AI_IP_RULES AUTO_UPDATES CERT_ALERT_DAYS KEY_ONLY EXTRA_TCP_PORTS EXTRA_UDP_PORTS REALITY_PORT STREAM_TUNE RITHMIC_PIN TCP_TUNE FQ_FLOW_LIMIT RPS_TUNE HOP_INTERVAL REALITY_DEST_BACKUP SALAMANDER_PORT SALAMANDER_ENABLE ROUTE_MONITOR MONITOR_TARGETS MONITOR_CALENDAR MONITOR_KEEP_DAYS SPEEDTEST_PORT SPEEDTEST_SERVICE CLIENT_AUTO_GROUP CLIENT_HEALTH_URL REALITY_PQ_TEST CLASH_LAYOUT CLASH_REALITY_NAME REALITY_CLIENT_PQ CLIENT_HEALTH_INTERVAL CLIENT_HEALTH_TIMEOUT CERT_RENEW_AT MONITOR_GEOIP MONITOR_RANDOM_DELAY SWAP_MB JOURNAL_MAX LEAN_SERVICES WS_BACKUP_MODE WS_HOSTNAME WS_PORT WS_BACKEND GEMINI_EXIT GOOGLE_EXIT TRANSLATE_EXIT QUIC_REJECT IPV4_ONLY_DIRECT CLEAN_LANDING"
 SECRET_VARS="HY2_PASSWORD SUB_TOKEN STATIC_SOCKS_PASS REALITY_UUID REALITY_PRIVATE_KEY REALITY_SHORT_ID SALAMANDER_PASSWORD WS_UUID WS_PATH"
 
 load_state() {
@@ -317,6 +317,12 @@ render_all() {
     render_tpl "$TPL_DIR/skyline-fq-tune.service.tpl" > "$out/etc/systemd/system/skyline-fq-tune.service"
     chmod 700 "$out/usr/local/sbin/skyline-fq-tune.sh"
   fi
+  if [ "${RPS_TUNE:-0}" = 1 ]; then
+    render_tpl "$TPL_DIR/sysctl-99-skyline-rps.conf.tpl" > "$out/etc/sysctl.d/99-skyline-rps.conf"
+    render_tpl "$TPL_DIR/skyline-rps.sh.tpl"             > "$out/usr/local/sbin/skyline-rps.sh"
+    render_tpl "$TPL_DIR/skyline-rps.service.tpl"        > "$out/etc/systemd/system/skyline-rps.service"
+    chmod 700 "$out/usr/local/sbin/skyline-rps.sh"
+  fi
   # Salamander 冷备作为主进程的额外 HY2 入站：仅当 SALAMANDER_PORT 非空且 SALAMANDER_ENABLE=1 时才写入 config.json 并由 nft 放行。
   if [ "${ROUTE_MONITOR:-0}" = 1 ]; then
     render_route_monitor "$out/usr/local/sbin/skyline-route-monitor.sh" "$out/etc/systemd/system"
@@ -406,6 +412,7 @@ resolve_params() { # 在 load_state 之后调用
   : "${AUTO_UPDATES:=1}"
   : "${CERT_ALERT_DAYS:=14}"
   : "${FQ_FLOW_LIMIT:=0}"           # >0 = 开机后把网卡 fq qdisc 的 flow_limit 调到该值（推荐 1000）；0 = 不动（内核默认 100）
+  : "${RPS_TUNE:=0}"                # 1 = 多核+单/少队列网卡开启 RPS 软中断分摊 + 调高 netdev_budget（99-skyline-rps.conf + skyline-rps.service）；0 = 不动
   : "${HOP_INTERVAL:=30}"           # 端口跳跃间隔(秒)，必须是纯整数（默认 30）。旧的 "20-60" 字符串区间已废弃（会让 NetProxy 等导入失败），resolve_params 回落到 30
   : "${REALITY_DEST_BACKUP:=}"      # REALITY 备用伪装目标（只记录；tools/switch-reality-dest.sh 一键切换）
   : "${SALAMANDER_PORT:=}"          # HY2+Salamander 冷备 UDP 端口；空 = 不准备
@@ -538,6 +545,7 @@ resolve_params() { # 在 load_state 之后调用
   [[ "$UP_MBPS" =~ ^[0-9]+$ ]] && [[ "$DOWN_MBPS" =~ ^[0-9]+$ ]] || die "UP_MBPS/DOWN_MBPS 必须是非负整数（0 = BBR）"
   [[ "$FQ_FLOW_LIMIT" =~ ^[0-9]+$ ]] || die "FQ_FLOW_LIMIT 非法: $FQ_FLOW_LIMIT（0 = 关闭，或 100..100000）"
   if [ "$FQ_FLOW_LIMIT" != 0 ]; then [ "$FQ_FLOW_LIMIT" -ge 100 ] && [ "$FQ_FLOW_LIMIT" -le 100000 ] || die "FQ_FLOW_LIMIT 应在 100..100000（推荐 1000）"; fi
+  case "$RPS_TUNE" in 0|1) ;; *) die "RPS_TUNE 只能 0|1";; esac
   if [[ "$HOP_INTERVAL" =~ ^[0-9]+$ ]]; then
     [ "$HOP_INTERVAL" -ge 5 ] && [ "$HOP_INTERVAL" -le 3600 ] || die "HOP_INTERVAL 应在 5..3600 秒"
   elif [[ "$HOP_INTERVAL" =~ ^([0-9]+)-([0-9]+)$ ]]; then
@@ -629,6 +637,49 @@ fq_tune_remove() {
     rm -f /etc/systemd/system/skyline-fq-tune.service /usr/local/sbin/skyline-fq-tune.sh
     systemctl daemon-reload
   fi
+}
+
+# ---------- 可选网卡多核 RPS + netdev_budget（RPS_TUNE） ----------
+RPS_TUNE_KEYS="net.core.rps_sock_flow_entries net.core.netdev_budget net.core.netdev_budget_usecs"
+rps_tune_install() { # $1 = 渲染树根
+  local k orig="$SKYLINE_DIR/rps-tune.orig"
+  if [ ! -e /etc/sysctl.d/99-skyline-rps.conf ] && [ ! -e "$orig" ] && [ "$(sysctl -n net.core.rps_sock_flow_entries 2>/dev/null || echo 0)" = 0 ]; then
+    mkdir -p "$SKYLINE_DIR"
+    for k in $RPS_TUNE_KEYS; do
+      printf '%s=%s\n' "$k" "$(sysctl -n "$k" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/ $//')"
+    done > "$orig"
+    chmod 600 "$orig"
+  fi
+  install -m 644 "$1/etc/sysctl.d/99-skyline-rps.conf" /etc/sysctl.d/99-skyline-rps.conf
+  sysctl -p /etc/sysctl.d/99-skyline-rps.conf >/dev/null 2>&1 || warn "  部分 RPS sysctl 未能立即生效（容器内常见）"
+  install -m 700 "$1/usr/local/sbin/skyline-rps.sh" /usr/local/sbin/skyline-rps.sh
+  install -m 644 "$1/etc/systemd/system/skyline-rps.service" /etc/systemd/system/skyline-rps.service
+  systemctl daemon-reload
+  systemctl enable skyline-rps.service >/dev/null 2>&1
+  systemctl restart skyline-rps.service || { warn "  skyline-rps 应用失败（容器/只读 sysfs 时常见）"; return 1; }
+}
+rps_tune_remove() {
+  if [ -e /etc/systemd/system/skyline-rps.service ]; then
+    systemctl disable --now skyline-rps.service >/dev/null 2>&1 || true   # ExecStop = reset 归零 rps_cpus / rps_flow_cnt
+    rm -f /etc/systemd/system/skyline-rps.service /usr/local/sbin/skyline-rps.sh
+    systemctl daemon-reload
+  elif [ -x /usr/local/sbin/skyline-rps.sh ]; then
+    /usr/local/sbin/skyline-rps.sh reset >/dev/null 2>&1 || true
+    rm -f /usr/local/sbin/skyline-rps.sh
+  else
+    rm -f /usr/local/sbin/skyline-rps.sh
+  fi
+  local k v orig="$SKYLINE_DIR/rps-tune.orig"
+  [ -e /etc/sysctl.d/99-skyline-rps.conf ] || [ -e "$orig" ] || [ "${1:-}" = force ] || return 0
+  rm -f /etc/sysctl.d/99-skyline-rps.conf
+  declare -A def=([net.core.rps_sock_flow_entries]=0 [net.core.netdev_budget]=300 [net.core.netdev_budget_usecs]=2000)
+  for k in $RPS_TUNE_KEYS; do
+    v="${def[$k]}"
+    [ -r "$orig" ] && v=$(awk -F= -v k="$k" '$1==k{print substr($0,length(k)+2)}' "$orig" | tail -1) && [ -n "$v" ] || v="${def[$k]}"
+    sysctl -w "$k=$v" >/dev/null 2>&1 || warn "  无法恢复 $k"
+  done
+  rm -f "$orig"
+  sysctl --system >/dev/null 2>&1 || true
 }
 
 # ---------- 每晚回程监测（ROUTE_MONITOR）：nexttrace 官方 release，sha256 钉死 ----------

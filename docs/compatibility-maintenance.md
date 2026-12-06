@@ -189,6 +189,7 @@ ssh -p 40022 root@<服务器IP> true          # 用户/你确认能登录（这�
   | 开关（state.env） | 默认 | 作用 | 已部署机器单独开关（VPS 上 root；先备份到 `/root/skyline-backup-<项>-<时间>`，失败自动回滚） |
   |---|---|---|---|
   | `--fq-flow-limit N`（`FQ_FLOW_LIMIT`） | 0 = 不动（内核 100） | systemd oneshot `skyline-fq-tune` 把默认路由网卡上的 fq 每流队列调到 N（推荐 1000）；mq 根若是内核默认 `0:` 句柄会先改成 `1:`（计数器随之清零）。不重启代理 | `tools/apply-fq-tune.sh --check` / `--apply 1000` / `--disable`（恢复 100） |
+  | `--rps-tune`（`RPS_TUNE`） | `0` = 不动 | 多 vCPU 且网卡 RX 队列少于核数时开启 RPS 多核收包（`rps_flow_cnt = 32768 / 队列数`）+ `netdev_budget=600`/`netdev_budget_usecs=4000`；单核或硬件多队列 RSS 自动跳过。不重启代理 | `tools/apply-rps-tune.sh --check` / `--apply` / `--disable`（归零并恢复原 sysctl） |
   | `--up-mbps/--down-mbps`（`UP_MBPS/DOWN_MBPS`） | **0/0** = 客户端不写 up/down → BBR | >0 = 客户端 Brutal 定速。服务端不强制 Brutal（Xray hysteria 入站不设 up/down），所以由客户端决定 | 改 state.env 后 `gen-clients.sh` 重新生成客户端 |
   | `--hop-interval`（`HOP_INTERVAL`） | `30` | 必须是纯整数。旧的 `20-60` 字符串区间已废弃（会回落到 `30`），禁止再写入 yaml。只影响客户端文件 | 改 state.env 后重新生成客户端 |
   | `--reality-dest-backup HOST`（`REALITY_DEST_BACKUP`） | 空 | 只记录备用伪装目标，不切换 | `tools/switch-reality-dest.sh --check [HOST]` / `--record HOST` / `--apply [HOST] --yes`（重启 sb-reality，REALITY 断几秒；原目标变备用；之后必须重新生成客户端） |

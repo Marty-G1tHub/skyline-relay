@@ -1,4 +1,4 @@
-# 调优与冷备选项（fq / BBR / 跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测 / 测速端口 / 客户端自动切换）
+# 调优与冷备选项（fq / RPS / BBR / 跳跃间隔 / REALITY 备用 / Salamander 冷备 / 回程监测 / 测速端口 / 客户端自动切换）
 
 
 > **2026-11-26**：Salamander 冷备已改为 `skyline-box` 主进程中的 `hy2-salamander` 入站，不再使用独立 `xray-salamander` 服务。启用/关闭会短暂重启主进程。STREAM_TUNE 只影响 sing-box 的 `tcp_keep_alive`；不再有 Xray `connIdle`。详见 README 服务端出口参数。
@@ -19,6 +19,15 @@
 - 判断效果：晚高峰后看 `flows_plimit` 是否仍为 0、`SndbufErrors` 是否不再增长（回程监测日志每晚记录一次这两项快照）。
 - 默认路由网卡不是 fq（如 `noqueue`/虚拟网卡）时脚本什么都不做，只报告。
 - 单队列网卡（根直接是 `fq 0: root`，没有 mq，常见于 1 个 tx 队列的 KVM）直接替换根 fq，不需要改句柄。iproute2 只在 `flows_plimit` 非 0 时才打印该字段，`--check` 缺失时按 0 显示。
+
+## 1b. 网卡多核 RPS + netdev_budget（`--rps-tune` / `tools/apply-rps-tune.sh`）
+
+- **问题与适用范围**：部分多 vCPU 云服务器虚拟网卡只有一个 RX 队列（`/sys/class/net/<dev>/queues/rx-0`），默认所有收包 softirq 只落在 CPU0；单核或硬件本身已是多队列 RSS（`rx_queues >= vCPU`）的机器不需要 RPS，强开反而增加跨核 IPI 开销。
+- **动态防护与参数计算**：`/usr/local/sbin/skyline-rps.sh` 按在线 CPU 数动态计算内核位图掩码（支持任意核数，含超过 32 核的逗号分组掩码），仅在 `cpus > 1` 且 `0 < queues < cpus` 时启用并按 `32768 / queues` 计算每队列 `rps_flow_cnt`；单核或 `queues >= cpus` 时自动跳过（退出码 0）。
+- **sysctl 持久化（`/etc/sysctl.d/99-skyline-rps.conf`）**：`net.core.rps_sock_flow_entries=32768`、`net.core.netdev_budget=600`、`net.core.netdev_budget_usecs=4000`。启用前若尚未调优且原 `rps_sock_flow_entries=0`，会把原值记录在 `/root/skyline/rps-tune.orig`（`600`），`--disable` / `--no-rps-tune` 时恢复原值或内核默认值（`0 / 300 / 2000`）。
+- **服务与边界**：systemd oneshot `skyline-rps.service`（`After=network-online.target`、`RemainAfterExit=yes`、`ExecStop` 归零 `rps_cpus`/`rps_flow_cnt`）。不重启 `skyline-box`，不动 `sshd` 与 `nftables`。
+- **实测边界记录（2 vCPU / 单 RX 队列 KVM）**：开启后 CPU0 软中断倾斜从约 99.25% 降至两核均衡（约 52.6% / 47.4%）；但单靠 RPS 并未消除套接字层的 `Udp RcvbufErrors` 与 `softnet_stat time_squeeze`，后者仍受套接字缓冲、公网突发与宿主机调度限制。
+- 命令：`tools/apply-rps-tune.sh --check`（只读：队列掩码、sysctl、`softnet_stat`、UDP snmp）/ `--apply` / `--disable`。
 
 ## 2. HY2 带宽：默认 BBR（`--up-mbps/--down-mbps`，默认 0/0）
 
@@ -95,7 +104,7 @@
 
 ## 校验
 
-- `verify-skyline.sh` 的"fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
+- `verify-skyline.sh` 的"fq / RPS / Salamander 冷备 / 回程监测 / REALITY 备用目标"一节按 state 断言：fq 单元与 flow_limit、RPS 单元与掩码/`rps_sock_flow_entries`/`netdev_budget`（支持 `--infer` 从线上文件推断）、冷备未运行/未自启/无监听/无 nft 规则（或启用时反之）、监测 timer 与下次运行、备用目标可用（TLS1.3 + h2）。渲染文件参与逐字节漂移对比。
 - `scripts/test-local.sh`：默认渲染与基线一致；全选项 dry-run 的渲染内容；非法参数用例；冷备 nft 只多一条规则；客户端定版红线（DNS/TUN/sniffer/NCSI/规则 6 级顺位）、默认无 up/down、跳跃间隔为纯整数、独立 Rithmic select 组、AUTO 仅为 url-test 且只含 HY2、`CLIENT_AUTO_GROUP=0` 与去掉 AUTO 后逐行一致、PQ 测试节点隔离，测速端口不进 nft 与端口冲突校验，并用 mihomo -t / sing-box check 校验。
 
 ## 5e. 首次审计修复项（2026-10）

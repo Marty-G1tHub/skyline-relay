@@ -102,6 +102,7 @@ if [ $INFER = 1 ] || [ -z "${SSH_PORT:-}" ] || [ -z "${HY2_PASSWORD:-}" ]; then
   if [ -z "${TCP_TUNE:-}" ]; then [ -e /etc/sysctl.d/99-skyline-tcp.conf ] && TCP_TUNE=1 || TCP_TUNE=0; fi
   [ -d /etc/apt/apt.conf.d ] && { [ -e /etc/apt/apt.conf.d/52skyline-unattended ] && AUTO_UPDATES=1 || AUTO_UPDATES=0; }
   if [ -z "${FQ_FLOW_LIMIT:-}" ] && [ -r /usr/local/sbin/skyline-fq-tune.sh ]; then FQ_FLOW_LIMIT=$(sed -nE 's/^LIMIT=([0-9]+).*/\1/p' /usr/local/sbin/skyline-fq-tune.sh | head -1); fi
+  if [ -z "${RPS_TUNE:-}" ]; then { [ -e /etc/systemd/system/skyline-rps.service ] || [ -e /etc/sysctl.d/99-skyline-rps.conf ]; } && RPS_TUNE=1 || RPS_TUNE=0; fi
   if [ -z "${JOURNAL_MAX:-}" ] && [ -r /etc/systemd/journald.conf.d/50-skyline.conf ]; then JOURNAL_MAX=$(sed -nE 's/^SystemMaxUse=(.*)/\1/p' /etc/systemd/journald.conf.d/50-skyline.conf); fi
   if [ -z "${SWAP_MB:-}" ] && [ -e /swapfile-skyline ]; then SWAP_MB=$(( $(stat -c %s /swapfile-skyline) / 1048576 )); fi
   if [ -z "${SALAMANDER_PORT:-}" ] && jq -e '[.inbounds[]|select(.tag=="hy2-salamander")]|length==1' "$C" >/dev/null 2>&1; then
@@ -371,12 +372,27 @@ if [ -x /usr/local/bin/sing-box ] && [ -n "${HY2_PASSWORD:-}" ]; then
 else wrn "跳过 HY2 端到端（缺 /usr/local/bin/sing-box 或 HY2 密码）"; fi
 
 # ---------- F3. 调优 / 冷备 / 监测（tuning-research 2026-10）----------
-echo "-- fq / Salamander 冷备 / 回程监测 / REALITY 备用目标"
+echo "-- fq / RPS / Salamander 冷备 / 回程监测 / REALITY 备用目标"
 if [ "${FQ_FLOW_LIMIT:-0}" != 0 ]; then
   chk "systemd: skyline-fq-tune enabled（开机后重设 fq flow_limit=$FQ_FLOW_LIMIT）" systemctl is-enabled --quiet skyline-fq-tune
   if fqs=$(/usr/local/sbin/skyline-fq-tune.sh status 2>&1); then ok "fq flow_limit 全部 = $FQ_FLOW_LIMIT（$(tail -1 <<<"$fqs")）"; else bad "fq flow_limit 未生效: $(tr '\n' ' ' <<<"$fqs" | cut -c1-200)"; fi
 else
   [ -e /etc/systemd/system/skyline-fq-tune.service ] && wrn "FQ_FLOW_LIMIT=0 但 skyline-fq-tune.service 仍存在（tools/apply-fq-tune.sh --disable）" || ok "FQ_FLOW_LIMIT=0（未调 fq，内核默认 flow_limit）"
+fi
+if [ "${RPS_TUNE:-0}" = 1 ]; then
+  chk "systemd: skyline-rps enabled（开机后应用网卡 RPS）" systemctl is-enabled --quiet skyline-rps
+  if rpss=$(/usr/local/sbin/skyline-rps.sh status 2>&1); then
+    ok "网卡 RPS 状态通过（$(head -1 <<<"$rpss")）"
+  else
+    bad "网卡 RPS 未生效: $(tr '\n' ' ' <<<"$rpss" | cut -c1-200)"
+  fi
+  if ! systemd-detect-virt -cq 2>/dev/null; then
+    chk "sysctl: RPS rps_sock_flow_entries>=32768 / netdev_budget>=600" bash -c "[ \$(sysctl -n net.core.rps_sock_flow_entries) -ge 32768 ] && [ \$(sysctl -n net.core.netdev_budget) -ge 600 ]"
+  fi
+else
+  { [ -e /etc/systemd/system/skyline-rps.service ] || [ -e /etc/sysctl.d/99-skyline-rps.conf ]; } \
+    && wrn "RPS_TUNE=0 但 skyline-rps 文件仍存在（tools/apply-rps-tune.sh --disable）" \
+    || ok "RPS_TUNE=0（未启用 RPS，内核默认收包）"
 fi
 if [ -n "${SALAMANDER_PORT:-}" ]; then
   if [ "${SALAMANDER_ENABLE:-0}" = 1 ]; then

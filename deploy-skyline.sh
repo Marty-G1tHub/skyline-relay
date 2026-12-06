@@ -69,6 +69,8 @@ deploy-skyline.sh [选项]   （也可用同名大写环境变量，如 SSH_PORT
   --hop-interval S        客户端端口跳跃间隔，必须是纯整数（默认 30）。旧的 20-60 字符串区间已废弃（会回落到 30）。HOP_INTERVAL
   --fq-flow-limit N       开机后把网卡 fq qdisc 的 flow_limit 调到 N（推荐 1000；内核默认 100，HY2 单流突发易被 fq 丢包）。FQ_FLOW_LIMIT；单独开关用 tools/apply-fq-tune.sh
   --no-fq-flow-limit      关闭（停用 skyline-fq-tune 并恢复 100）
+  --rps-tune              多核且网卡 RX 队列少于 vCPU 时开启 RPS 多核收包 + 调高 netdev_budget（99-skyline-rps.conf + skyline-rps.service）。RPS_TUNE；单独开关用 tools/apply-rps-tune.sh
+  --no-rps-tune           关闭（停用 skyline-rps 并归零 rps_cpus/rps_flow_cnt、恢复原 sysctl）
   --reality-dest-backup HOST  记录 REALITY 备用伪装目标（不切换；tools/switch-reality-dest.sh --apply 一键切换）。REALITY_DEST_BACKUP
   --salamander-port N     准备 HY2+Salamander 冷备（主进程额外 UDP 入站；默认不启用、nft 不放行）。SALAMANDER_PORT
   --salamander-enable / --salamander-disable  冷备启用（服务运行 + nft 放行）/ 停用。SALAMANDER_ENABLE；单独开关用 tools/salamander.sh
@@ -148,6 +150,8 @@ while [ $# -gt 0 ]; do
     --hop-interval) HOP_INTERVAL="$2"; shift 2;;
     --fq-flow-limit) FQ_FLOW_LIMIT="$2"; shift 2;;
     --no-fq-flow-limit) FQ_FLOW_LIMIT=0; shift;;
+    --rps-tune) RPS_TUNE=1; shift;;
+    --no-rps-tune) RPS_TUNE=0; shift;;
     --reality-dest-backup) REALITY_DEST_BACKUP="$2"; shift 2;;
     --salamander-port) SALAMANDER_PORT="$2"; shift 2;;
     --salamander-enable) SALAMANDER_ENABLE=1; shift;;
@@ -321,6 +325,10 @@ if [ "$FQ_FLOW_LIMIT" != 0 ]; then
   for f in usr/local/sbin/skyline-fq-tune.sh etc/systemd/system/skyline-fq-tune.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
   fq_tune_install "$R" && log "  FQ_FLOW_LIMIT=$FQ_FLOW_LIMIT: skyline-fq-tune 已启用（$(/usr/local/sbin/skyline-fq-tune.sh status | tail -1)）"
 else fq_tune_remove; fi
+if [ "$RPS_TUNE" = 1 ]; then
+  for f in etc/sysctl.d/99-skyline-rps.conf usr/local/sbin/skyline-rps.sh etc/systemd/system/skyline-rps.service; do [ -e "/$f" ] && { mkdir -p "$BACKUP_DIR/rootfs/$(dirname "$f")"; cp -a "/$f" "$BACKUP_DIR/rootfs/$f"; }; done
+  rps_tune_install "$R" && log "  RPS_TUNE=1: skyline-rps 已启用（$(/usr/local/sbin/skyline-rps.sh status | head -1)）"
+else rps_tune_remove; fi
 
 # ---------- 3. sing-box 1.14.4 ----------
 step "3/10 sing-box $SINGBOX_VERSION"

@@ -87,7 +87,7 @@ echo "== shellcheck"
 if command -v shellcheck >/dev/null; then
   if shellcheck -x -S warning deploy-skyline.sh gen-clients.sh verify-skyline.sh lib/common.sh tools/*.sh scripts/*.sh >"$T/sc" 2>&1; then ok "shellcheck 全部通过"; else bad "shellcheck"; head -40 "$T/sc"; fi
   # 渲染出来的服务器端脚本也检查
-  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh skyline-cert-check.sh skyline-fq-tune.sh skyline-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
+  for t in warp-watchdog.sh cert-reload.sh renew-cert.sh skyline-cert-check.sh skyline-fq-tune.sh skyline-rps.sh skyline-route-monitor.sh; do shellcheck -s bash -S warning "templates/$t.tpl" >"$T/sc2" 2>&1 && ok "shellcheck templates/$t.tpl" || { bad "shellcheck templates/$t.tpl"; head -10 "$T/sc2"; }; done
 else skip "shellcheck 未安装"; fi
 
 echo "== 渲染矩阵 (deploy-skyline.sh --dry-run: 含 sing-box check 与 nft -c)"
@@ -663,6 +663,75 @@ if grep -q 'grep -qi deprecated' tools/salamander.sh && \
 else
   bad "D3: 维护工具缺少 deprecated 门禁"
 fi
+
+echo "== v2.2.0 回归 (RPS_TUNE)"
+for f in etc/sysctl.d/99-skyline-rps.conf usr/local/sbin/skyline-rps.sh etc/systemd/system/skyline-rps.service; do
+  [ ! -e "$T/r1/$f" ] && ok "默认(RPS_TUNE=0): 无 $f" || bad "默认不应渲染 $f"
+done
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --no-rps-tune --render-dir "$T/rps0" >/dev/null 2>&1
+diff -r "$T/gw0" "$T/rps0" >/dev/null && ok "--no-rps-tune = 默认渲染（逐字节一致）" || bad "--no-rps-tune 渲染与默认不同"
+# shellcheck disable=SC2086
+env $FIXWS ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --no-reality --rps-tune --render-dir "$T/rps1" >"$T/orps" 2>&1 && ok "dry-run: --rps-tune" || { bad "dry-run: --rps-tune"; tail -8 "$T/orps"; }
+rps_diff=$(diff -rq "$T/gw0" "$T/rps1" 2>&1)
+if [ "$(grep -c . <<<"$rps_diff")" = 3 ] && \
+   grep -q "Only in $T/rps1/etc/sysctl.d: 99-skyline-rps.conf" <<<"$rps_diff" && \
+   grep -q "Only in $T/rps1/usr/local/sbin: skyline-rps.sh" <<<"$rps_diff" && \
+   grep -q "Only in $T/rps1/etc/systemd/system: skyline-rps.service" <<<"$rps_diff"; then
+  ok "--rps-tune: 与默认相比仅多 3 个 RPS 文件（config.json/nftables 不变）"
+else
+  bad "--rps-tune 改动了其它文件: $rps_diff"
+fi
+bash -n "$T/rps1/usr/local/sbin/skyline-rps.sh" && [ "$(stat -c %a "$T/rps1/usr/local/sbin/skyline-rps.sh")" = 700 ] && \
+  ok "skyline-rps.sh 语法通过且权限 700" || bad "skyline-rps.sh 语法/权限异常"
+grep -qx 'net.core.rps_sock_flow_entries=32768' "$T/rps1/etc/sysctl.d/99-skyline-rps.conf" && \
+  grep -qx 'net.core.netdev_budget=600' "$T/rps1/etc/sysctl.d/99-skyline-rps.conf" && \
+  grep -qx 'net.core.netdev_budget_usecs=4000' "$T/rps1/etc/sysctl.d/99-skyline-rps.conf" && \
+  ok "99-skyline-rps.conf 内容正确" || bad "99-skyline-rps.conf 内容缺失"
+grep -qx 'Type=oneshot' "$T/rps1/etc/systemd/system/skyline-rps.service" && \
+  grep -qx 'RemainAfterExit=yes' "$T/rps1/etc/systemd/system/skyline-rps.service" && \
+  grep -qx 'ExecStart=/usr/local/sbin/skyline-rps.sh apply' "$T/rps1/etc/systemd/system/skyline-rps.service" && \
+  grep -qx 'ExecStop=/usr/local/sbin/skyline-rps.sh reset' "$T/rps1/etc/systemd/system/skyline-rps.service" && \
+  ok "skyline-rps.service unit 配置正确" || bad "skyline-rps.service 内容缺失"
+RPS_TUNE=2 ./deploy-skyline.sh --dry-run --server-ip 203.0.113.10 --ssh-port 40022 --render-dir "$T/x" >/dev/null 2>&1 && \
+  bad "RPS_TUNE=2 应被拒绝" || ok "RPS_TUNE 非 0|1 被拒绝"
+grep -qE '^STATE_VARS=.* RPS_TUNE( |")' lib/common.sh && ok "RPS_TUNE 在 STATE_VARS" || bad "RPS_TUNE 未持久化"
+# 掩码计算与归一化单元测试（含 2/4/8/31/32/36/64 核及 sysfs 前导零格式）
+rps_math=$(bash -c '
+  . "$1"
+  set -e
+  [ "$(cpu_mask_hex 0)" = "0" ]
+  [ "$(cpu_mask_hex 2)" = "3" ]
+  [ "$(cpu_mask_hex 4)" = "f" ]
+  [ "$(cpu_mask_hex 8)" = "ff" ]
+  [ "$(cpu_mask_hex 31)" = "7fffffff" ]
+  [ "$(cpu_mask_hex 32)" = "ffffffff" ]
+  [ "$(cpu_mask_hex 36)" = "f,ffffffff" ]
+  [ "$(cpu_mask_hex 64)" = "ffffffff,ffffffff" ]
+  [ "$(norm_mask "03")" = "3" ]
+  [ "$(norm_mask "00000000")" = "0" ]
+  [ "$(norm_mask "00000000,00000003")" = "3" ]
+  [ "$(norm_mask "0000000f,ffffffff")" = "f,ffffffff" ]
+  [ "$(norm_mask "0,00000000")" = "0" ]
+  [ "$(norm_mask "1,3")" = "1,00000003" ]
+  echo OK
+' _ "$T/rps1/usr/local/sbin/skyline-rps.sh" 2>&1 || true)
+[ "$rps_math" = OK ] && ok "cpu_mask_hex 与 norm_mask 单元测试（含 >32 核位图与 sysfs 归一化）通过" || bad "RPS 掩码单元测试失败: $rps_math"
+grep -q 'cpus" -le 1' "$T/rps1/usr/local/sbin/skyline-rps.sh" && \
+  grep -q 'qcnt" -ge "$cpus"' "$T/rps1/usr/local/sbin/skyline-rps.sh" && \
+  grep -q 'FLOW_TOTAL / qcnt' "$T/rps1/usr/local/sbin/skyline-rps.sh" && \
+  ok "skyline-rps.sh 含单核与多队列 RSS 跳过保护及均分 rps_flow_cnt" || bad "skyline-rps.sh 缺少防护逻辑"
+if bash -n tools/apply-rps-tune.sh && tools/apply-rps-tune.sh --help >/dev/null 2>&1 && \
+   grep -q 'resolve_params' tools/apply-rps-tune.sh && \
+   grep -q 'require_managed_install' tools/apply-rps-tune.sh && \
+   grep -q '/root/skyline-backup-rpstune-' tools/apply-rps-tune.sh && \
+   ! grep -q 'skyline-box' tools/apply-rps-tune.sh; then
+  ok "tools/apply-rps-tune.sh 语法/--help/安全约束/不重启代理 通过"
+else
+  bad "tools/apply-rps-tune.sh 检查失败"
+fi
+grep -q 'RPS_TUNE' verify-skyline.sh && grep -q 'skyline-rps\.service' verify-skyline.sh && \
+  ok "verify-skyline.sh 含 RPS_TUNE 断言与 --infer 推断" || bad "verify-skyline.sh 缺 RPS_TUNE 检查"
 
 echo "== 脱敏扫描(仅工作树)"
 scripts/scan-secrets.sh --tree-only >"$T/scan" 2>&1 && ok "scan-secrets 通过" || { bad "scan-secrets"; cat "$T/scan"; }
